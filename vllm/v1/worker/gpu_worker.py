@@ -226,6 +226,12 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
+# gfx906: route PP stage hand-off through the synchronous send/recv path.
+# The async path (irecv_tensor_dict/isend_tensor_dict + AsyncIntermediateTensors)
+# defers a NCCL comm handle that is reaped later; on RCCL for gfx906 that handle
+# can stay unreaped and the stage-1 forward waits in wait_for_comm forever.
+VLLM_GFX906_SYNC_PP = os.getenv("VLLM_GFX906_SYNC_PP", "0").lower() in {"1", "true", "yes", "on"}
+
 class AsyncIntermediateTensors(IntermediateTensors):
     """IntermediateTensors with lazy comm synchronization"""
 
@@ -2391,21 +2397,29 @@ class Worker(WorkerBase):
         if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
         elif forward_pass and not get_pp_group().is_first_rank:
-            tensor_dict, comm_handles, comm_postprocess = (
-                get_pp_group().irecv_tensor_dict(
+            if VLLM_GFX906_SYNC_PP:
+                tensor_dict = get_pp_group().recv_tensor_dict(
                     all_gather_group=get_tp_group(),
                 )
-            )
-            assert tensor_dict is not None
-            # After the postprocessing that all-gathers and reshapes the tensors.
-            comm_postprocess.append(
-                partial(check_intermediate_tensors, tensor_dict, self._pp_recv_specs)
-            )
-            intermediate_tensors = AsyncIntermediateTensors(
-                tensor_dict,
-                comm_handles=comm_handles,
-                comm_postprocess=comm_postprocess,
-            )
+                assert tensor_dict is not None
+                check_intermediate_tensors(tensor_dict, self._pp_recv_specs)
+                intermediate_tensors = IntermediateTensors(tensor_dict)
+            else:
+                tensor_dict, comm_handles, comm_postprocess = (
+                    get_pp_group().irecv_tensor_dict(
+                        all_gather_group=get_tp_group(),
+                    )
+                )
+                assert tensor_dict is not None
+                # After the postprocessing that all-gathers and reshapes the tensors.
+                comm_postprocess.append(
+                    partial(check_intermediate_tensors, tensor_dict, self._pp_recv_specs)
+                )
+                intermediate_tensors = AsyncIntermediateTensors(
+                    tensor_dict,
+                    comm_handles=comm_handles,
+                    comm_postprocess=comm_postprocess,
+                )
 
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
@@ -2431,11 +2445,18 @@ class Worker(WorkerBase):
             # Non-blocking send of the intermediate tensors. The metadata handle
             # is reaped lazily by the GroupCoordinator; the device handles are
             # waited at the top of the next step.
-            handles = get_pp_group().isend_tensor_dict(
-                output.tensors,
-                all_gather_group=get_tp_group(),
-            )
-            self._pp_send_work = handles[1:]
+            if VLLM_GFX906_SYNC_PP:
+                get_pp_group().send_tensor_dict(
+                    output.tensors,
+                    all_gather_group=get_tp_group(),
+                )
+                self._pp_send_work = []
+            else:
+                handles = get_pp_group().isend_tensor_dict(
+                    output.tensors,
+                    all_gather_group=get_tp_group(),
+                )
+                self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
