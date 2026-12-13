@@ -340,9 +340,7 @@ def test_padded_weights_pass_the_post_load_check(checkpoint, monkeypatch):
 def test_k_quant_checkpoint_is_rejected(checkpoint, monkeypatch):
     """Only 32-value blocks can be padded losslessly; anything else fails closed."""
     monkeypatch.setenv(PAD_ENV, "1")
-    layer = _load_rank(
-        checkpoint, 8, 0, quant_type=GGMLQuantizationType.Q4_K
-    )
+    layer = _load_rank(checkpoint, 8, 0, quant_type=GGMLQuantizationType.Q4_K)
     with pytest.raises(ValueError, match="32-value blocks"):
         layer.quant_method.process_weights_after_loading(layer)
 
@@ -369,7 +367,7 @@ def _load_shared_down_proj(mlp, weight: torch.Tensor, quant_type=Q8_0) -> None:
 
 
 def test_replicated_shared_expert_keeps_full_width(
-    default_vllm_config, checkpoint, monkeypatch
+    default_vllm_config, monkeypatch
 ):
     """`disable_tp=True` (the replication path) loads whole 680-byte K rows.
 
