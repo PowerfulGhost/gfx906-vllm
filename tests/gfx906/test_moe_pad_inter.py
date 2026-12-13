@@ -114,7 +114,14 @@ def default_vllm_config():
     """`tests/conftest.py`'s fixture, which `--confcutdir` would cut off."""
     from vllm.config import VllmConfig, set_current_vllm_config
 
-    config = VllmConfig()
+    try:
+        config = VllmConfig()
+    except RuntimeError:
+        # No GPU in this process (CPU-only test run): the device is unused by
+        # these shape/sharding tests, but VllmConfig still needs a device type.
+        from vllm.config.device import DeviceConfig
+
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     with set_current_vllm_config(config):
         yield config
 

@@ -121,6 +121,12 @@ def _maybe_promote_torch_symbols_for_rocm():
         return
     if os.environ.get("HSA_TOOLS_LIB"):
         return
+    # With no ROCm device exposed there is no profiler to register with, and
+    # the early global load of libtorch_cpu.so makes a later Triton import
+    # fault in libLLVM (SIGSEGV) on a CPU-only host (`--gpus none`, unit
+    # tests, docs builds).
+    if not os.path.exists("/dev/kfd"):
+        return
     try:
         import ctypes
         import glob
