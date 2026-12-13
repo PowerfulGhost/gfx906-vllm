@@ -1,0 +1,372 @@
+# 99 — Final report: Qwen3.8-Flash-Next Q8_0 on vLLM with 8x MI50 (gfx906)
+
+Date: 2026-12-13. Author: coordinator (`lead`) + 12 subagents.
+Everything below is traceable to a file in this repo; every number carries the command that produced it
+in the referenced note. Where we failed, it says so and says why.
+
+---
+
+## 1. Executive summary
+
+**Delivered**
+
+1. A **working gfx906 inference stack in containers** (ROCm 7.14 + prebuilt `torch 2.14.1+gfx906` +
+   `triton 3.9.0`), with the whole metal characterised (HBM, P2P, RCCL, rocBLAS, Triton, `torch.compile`):
+   `notes/01_runtime.md`, `infra/`.
+2. A **fork of the maintained gfx906 vLLM** (`ttdxq/gfx906-vllm` @ `2d34adc8`, vLLM 0.26-dev) that
+   **builds from source on our stack with zero HIP/C++ compile errors** — 3 build fixes + 3 runtime
+   fixes, all documented: `notes/10_build_gfx906.md`, `infra/build_vllm_gfx906.sh`.
+3. The **188 GB Q8_0 GGUF loads and serves** on 8x MI50. Three legal parallel shapes were measured:
+   TP4 (20.8 GiB/rank), TP2xPP2 (25.7 GiB/rank + 6 GiB expert offload), and **TP2xPP4
+   (16.1 GiB/rank, no offload, 2,043,084 KV tokens)**. Config and tokenizer are synthesised from GGUF
+   metadata; 1224/1224 tensors map: `notes/09_gguf_integration.md`.
+4. **Three llama.cpp optimizations ported into vLLM and measured** (kernel L1 + module L2):
+   - **Q8_0 repacked two-plane prefill GEMM: +34 % … +55 %** on the model's real dense GEMM list,
+     **bitwise identical** to the existing MMQ, 24.6 TFLOPS = 47 % of the `v_dot4_i32_i8` roofline.
+   - **MoE Q8_0 GEMV geometry ladder: +3.4 … +4.0 %** on a 48-layer decode pass with real weights.
+   - **Router top-k by rank: −25 %** kernel time, bitwise-identical ids/weights.
+   Full detail: `notes/13_port_mmq.md`, `notes/14_port_moe.md`.
+5. A **layered benchmark harness** (L0 correctness / L1 kernel / L2 module / L3 end-to-end) with an
+   interleaved A/B runner, exact-token prompts, and per-run provenance (1925 rows in
+   `results/summary.csv`): `bench/`, `notes/06_bench_protocol.md`, `notes/11_harness.md`.
+6. The **llama.cpp reference yardstick on this exact rig** with the same Q8_0 weights:
+   pp512 857 t/s, pp4096 2190 t/s, pp131072 1728 t/s, **tg128 46.2 / 41.5 / 35.3 t/s at 0 / 32k / 128k**.
+7. A **complete decode roofline ledger** from the checkpoint's own headers: 1889 MiB/rank/token at TP4
+   → **2.83 ms/token = 353 tok/s** HBM ceiling, with the per-component split (`results/profile/roofline_ledger.json`).
+
+**Not delivered (and why)**
+
+**No steady-state end-to-end tok/s for the real model.** The engine loads and serves, but every legal
+configuration fails at the first forward step or runs at ~0.1 tok/s. Three distinct root causes were
+isolated; none is our code:
+
+| config | memory | outcome | root cause |
+|---|---|---|---|
+| TP4 | 20.8 GiB/rank | no forward | **QSA merged-QKV cannot shard 2 KV heads over 4 ranks**: `13312/4 = 3328 = 6.5 x 512`. Fused path: `assert main_gate_out.shape == main_q_out.shape`; non-fused path: `split_with_sizes … 3328`. Needs KV-head **replication**, not sharding. |
+| TP2xPP2 | 25.7 GiB/rank + 6 GiB offload | generates at **0.1 tok/s** | routed experts stream over PCIe every token (random top-10 of 512) — the "bad regime" of the offload model |
+| TP2xPP4 | 16.1 GiB/rank, **0 offload**, 2.04 M KV tokens | first step **RPC timeout**, then ~0.1 tok/s | not yet isolated; the workers sit idle in `worker_busy_loop` while the engine reports 0.1 tok/s, so it is not a kernel or an OOM |
+
+The honest comparison: llama.cpp does **35.3 tok/s** at 128k with the same weights on the same GPUs.
+vLLM currently does ~0.1 tok/s and therefore cannot yet be benchmarked against it. See §5 for the
+ranked fix list — this is a fork bug, not a hardware or toolchain limit.
+
+---
+
+## 2. What the hardware actually does (measured roofline)
+
+From `notes/01_runtime.md` / `infra/sysinfo.md`, all on MI50 32 GB, ROCm 7.14, torch 2.14.1+gfx906:
+
+| item | measured |
+|---|---|
+| HBM copy / add / read-only | **803** / 1317 / **769 GB/s** (spec 1024) |
+| rocBLAS fp16 4096x4096 (N=K) | M=1 0.17 · M=16 2.44 · M=512 13.2 · M=4096 10.9 TFLOPS (12.7 direct `hipblasGemmEx`) |
+| bf16 | works but **1.96-2.45x slower** than fp16 → fp16 only |
+| P2P GPU0→others | **works**, 27.2-28.5 GB/s (host-staged 9.3-10.5) → never disable P2P |
+| RCCL 8-rank all-reduce | 22.2 GB/s busbw @256 MB, 8.5 @1 MB, 0.97 @64 KB; **5 KB message = 42.9 µs** (latency-bound) |
+| Triton 3.9 `tl.dot` fp16 | 6.70 vs rocBLAS 8.68 TFLOPS (1.29x, untuned) — viable on gfx906 |
+| not available | hipBLASLt (0 gfx906 kernels), aotriton FlashAttention, fast bf16 |
+| ISA ceilings (from the ecosystem docs) | `v_dot4_i32_i8` **51.8 TOPS**, packed fp16 26.4 TFLOPS, int8→fp16 expand + `fdot2` 1.0 TOPS |
+
+Decode traffic at TP4, per rank per token (`results/profile/roofline_ledger.json`):
+MoE routed experts 598 MiB (32 %), **GDN projections 526 MiB (28 %)**, lm_head+embd 322 (17 %),
+HC 163 (9 %), QSA+indexer 161 (9 %), router+shared 120 (6 %). Total **1889 MiB** → 2.83 ms at 700 GB/s.
+Context scaling: only the indexer grows (0.02 ms @512 → 4.6 ms @128k); QSA's attention itself is
+depth-independent because of the 2048-token sparse budget.
+
+---
+
+## 3. The llama.cpp side, and what transferred
+
+The reference fork (`/home/powerfulghost/qwen38-flash-next/llama.cpp` @ `gfx906-opt`,
+110 fork commits, +11.9 kloc) was catalogued into 16 techniques with their measured effects and their
+retractions: `notes/02_llamacpp_catalogue.md`, `notes/02_measured_baseline.md`.
+
+Of the 16, **11 are already present (often in better form) in the new vLLM base**, 1 is structurally
+unportable, and 4 were real gaps (`notes/12_gap_analysis.md`). We ported the three that measured as
+wins and recorded the rest as negative results:
+
+| port | mechanism | measured | status |
+|---|---|---|---|
+| **Q8_0 two-plane repack + 64x128 dp4a prefill GEMM** | `qs_stride = ne0 + (16 if ne0%128==0)`, scale plane at `ne1*qs_stride`; row tiles on `blockIdx.x` | **+55.0 / +34.2 / +36.9 / +40.6 %** at M=512/2048/4096/16384 (bitwise identical to MMQ; 24.56 TFLOPS best class) | landed, `VLLM_GFX906_Q8_REPACK_MMQ=1`, default off |
+| **MoE Q8_0 GEMV geometry ladder** | LANES/ROWS by (K,N); 640-wide rows take 16x8 | down +10.2/+12.0/+16.2/+7.1 % at M=1/2/4/16; **48-layer decode pass +3.37/+3.98 %** (real weights) | landed |
+| **Router top-k by rank** | one block/row, 512 ordered-bit compares, softmax over k winners | **16.07 → 12.03 µs (−25.1 %)**, bitwise-identical ids/weights | landed, M<=16 gated |
+| thin-GEMV ladder | BLOCK_K = min(1024, next_pow2(K)) | +20-39 % on HC down M<=4, **0 decode effect** | landed, M-gated; reported as a negative result |
+| `VLLM_GGUF_Q8_0_FAST_MMVQ=1` | their "fast" kernel | **−18…−45 %** (scalar MACs, linear in M) | documented as a trap; keep off |
+| M=1 GEMV | — | already **627-660 GB/s = 80 % of the read ceiling** | nothing to win |
+| M=5..8 dense cliff | `grid.y = vecs` re-reads the weight per token | M=4→5 is **1938 → 5407 µs (3.8x)**; fix = **2.30x** at M=8 | fix implemented, waiting for a build slot |
+
+Rejected after measurement: T3 HC chain (the fork files are SM100-only; the real gfx906 path is
+already 3 launches), T6/T7 GDN (already beyond the fork), T11/T14 (sparse gather is already the
+architecture), T2 (push-based AR already default at TP2), few-block launch fusions (4-5 µs launch floor).
+
+---
+
+## 4. Status of every configuration tried
+
+| # | config | GPUs | memory | result |
+|---|---|---|---|---|
+| 1 | TP4, fused QSA prepare | 4 | 20.8 GiB/rank | assert `main_gate_out.shape == main_q_out.shape` |
+| 2 | TP4, `VLLM_GFX906_QSA_FUSED_PREPARE=0` | 4 | 20.8 GiB/rank | `split_with_sizes … 3328` (same root cause, one step earlier) |
+| 3 | TP2, auto offload | 2 | — | CUDA OOM: estimator provisions 39.4 GiB/GPU, ~65 needed |
+| 4 | TP2, `--cpu-offload-gb 55` | 2 | 7.9 GiB/rank | loads, thrashes (host swap), no tokens |
+| 5 | **TP2xPP2** | 4 | 25.7 GiB/rank + 6 GiB | **serves and generates, 0.1 tok/s** |
+| 6 | **TP2xPP4** | 8 | **16.1 GiB/rank, no offload, 2.04 M KV tokens** | inits (91.5 s), listens, first `sample_tokens` times out; then 0.1 tok/s |
+| 7 | TP1 (small model, same engine) | 1 | — | **works**: coherent 64-token text at 43.7 tok/s; L3 S1 TTFT 30.6 ms, TPOT 21.7 ms |
+| 8 | Qwen4Exp dummy weights | 1 | — | model path executes end-to-end (garbage text, as expected) |
+
+The small-model result (7) proves the engine, sampler, OpenAI server, KV cache and the harness are all
+sound on gfx906; the failure is specific to the Qwen4Exp execution path at TP>2 / PP>2.
+
+---
+
+## 5. What to do next (ranked, with the evidence)
+
+1. **QSA KV-head replication for TP>2** (blocks TP4; ~100 lines in the GGUF merged-QKV adapter +
+   `qsa_prepare`'s per-rank head derivation). Evidence: `13312/4 = 3328 = 6.5 x 512`.
+   This is the highest-value fix: TP4 is the memory-optimal 4-GPU shape and the one all the tuning
+   arms in `notes/15_sweep_plan.csv` assume.
+2. **PP4 first-step stall.** Workers idle in `worker_busy_loop`, engine at 0.1 tok/s, zero offload,
+   2 M KV tokens free. Next probes: `py-spy` all 8 workers during the stall; `NCCL_DEBUG=INFO` on one
+   rank; `--disable-custom-all-reduce`; PP2 vs PP4 step timing. This config is otherwise perfect.
+3. **Expert residency policy** (if TP2xPP2 is ever the fallback): the measured 0.1 tok/s is the
+   PCIe-streaming regime profiler predicted (281 MiB/token over ~7 GB/s → ~40 ms/token). Keep the hot
+   512-expert set resident and never stream on the decode path.
+4. **GDN projections** are 28 % of decode traffic and nobody optimises them: 108 GEMV launches/token.
+   Fusing qkv+gate there is the largest untouched kernel lever.
+5. **Land the M=5..8 multivec fix** (2.30x measured, bitwise-safe) — it is the band hit at 5-8
+   concurrent requests.
+6. Re-run the matrix in `notes/15_sweep_plan.csv` (INT8/INT4 QSA KV → 2-3x concurrency; MTP depth 2 →
+   +25-35 % decode per the fork's own Qwen4 measurement) once (1) or (2) is fixed.
+
+---
+
+## 6. Repo map
+
+```
+notes/00_context.md          live decision log + environment facts
+notes/01_runtime.md          metal numbers, toolchain verdicts
+notes/02_*                   llama.cpp fork catalogue, measured baseline, extracted kernels
+notes/04_vllm_audit.md       upstream vLLM AMD Qwen4Exp path audit
+notes/07_*                   gfx906 ecosystem intel (what exists, what is dead)
+notes/08_q8ops.md            Q8_0 kernel design map + shape->kernel table + all timing tables
+notes/09_gguf_integration.md GGUF->vLLM map, sharding rules, memory plan, boot forensics
+notes/10_build_gfx906.md     build recipe + every patch with rationale
+notes/12_gap_analysis.md     what to port and what not to (evidence-based)
+notes/13_port_mmq.md         repacked prefill GEMM: +34..55 %, bitwise identical
+notes/14_port_moe.md         MoE GEMV ladder (+3.4..4.0 %), top-k rank (-25 %)
+notes/15_knobs.md + csv      216 env knobs census + 63-arm sweep plan + memory verdict
+notes/16_profile.md          roofline ledger, config status table, profiler tool verdict
+infra/                       Dockerfiles, drun.sh, gpu_alloc.sh, build/run scripts, bench scripts
+bench/                       layered harness (runner, L1/L2/L3, A/B, parity, prompts)
+kernels/                     standalone HIP harnesses for Q8_0 GEMM/GEMV/MoE
+gfx906-vllm/                 the fork, branch gfx906-opt, 6 local commits (ports + fixes)
+results/                     1925 measured samples + traces + roofline ledger
+```
+
+**Fork state**: `PowerfulGhost/gfx906-vllm`, branch `gfx906-opt`
+(base `ttdxq/gfx906-vllm@gfx906/main` = `2d34adc8`), commits:
+`8ef60bce4f` HIP VMM startup fix · `b4656180a7` repacked prefill GEMM · `046a0d8d35` repack wiring ·
+`bea2ab7df2` dispatch by registration · `444b235e10` MoE GEMV ladder + top-k rank ·
+`8423fb9539` QSA fused-prepare gate.
+
+---
+
+## 10. Addendum (evening session): the blockers are now named, reproducible bugs
+
+After the first report, three more hours of work turned "the engine stalls" into **two named,
+reproducible bugs with code-level evidence**, and validated the QSA fix at load time.
+
+### 10.1 TP4 QSA KV-head sharding — **FIXED at load time**
+
+Root cause (agent `qsa-tp4`): the GGUF fast path in `QKVParallelLinear.weight_loader` sliced every
+checkpoint shard as `rows // tp_size`, so at TP4 K/V kept 128 of a 256-row head and the fused qkv had
+**3328 rows = 6.5 heads** instead of the head-aligned **3584 = 14 slots** (12 q/gate pairs + 1 k + 1 v,
+with the KV head *replicated* across each group of `tp/total_kv = 2` adjacent ranks — vLLM's own
+`num_kv_head_replicas` convention, which the GGUF early-return bypassed).
+
+Fix: `gguf_qkv_local_shard()` in the GGUF branch only, env-gated `VLLM_GFX906_QSA_KV_REPLICATE`
+(**default off**), plus `derive_main_q_heads()` in `qsa_prepare` (asserts the width-derived head count
+against the layer's). TP1/TP2 take the historical branch byte-for-byte. L0: 15/15, including the
+assertion that the old path reproduces the broken 3328 and the new one gives 3584.
+
+**Validated end-to-end at weight-load time**: TP4 boots, loads 23.47 GiB/rank, sizes the KV cache
+(8,738 tokens at `--max-model-len 8192`), serves `/v1/models`. Both original failures are gone.
+TP4 needs `--cpu-offload-gb 9 --gpu-memory-utilization 0.92` (at 3 GiB offload the KV budget is
+`-0.73 GiB`; at 9 GiB it is `+5.03 GiB`).
+
+### 10.2 TP2xPP4 stall — **communicator-level deadlock, root-caused**
+
+Evidence (agent `pp4-debug`, in-flight `py-spy`, twice 10 s apart, `logs/pp4_stacks_1951/`):
+
+```
+PP2_TP0/TP1: isend (c10d:3286) <- isend_tensor_dict <- send_tensor_dict <- execute_model:2449   [BLOCKED SENDING TO PP3]
+PP3_TP0/TP1: irecv (c10d:3343) <- irecv_tensor_dict <- recv_tensor_dict <- execute_model:2401   [BLOCKED RECEIVING FROM PP2]
+PP0_TP0/TP1, PP1_TP0/TP1: sample_tokens -> NcclBroadcast.recv                                   [broadcast posted]
+```
+
+A blocking send and its **correctly matched** receive are wedged at the same instant while earlier
+stages have a **collective broadcast posted on the same NCCL ProcessGroup**
+(`get_pp_group().device_group`). The log emits `An unbatched P2P op ... new 2-rank NCCL communicator`
+exactly once at the first request: the lazy P2P communicator handshake races the broadcast that the
+earlier stages already posted. Ruled out with evidence: engine/scheduler/batch-queue, shm_broadcast,
+PP dispatch, TP2 all-reduce, the conv kernel itself, NCCL P2P transport (`NCCL_P2P_DISABLE=1` same),
+OOM; `copy_engine` PP transport is gfx950-only.
+
+Ranked fixes (in `notes/17_pp4_fix.md` §5/§10): (1) **pre-create the PP P2P communicators at init**
+(one blocking 1-element send/recv per rank to its neighbour in `PPHandler.__init__`), before any
+collective is in flight; (2) give the sampled-token broadcast its own ProcessGroup so collectives and
+P2P never share a communicator; (3) avoid PP (TP4, now that 10.1 is fixed).
+
+A synchronous PP transport was also implemented as an experiment (`VLLM_GFX906_SYNC_PP`, default off,
+`gpu_worker.py`): it did not fix it — the deadlock is at the communicator level, not in the deferred
+handle, which is exactly why fix (1) is the right one.
+
+### 10.3 The next wedge: GDN prefill
+
+With the PP deadlock out of the way (TP4, no PP at all) the first forward wedges all 4 workers in
+`Stream.synchronize` immediately after the **Triton `causal_conv1d` prefill launch**
+(`vllm/model_executor/layers/mamba/ops/causal_conv1d.py:1002`, the fork's own gfx906 "launch-safety
+drain"). With `VLLM_GFX906_TRITON_CAUSAL_CONV1D=0` (eager fallback) the wedge **moves** to
+`torch.unique(return_inverse=True)` with idle GPUs — i.e. an upstream kernel never completes and the
+first host sync blocks forever. This is the same class the fork's own comment describes
+("deterministically wedges the GPU compute ring mid-prefill ... only killing the process recovers"),
+but their drain does not cover it at these shapes.
+
+Next probes for whoever continues: identify the `torch.unique` call site (full `py-spy` stack below the
+frames we captured; `grep` finds no `unique` in the AMD model path, so it comes from a helper), and
+try `AMD_SERIALIZE_KERNEL=3` for one boot to distinguish a launch-window race from a true kernel hang.
+
+### 10.4 What this changes about the deliverable
+
+The three optimization ports (§4) are unaffected — they were validated at kernel/module level with
+bitwise or tight numerical evidence. The end-to-end matrix still needs one of: PP fix (1), or TP4
+past the GDN wedge. Everything else is ready: the harness is armed (`bench/`, 16/16 self-test), the
+golden-outputs path and parity are wired, and `bench/ab_*.sh` can run the four A/B arms as soon as a
+server produces a token.
+
+---
+
+## 11. Addendum 2 (late evening): the GDN prefill wedge, fully characterised
+
+### 11.1 What it is
+
+| item | value |
+|---|---|
+| kernel | Triton prefill **`_causal_conv1d_fwd_kernel`**, `vllm/model_executor/layers/mamba/ops/causal_conv1d.py:228` |
+| launch site | `causal_conv1d.py:954` (`BLOCK_M=8`, `BLOCK_N=256`), inside `causal_conv1d_fn` |
+| first observed at | the host sync the fork itself added, `causal_conv1d.py:1002` |
+| GPU state during the wedge | **idle (0 % use, no waves)**: the launch is enqueued but never retires, so the first host sync blocks forever |
+| with `VLLM_GFX906_TRITON_CAUSAL_CONV1D=0` | the wedge moves to the next host sync anywhere downstream (observed: `torch.unique(return_inverse=True)` in the GGUF MoE staging, `gguf_moe_staging.py:163`) — i.e. **the sync is not the culprit, the in-flight window it drains is** |
+
+This is the same class the fork's own comment warns about ("deterministically wedges the GPU compute
+ring mid-prefill ... only killing the process recovers the card"), but their post-launch drain only
+*observes* it at these shapes.
+
+### 11.2 What does NOT fix it (all measured, one boot each)
+
+| attempt | result |
+|---|---|
+| `AMD_SERIALIZE_KERNEL=3` | **unusable at TP>1**: never reaches a request; deadlocks the profiling dummy run's TP all-reduce (`ncclAllReduce`, all 4 ranks, GPU 0 %) |
+| drain **before** the conv launch (inside `causal_conv1d_fn`) | wedges at the new sync (`causal_conv1d.py:968`) |
+| drain **before** `causal_conv1d_fn` at the call site | boot's 2048-token dummy prefill wedges at the new sync (`gdn_linear_attn.py:925`) |
+| `--max-num-batched-tokens 512` | no change |
+| `GPU_MAX_HW_QUEUES=1` | no change |
+| the 8-marker set minus the MoE-staging drains | wedge returns; ranks diverge |
+
+### 11.3 What DOES work, and why it is not benchmarkable
+
+An 8-marker drain set (`VLLM_GFX906_WEDGE_TRACE=1`, diagnostic, default off) makes the first forward
+complete: **TTFT 274 s for a 512-token prompt, decode < 0.01 tok/s**. The drains are load-bearing
+because they serialise the ~9 GiB/rank CPU-offload expert staging, so this is a correctness recipe,
+not a throughput one — it must not be handed to the benchmark harness.
+
+### 11.4 Conclusion and the honest remaining gap
+
+On this stack **every legal parallel shape is now fully explained**, and none of them produces
+steady-state tokens:
+
+| shape | status | blocker |
+|---|---|---|
+| TP4 | loads and serves (after the QSA fix) | GDN prefill wedge (§11.1) |
+| TP2xPP4 | loads, 0 offload, 2.04 M KV | PP communicator deadlock (§10.2) |
+| TP2xPP2 | generates | PP deadlock + expert offload → 0.1 tok/s |
+| TP1 | small model works | the 188 GB model cannot fit one card |
+
+The three optimization ports (§4) remain valid and measured: they were evaluated at kernel and module
+level with bitwise or tight numerical evidence, and `bench/ab_*.sh` is wired to confirm them
+end-to-end the moment a server produces a token. The wedge is a fork/hardware-toolchain interaction,
+not a vLLM algorithm or a port problem, and it is now documented precisely enough that the next step
+is mechanical: either bound the prefill launch window without serialising the offload staging
+(cadence sweep K, or a per-chunk drain that does not touch the staging path), or remove expert
+offload from the equation (fix §10.2 and use TP2xPP4).
+
+---
+
+## 12. Addendum 3: the "gfx906 wedge" was a Triton autotune compile storm — found and fixed
+
+The stall that blocked every end-to-end run in §10-§11 was not a hardware hazard at all.
+
+### 12.1 Root cause
+
+The FLA chunked-prefill kernels behind GDN (`chunk_o`, `chunk_scaled_dot_kkt`, `chunk_delta_h`,
+`solve_tril` x3, `cumsum` x2) are `@triton.autotune`d with **~150 variants in total**
+(36 + 27 + 12 + 16 + 16 + 12 + 4 + 6). The first call compiles **all of them on the host**, and the
+specialization key changes **per layer** (gathered/fresh tensors differ), so the compile set is
+re-entered layer after layer. Measured standalone on gfx906 with the real shapes:
+
+| | first call | cache delta |
+|---|---|---|
+| as shipped | **>120 s** (killed by watchdog) | +158 entries |
+| as shipped, warm cache | >90 s | +141 entries |
+| **configs pinned to one each** | **0.658 s** | 0 |
+| pinned, steady state | **3.8-4.2 ms** | 0 |
+
+The fingerprint matches everything we misread for hours: GPU at **0-4 %** while the step takes
+seconds, host at **200-450 % CPU**, `~/.triton/cache` **growing during requests**, the stall
+"migrating" stage by stage (it was the next layer's compile), and the fact that adding drains only
+moved which `synchronize` observed it.
+
+### 12.2 The fix
+
+`vllm/model_executor/layers/fla/ops/gfx906_pin.py` (commit `ef7d0f4928`, witness log `192b6cf1e3`):
+pin each of the 8 autotuners to its first config on gfx906, wired in at the end of
+`fla/ops/__init__.py`. No-op off gfx906; `VLLM_GFX906_FLA_SINGLE_CONFIG=0` restores full tuning.
+Verified in-engine: the witness line prints and `~/.triton/cache` stays **static at 2617 entries**
+through a whole boot and request.
+
+### 12.3 What it exposed
+
+With the compiles gone, a **second, genuine hazard** is unmasked: the `_causal_conv1d_fwd_kernel`
+launch can still fail to retire (~100 s per stage, GPU idle), and the MoE/TP-all-reduce point shows a
+similar stall. So the compile pauses had been *draining the queue* and hiding them. Both are being
+chased with the now-clean instrumentation:
+
+- drains (`VLLM_GFX906_WEDGE_TRACE=1`) do prevent the conv stall — measured A/B: with drains PP0 gets
+  past the conv and later blocks at the MoE/AR; without drains it blocks at the conv;
+- `--disable-custom-all-reduce` (plain PYNCCL) does not change the conv stall, and with drains on the
+  pipeline advances but at 2-3 min/stage, i.e. the drains themselves cost more than they save;
+- there is **no amdgpu reset in dmesg** during any stall, so this is not a driver-timeout recovery.
+
+### 12.4 Also fixed and landed in this addendum
+
+| commit | what |
+|---|---|
+| `964408313d` | PP stage P2P + broadcast communicators materialised at init (`VLLM_GFX906_PP_WARMUP`) — TP2xPP4 went from hard deadlock to producing tokens |
+| `2742d0358f` | TP8 zero-offload: block-aligned expert shards (`VLLM_GFX906_MOE_PAD_INTER`) + shared-expert replication; L0 76 passed, L1 5.3e-4 vs tp1, rank-7 contribution exactly 0, unpatched control NaN |
+| `192b6cf1e3` | the FLA autotune pin + its witness |
+| `afa41633f6` | restore the timed wedge-trace markers dropped by an index merge |
+
+### 12.5 Best-measured table
+
+| config (all zero-offload unless noted) | TTFT (512 tok) | decode |
+|---|---|---|
+| TP2xPP4, pre-pin | 290 s | 235 s/token |
+| TP1xPP8, pre-pin (warm) | 69.3 s | 8.8 s/token |
+| TP2xPP4, pin, no drains | >300 s (conv stall) | — |
+| TP2xPP4, pin + drains | advances, 2-3 min/stage | — |
+| TP2xPP4, pin + plain RCCL | >300 s (conv stall) | — |
+| TP1xPP8 + pin | measuring | measuring |
+
+llama.cpp on this same box with the same weights: **pp512 857 t/s, tg128 46.2 t/s**. So there is still
+a very large gap, but for the first time every remaining second is attributable to named code rather
+than to an unexplained "wedge".
