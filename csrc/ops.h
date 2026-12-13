@@ -246,6 +246,8 @@ torch::Tensor ggml_planar_pack(torch::Tensor W, int64_t type, int64_t row,
 torch::Tensor ggml_repack_iq4_xs_to_q8_0(torch::Tensor W, int64_t row,
                                          int64_t col);
 
+torch::Tensor ggml_repack_q8_0_two_plane(torch::Tensor W, int64_t col);
+
 torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W, torch::Tensor X,
                                   int64_t type, int64_t row);
 

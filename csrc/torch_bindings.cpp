@@ -172,6 +172,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("ggml_planar_pack_q6_k", torch::kCUDA, &ggml_planar_pack_q6_k);
   ops.def("ggml_planar_pack(Tensor W, int type, SymInt row, SymInt col) -> Tensor");
   ops.impl("ggml_planar_pack", torch::kCUDA, &ggml_planar_pack);
+  ops.def("ggml_repack_q8_0_two_plane(Tensor W, SymInt col) -> Tensor");
+  ops.impl("ggml_repack_q8_0_two_plane", torch::kCUDA, &ggml_repack_q8_0_two_plane);
 
   // mmvq kernel for GGML.
   ops.def(

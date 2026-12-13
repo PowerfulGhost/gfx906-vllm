@@ -5,6 +5,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -21,6 +22,7 @@
 #include "mmvq_prepared.cuh"
 #include "mmvq_schedule.cuh"
 #include "mmq.cuh"
+#include "mmq_mi50.cuh"
 #include "moe.cuh"
 #include "moe_prefill.h"
 #include "moe_vec.cuh"
@@ -2999,6 +3001,127 @@ torch::Tensor ggml_mul_mat_vec_a8_sharded(std::vector<torch::Tensor> W,
   return ggml_mul_mat_vec_q8_sharded(W, quant_X, types, col, X.scalar_type());
 }
 
+// ---- gfx906 two-plane Q8_0 repack (load-time, byte permutation) ----
+// The GEMM in mmq_mi50.cuh reads Q8_0 weights from a de-aliased qs plane plus a
+// separate f16 scale plane; a tensor rewritten here is registered so that
+// ggml_mul_mat_a8 can route it to that kernel. The layout is produced by a pure
+// byte permutation, so no value or scale changes. Python reference and
+// round-trip checks: vllm/.../gguf_q8_0_repack.py, tests/gfx906/.
+struct gguf_q8_0_repacked_meta {
+  int64_t ne0;  // values per row (K)
+  int64_t ne1;  // rows per expert (N)
+  int64_t experts;
+};
+
+static std::unordered_map<const void*, gguf_q8_0_repacked_meta>&
+gguf_q8_0_repacked_buffers() {
+  static std::unordered_map<const void*, gguf_q8_0_repacked_meta> buffers;
+  return buffers;
+}
+
+static std::mutex& gguf_q8_0_repacked_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+// qs row stride: `col` bytes, bumped 16 when it lands on a multiple of 128 so
+// successive rows do not start on the same memory channel. 16 keeps the uint4
+// alignment the kernel's loads need.
+static int64_t gguf_q8_0_qs_stride(int64_t col) {
+  return col + ((col % 128 == 0) ? 16 : 0);
+}
+
+static bool gguf_q8_0_repacked_meta_of(const void* w,
+                                       gguf_q8_0_repacked_meta* out) {
+  std::lock_guard<std::mutex> lock(gguf_q8_0_repacked_mutex());
+  auto it = gguf_q8_0_repacked_buffers().find(w);
+  if (it == gguf_q8_0_repacked_buffers().end()) return false;
+  *out = it->second;
+  return true;
+}
+
+static bool gguf_q8_0_repacked_mmq_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("VLLM_GFX906_Q8_REPACK_MMQ");
+    if (env != nullptr) return env[0] != '0';
+    return true;
+  }();
+  return enabled;
+}
+
+// Token count below which the canonical MMQ tile wins: the repacked kernel
+// stages a full 128-token tile whatever the batch is. Measured crossover is
+// recorded in notes/13_port_mmq.md.
+static bool gguf_q8_0_repacked_k_ok(int64_t ne0) {
+  // Under ~8 K stages (128 values each) the two __syncthreads per stage cost
+  // more than the layout saves: K=320 measured -51%, K=640 -8%, K>=1024 wins.
+  static const int64_t min_k = [] {
+    const char* env = std::getenv("VLLM_GFX906_Q8_REPACK_MIN_K");
+    return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 1024;
+  }();
+  return ne0 >= min_k;
+}
+static int64_t gguf_q8_0_repacked_min_tokens() {
+  static const int64_t min_tokens = [] {
+    const char* env = std::getenv("VLLM_GFX906_Q8_REPACK_MIN_TOKENS");
+    return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 1;
+  }();
+  return min_tokens;
+}
+
+// One thread per 32-value sub-block: copy the payload into the qs plane and the
+// f16 scale into the scale plane of its expert block.
+__global__ void repack_q8_0_two_plane_kernel(const uint8_t* __restrict__ src,
+                                            uint8_t* __restrict__ dst,
+                                            int64_t total_sub, int64_t n_sub,
+                                            int64_t rows, int64_t qs_stride,
+                                            int64_t row_bytes) {
+  const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+  if (i >= total_sub) return;
+  const int64_t per_expert = rows * n_sub;
+  const int64_t e = i / per_expert;
+  const int64_t r = (i % per_expert) / n_sub;
+  const int64_t b = i % n_sub;
+  const uint8_t* s = src + i * (int64_t) sizeof(block_q8_0);
+  uint8_t* base = dst + e * rows * row_bytes;
+  // s[0..1] is the f16 scale, s[2..33] the quanta; both are 2-byte aligned only.
+  uint16_t* dq = reinterpret_cast<uint16_t*>(base + r * qs_stride + b * 32);
+  const uint16_t* sq = reinterpret_cast<const uint16_t*>(s + 2);
+#pragma unroll
+  for (int j = 0; j < 16; j++) dq[j] = sq[j];
+  *reinterpret_cast<uint16_t*>(base + rows * qs_stride + (r * n_sub + b) * 2) =
+      *reinterpret_cast<const uint16_t*>(s);
+}
+
+torch::Tensor ggml_repack_q8_0_two_plane(torch::Tensor W, int64_t col) {
+  TORCH_CHECK(W.scalar_type() == torch::kUInt8, "Q8_0 weight must be uint8");
+  TORCH_CHECK(col > 0 && col % 32 == 0, "Q8_0 column count must be a multiple of 32");
+  TORCH_CHECK(W.is_cuda() && W.is_contiguous(), "Q8_0 weight must be contiguous CUDA");
+  TORCH_CHECK(W.dim() == 2 || W.dim() == 3, "Q8_0 weight must be 2-D or 3-D");
+  const int64_t n_sub = col / 32;
+  const int64_t qs_stride = gguf_q8_0_qs_stride(col);
+  const int64_t row_bytes = qs_stride + n_sub * 2;
+  const int64_t experts = W.dim() == 3 ? W.size(0) : 1;
+  const int64_t rows = W.dim() == 3 ? W.size(1) : W.size(0);
+  TORCH_CHECK(W.numel() == experts * rows * n_sub * (int64_t) sizeof(block_q8_0),
+              "Q8_0 weight shape does not match col=", col);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(W));
+  auto options = torch::TensorOptions().dtype(torch::kUInt8).device(W.device());
+  at::Tensor out = torch::zeros({experts, rows * row_bytes}, options);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const int64_t total_sub = experts * rows * n_sub;
+  const int threads = 256;
+  repack_q8_0_two_plane_kernel<<<(total_sub + threads - 1) / threads, threads, 0,
+                                 stream>>>(
+      (const uint8_t*) W.data_ptr(), (uint8_t*) out.data_ptr(), total_sub, n_sub,
+      rows, qs_stride, row_bytes);
+  {
+    std::lock_guard<std::mutex> lock(gguf_q8_0_repacked_mutex());
+    gguf_q8_0_repacked_buffers()[out.data_ptr()] = {col, rows, experts};
+  }
+  return experts == 1 ? out[0].view({rows, row_bytes}) : out;
+}
+
 torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
                               torch::Tensor X,  // input
                               int64_t type, int64_t row) {
@@ -3006,6 +3129,32 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   int64_t padded = (col + 512 - 1) / 512 * 512;
   int64_t batch = X.sizes()[0];
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
+  gguf_q8_0_repacked_meta rp;
+  if (type == 8 && gguf_q8_0_repacked_mmq_enabled() &&
+      batch >= gguf_q8_0_repacked_min_tokens() &&
+      gguf_q8_0_repacked_meta_of(W.data_ptr(), &rp) && rp.ne0 == col &&
+      rp.ne1 == row && rp.experts == 1 && batch > 0 &&
+      gguf_q8_0_repacked_k_ok(col)) {
+    // The repacked tile writes every in-range output, so the zero fill the
+    // canonical path needs to pad its clamped columns is not required.
+    at::Tensor Y = torch::empty({batch, row},
+                                torch::TensorOptions().dtype(X.dtype()).device(W.device()));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int64_t x_blocks = padded / 32;
+    VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_a8_repacked", [&] {
+      at::Tensor quant_X = torch::empty(
+          {batch, x_blocks * 9},
+          torch::TensorOptions().dtype(torch::kInt32).device(W.device()));
+      quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(),
+                             col, batch, stream);
+      ggml_mul_mat_q8_0_repacked_cuda<scalar_t>(
+          (const void*)W.data_ptr(), (const void*)quant_X.data_ptr(),
+          (scalar_t*)Y.data_ptr(), (int)col, (int)row, (int)batch, (int)x_blocks,
+          (int)gguf_q8_0_qs_stride(col), (int)row,
+          /*row_on_x=*/true, stream);
+    });
+    return Y;
+  }
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({batch, row}, options);
   Y.zero_();

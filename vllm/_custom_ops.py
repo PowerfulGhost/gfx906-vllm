@@ -2752,6 +2752,18 @@ def ggml_mul_mat_vec_q8_qkv3(
     )
 
 
+def ggml_repack_q8_0_two_plane(
+    weight: torch.Tensor,
+    col: int,
+) -> torch.Tensor:
+    """Permute a canonical Q8_0 weight into the gfx906 two-plane layout.
+
+    The result is registered as a repacked buffer, so ``ggml_mul_mat_a8`` routes
+    it to the repacked prefill GEMM; the input tensor is unchanged.
+    """
+    return torch.ops._C.ggml_repack_q8_0_two_plane(weight, col)
+
+
 def ggml_mul_mat_a8(
     W: torch.Tensor,
     X: torch.Tensor,
