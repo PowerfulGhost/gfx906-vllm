@@ -218,8 +218,16 @@ def _get_gcn_arch() -> str:
         return _query_gcn_arch_from_amdsmi()
     except Exception as e:
         logger.debug("Failed to get GCN arch via amdsmi: %s", e)
-    # Ultimate fallback: use torch.cuda (will initialize CUDA)
-    return torch.cuda.get_device_properties("cuda").gcnArchName
+    # Ultimate fallback: use torch.cuda (will initialize CUDA). Guarded so that
+    # importing vllm on a host without a GPU (CPU-only test gate, docs builds)
+    # does not raise; every _ON_* predicate then reads False.
+    try:
+        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+            return ""
+        return torch.cuda.get_device_properties("cuda").gcnArchName
+    except Exception as e:
+        logger.debug("Failed to get GCN arch via torch.cuda: %s", e)
+        return ""
 
 
 # Resolve once at module load. Uses amdsmi (no CUDA init) so Ray workers
