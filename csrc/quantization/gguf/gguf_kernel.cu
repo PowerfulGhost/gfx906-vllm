@@ -3040,35 +3040,6 @@ static bool gguf_q8_0_repacked_meta_of(const void* w,
   return true;
 }
 
-static bool gguf_q8_0_repacked_mmq_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("VLLM_GFX906_Q8_REPACK_MMQ");
-    if (env != nullptr) return env[0] != '0';
-    return true;
-  }();
-  return enabled;
-}
-
-// Token count below which the canonical MMQ tile wins: the repacked kernel
-// stages a full 128-token tile whatever the batch is. Measured crossover is
-// recorded in notes/13_port_mmq.md.
-static bool gguf_q8_0_repacked_k_ok(int64_t ne0) {
-  // Under ~8 K stages (128 values each) the two __syncthreads per stage cost
-  // more than the layout saves: K=320 measured -51%, K=640 -8%, K>=1024 wins.
-  static const int64_t min_k = [] {
-    const char* env = std::getenv("VLLM_GFX906_Q8_REPACK_MIN_K");
-    return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 1024;
-  }();
-  return ne0 >= min_k;
-}
-static int64_t gguf_q8_0_repacked_min_tokens() {
-  static const int64_t min_tokens = [] {
-    const char* env = std::getenv("VLLM_GFX906_Q8_REPACK_MIN_TOKENS");
-    return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 1;
-  }();
-  return min_tokens;
-}
-
 // One thread per 32-value sub-block: copy the payload into the qs plane and the
 // f16 scale into the scale plane of its expert block.
 __global__ void repack_q8_0_two_plane_kernel(const uint8_t* __restrict__ src,
@@ -3129,12 +3100,12 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   int64_t padded = (col + 512 - 1) / 512 * 512;
   int64_t batch = X.sizes()[0];
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
+  // A registered buffer is only ever handed here by the packed-layout dispatch
+  // in gguf.py (which owns the token/K crossover), and its rows are not
+  // readable as canonical blocks, so registration alone decides the kernel.
   gguf_q8_0_repacked_meta rp;
-  if (type == 8 && gguf_q8_0_repacked_mmq_enabled() &&
-      batch >= gguf_q8_0_repacked_min_tokens() &&
-      gguf_q8_0_repacked_meta_of(W.data_ptr(), &rp) && rp.ne0 == col &&
-      rp.ne1 == row && rp.experts == 1 && batch > 0 &&
-      gguf_q8_0_repacked_k_ok(col)) {
+  if (type == 8 && gguf_q8_0_repacked_meta_of(W.data_ptr(), &rp) &&
+      rp.ne0 == col && rp.ne1 == row && rp.experts == 1 && batch > 0) {
     // The repacked tile writes every in-range output, so the zero fill the
     // canonical path needs to pad its clamped columns is not required.
     at::Tensor Y = torch::empty({batch, row},
