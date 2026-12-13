@@ -1066,6 +1066,54 @@ static int q8_0_row_tile_min_rows() {
   return min_rows;
 }
 
+// Rows per wave for the Q8_0 dense mat-vec, or 0 for the generic two-rows-per-
+// block kernel. The row-tile kernel keeps one activation slice in registers and
+// walks `R` weight rows of the same output-wave with it, so it only pays where
+// the launch still has enough waves to fill the GPU, and it removes the second
+// (idle-tail) row of the generic block for odd row counts.
+static int q8_0_row_tile_plan(int row, int col, int vecs) {
+  static const int mode = [] {
+    const char* env = std::getenv("VLLM_GFX906_Q8_DENSE_MODE");
+    if (env != nullptr && env[0] >= '0' && env[0] <= '4' && env[1] == '\0') {
+      return env[0] - '0';
+    }
+    const char* ladder = std::getenv("VLLM_GFX906_Q8_GEMV_LADDER");
+    if (ladder != nullptr && ladder[0] == '0') {
+      return -1;
+    }
+    return -2;
+  }();
+  if (vecs < 1 || vecs > 4) {
+    return 0;
+  }
+  if (mode >= 0) {
+    return mode;
+  }
+  if (mode == -1) {
+    return row >= q8_0_row_tile_min_rows() ? q8_0_row_tile() : 0;
+  }
+  // Auto, measured on gfx906 (results/kernel/moe/l1-full, notes/14): the
+  // row-tile kernel only pays when one wavefront's serial row group is still
+  // one of thousands in flight, i.e. for very tall outputs like lm_head; at
+  // rows 128..5120 it is 8-44% slower than the generic two-rows-per-block
+  // kernel because the wave count (rows/R) stops covering the memory latency.
+  // A narrow row (<= 1024 columns, 32 Q8_0 blocks) makes that worse, so those
+  // stay on the generic kernel at every row count.
+  if (col <= 1024) {
+    return 0;
+  }
+  return row >= q8_0_row_tile_min_rows() ? q8_0_row_tile() : 0;
+}
+
+// [gfx906-q8ops] Q8_0 multi-vector decode arm (vecs 5..8). 0 = off.
+static int q8_0_multivec_rows() {
+  static const int rows = [] {
+    const char* env = std::getenv("VLLM_GFX906_Q8_MULTIVEC");
+    return env == nullptr ? 0 : std::max(0, std::atoi(env));
+  }();
+  return rows;
+}
+
 template <typename scalar_t>
 static bool try_mul_mat_vec_k45_planar_wide(
     const void* W, const void* quant_X, scalar_t* dst, int col, int row,
@@ -1316,17 +1364,36 @@ static void ggml_mul_mat_vec_q8_dispatch(
           W, quant_X, dst, col, row, vecs, stream, dst_stride);
       break;
     case 8:
-      if (vecs >= 1 && vecs <= 4 && row >= q8_0_row_tile_min_rows() &&
-          q8_0_row_tile() == 2) {
-        mul_mat_vec_q8_0_q8_1_row_tile_cuda<scalar_t, 2>(
-            W, quant_X, dst, col, row, vecs, stream, dst_stride);
-      } else if (vecs >= 1 && vecs <= 4 && row >= q8_0_row_tile_min_rows() &&
-                 q8_0_row_tile() == 4) {
-        mul_mat_vec_q8_0_q8_1_row_tile_cuda<scalar_t, 4>(
-            W, quant_X, dst, col, row, vecs, stream, dst_stride);
-      } else {
-        mul_mat_vec_q8_0_q8_1_cuda<scalar_t>(
-            W, quant_X, dst, col, row, vecs, stream, dst_stride);
+      // [gfx906-q8ops] vecs 5..8: one weight read for all activation columns.
+      // The generic path splits nvecs>4 across grid.y (gguf_mmvq_grid_vecs),
+      // which re-streams the weight row once per token.
+      if (vecs >= 5 && vecs <= 8 && q8_0_multivec_rows() > 0) {
+        if (q8_0_multivec_rows() == 1) {
+          mul_mat_vec_q8_0_q8_1_multivec_cuda<scalar_t, 1, 8>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+        } else {
+          mul_mat_vec_q8_0_q8_1_multivec_cuda<scalar_t, 2, 8>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+        }
+        break;
+      }
+      switch (q8_0_row_tile_plan(row, col, vecs)) {
+        case 1:
+          mul_mat_vec_q8_0_q8_1_row_tile_cuda<scalar_t, 1>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+          break;
+        case 2:
+          mul_mat_vec_q8_0_q8_1_row_tile_cuda<scalar_t, 2>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+          break;
+        case 4:
+          mul_mat_vec_q8_0_q8_1_row_tile_cuda<scalar_t, 4>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+          break;
+        default:
+          mul_mat_vec_q8_0_q8_1_cuda<scalar_t>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+          break;
       }
       break;
     case 10:

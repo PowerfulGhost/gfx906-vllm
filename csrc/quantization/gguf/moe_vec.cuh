@@ -105,6 +105,20 @@ static bool try_moe_vec_small_k(
 }
 
 template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
+          vec_dot_q_cuda_t dot, bool INDIRECT = false, int LANES = 64,
+          int ROWS = GGML_CUDA_MMV_Y>
+static void launch_moe_vec_plan(
+    const void* vx, const void* vy, scalar_t* dst, const int* topk_ids,
+    int top_k, int tokens, int ncols, int nrows, int token_stride,
+    cudaStream_t stream) {
+  moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, dot, LANES, INDIRECT>
+      <<<dim3((nrows + ROWS - 1) / ROWS, 1, tokens * top_k),
+         dim3(LANES, ROWS), 0, stream>>>(
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
+          INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
+}
+
+template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
           vec_dot_q_cuda_t dot, bool INDIRECT = false>
 static void launch_moe_vec(
     const void* vx, const void* vy, scalar_t* dst, const int* topk_ids,
@@ -115,11 +129,8 @@ static void launch_moe_vec(
           stream)) {
     return;
   }
-  moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, dot, 0, INDIRECT>
-      <<<dim3((nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y, 1,
-               tokens * top_k), dim3(WARP_SIZE, GGML_CUDA_MMV_Y), 0, stream>>>(
-          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
-            INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
+  launch_moe_vec_plan<scalar_t, qk, qi, block_q_t, vdr, dot, INDIRECT>(
+      vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
 #ifdef USE_ROCM
@@ -270,6 +281,45 @@ static void moe_vec_q5_1_q8_1_cuda(const void* vx, const void* vy,
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
+#ifdef USE_ROCM
+// Q8_0 MoE decode mat-vec geometry. LANES lanes cooperate on one weight row, so
+// 64/LANES rows share a wavefront and ROWS rows (one routed expert) per block.
+// `LANES == WARP_SIZE` is the historical one-row-per-wave mapping; the narrower
+// mappings give a wave several independent weight streams at once, which is what
+// the decode GEMV is short of.
+//   0 = 64x2, 1 = 32x2, 2 = 32x4, 3 = 16x4, 4 = 16x8, 5 = 64x1, 6 = 16x2,
+//   7 = 64x4, 8 = 64x8, 9 = 32x8
+enum { GFX906_Q8_MOE_GEMV_MODES = 10 };
+
+static inline int gfx906_q8_moe_gemv_auto_mode(const int blocks_per_row) {
+  // Measured on gfx906 (results/kernel/moe/l1-moe, 512 experts, top-11):
+  // a 640-wide expert row is 20 blocks, which the 64-lane mapping cannot tile
+  // (16 + a 4-block tail at 25% lane occupancy) while 16 lanes tile it exactly
+  // in 5 iterations: 16x8 beats 64x2 by 10-17% at 1..4 tokens. Wide expert rows
+  // (2560 = 80 blocks) tile exactly at every width and the narrow mappings lose
+  // 8-13% there, so they keep the one-row-per-wavefront mapping.
+  if (blocks_per_row >= 16 && blocks_per_row <= 32 && blocks_per_row % 4 == 0) {
+    return 4;
+  }
+  return 0;
+}
+
+static inline int gfx906_q8_moe_gemv_mode(const int blocks_per_row) {
+  static const int mode = [] {
+    const char* ladder = std::getenv("VLLM_GFX906_Q8_GEMV_LADDER");
+    if (ladder != nullptr && ladder[0] == '0') {
+      return 0;
+    }
+    const char* env = std::getenv("VLLM_GFX906_Q8_GEMV_MODE");
+    if (env != nullptr && env[0] >= '0' && env[0] <= '9' && env[1] == '\0') {
+      return env[0] - '0';
+    }
+    return -1;
+  }();
+  return mode < 0 ? gfx906_q8_moe_gemv_auto_mode(blocks_per_row) : mode;
+}
+#endif
+
 template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q8_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
@@ -277,9 +327,80 @@ static void moe_vec_q8_0_q8_1_cuda(const void* vx, const void* vy,
                                    const int ncols, const int nrows,
                                    const int token_stride,
                                    cudaStream_t stream) {
+#ifdef USE_ROCM
+  if (!try_moe_vec_small_k<scalar_t, QK8_0, QI8_0, block_q8_0,
+                           VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT>(
+          vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride,
+          stream)) {
+    switch (gfx906_q8_moe_gemv_mode(ncols / QK8_0)) {
+      case 1:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            32, 2>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 2:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            32, 4>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 3:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            16, 4>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 4:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            16, 8>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 5:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            64, 1>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 6:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            16, 2>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 7:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            64, 4>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 8:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            64, 8>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      case 9:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            32, 8>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+      default:
+        launch_moe_vec_plan<scalar_t, QK8_0, QI8_0, block_q8_0,
+                            VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, INDIRECT,
+                            64, 2>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                   nrows, token_stride, stream);
+        return;
+    }
+  }
+  return;
+#else
   launch_moe_vec<scalar_t, QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ,
                  vec_dot_q8_0_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
+#endif
 }
 
 template <typename scalar_t, bool INDIRECT = false>

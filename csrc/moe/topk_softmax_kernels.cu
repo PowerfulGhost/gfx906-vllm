@@ -16,6 +16,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include <cuda_runtime.h>
@@ -721,6 +723,236 @@ struct TopkConstants
 };
 } // namespace detail
 
+// ================= Wide-router top-k by rank (gfx906) ==================
+// One row per block, one expert per thread. Expert i's rank is
+//   #{j : key_j > key_i or (key_j == key_i and j < i)}
+// on ordered float bits, so selecting k experts costs one pass of n_expert
+// independent compares instead of n_expert_used dependent argmax butterflies.
+// The scores are built with the same operation order as the `topkGating`
+// selection loop (same lane layout, same butterfly reductions, same clamping),
+// so ids and weights are identical rather than merely equivalent.
+#if defined(USE_ROCM)
+static bool topk_rank_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("VLLM_GFX906_TOPK_RANK");
+        if (env != nullptr) {
+            return env[0] != '0';
+        }
+        return get_device_prop()->gcnArchName[0] == 'g' &&
+               std::strncmp(get_device_prop()->gcnArchName, "gfx906", 6) == 0;
+    }();
+    return enabled;
+}
+
+// Order keys by float order for non-negative finite values, which is all the
+// softmax/sigmoid clamp leaves behind.
+static __device__ __forceinline__ uint32_t topk_rank_ordered_bits(const float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+template <int EXPERTS, int WARP_SIZE_PARAM, typename IndType, typename InputType, ScoringFunc SF>
+__launch_bounds__(EXPERTS) __global__ void topkRank(
+    const InputType* __restrict__ input, const bool* __restrict__ finished, float* __restrict__ output,
+    IndType* __restrict__ indices, int* __restrict__ source_rows, const int num_rows, const int k,
+    const int start_expert, const bool renormalize, const float* __restrict__ bias,
+    const double routed_scaling_factor, const bool* __restrict__ is_padding) {
+    static_assert(EXPERTS == 256 || EXPERTS == 512, "one expert per thread");
+    static_assert(WARP_SIZE_PARAM == 64, "a gfx906 wave owns one row");
+    constexpr int BYTES_PER_LDG = MIN(16, (int)(sizeof(InputType) * EXPERTS));
+    using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
+    static_assert(Constants::THREADS_PER_ROW == WARP_SIZE_PARAM,
+                  "the row's reductions must span exactly one wavefront");
+    constexpr int ELTS_PER_LDG = Constants::ELTS_PER_LDG;
+    constexpr int VPT = Constants::VPT;
+    constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * WARP_SIZE_PARAM;
+    static constexpr int N_CHUNKS = EXPERTS / 32;
+
+    // Column `ii` of the lane that owns the row-chunk `lane`: mirrors the load
+    // layout of `topkGating` so the reductions accumulate the same addends in
+    // the same order.
+    const auto col = [](const int lane, const int ii) {
+        return (ii / ELTS_PER_LDG) * COLS_PER_GROUP_LDG + lane * ELTS_PER_LDG + ii % ELTS_PER_LDG;
+    };
+
+    __shared__ float raw[EXPERTS];
+    __shared__ float score[EXPERTS];
+    __shared__ __attribute__((aligned(16))) uint32_t keys[EXPERTS];
+    __shared__ float chosen[64];
+    __shared__ float row_scale;
+
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const bool is_pad_row = is_padding != nullptr && is_padding[row];
+    const bool row_is_active = finished ? !finished[row] : true;
+    const bool should_process_row = row_is_active;
+
+    float v = toFloat(input[(int64_t)row * EXPERTS + t]);
+    raw[t] = v;
+    __syncthreads();
+
+    if constexpr (SF == SCORING_SOFTMAX) {
+        if (t < WARP_SIZE_PARAM) {
+            float thread_max = raw[col(t, 0)];
+#pragma unroll
+            for (int ii = 1; ii < VPT; ++ii) {
+                thread_max = max(thread_max, raw[col(t, ii)]);
+            }
+#pragma unroll
+            for (int mask = WARP_SIZE_PARAM / 2; mask > 0; mask /= 2) {
+                thread_max = max(thread_max, VLLM_SHFL_XOR_SYNC_WIDTH(thread_max, mask, WARP_SIZE_PARAM));
+            }
+            score[t] = thread_max;
+        }
+        __syncthreads();
+        const float row_max = score[0];
+        const float e = expf(v - row_max);
+        raw[t] = e;
+        __syncthreads();
+        if (t < WARP_SIZE_PARAM) {
+            float row_sum = 0.f;
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+                row_sum += raw[col(t, ii)];
+            }
+#pragma unroll
+            for (int mask = WARP_SIZE_PARAM / 2; mask > 0; mask /= 2) {
+                row_sum += VLLM_SHFL_XOR_SYNC_WIDTH(row_sum, mask, WARP_SIZE_PARAM);
+            }
+            const float reciprocal = 1.f / row_sum;
+#pragma unroll
+            for (int ii = 0; ii < VPT; ++ii) {
+                const int c = col(t, ii);
+                const float s = raw[c] * reciprocal;
+                score[c] = (isnan(s) || isinf(s)) ? 0.f : s;
+            }
+        }
+    } else {
+        const float s = 1.0f / (1.0f + __expf(-v));
+        score[t] = (isnan(s) || isinf(s)) ? 0.f : s;
+    }
+    __syncthreads();
+
+    const float s = score[t];
+    const uint32_t key = topk_rank_ordered_bits(s);
+    keys[t] = key;
+    __syncthreads();
+
+    // Two 32-expert chunks per wave own this thread's expert; equal keys below
+    // them have a lower index, equal keys above a higher one.
+    const int wave = __builtin_amdgcn_readfirstlane(t >> 6);
+    const uint4* k4 = reinterpret_cast<const uint4*>(keys);
+    int rank = 0;
+    for (int c = 0; c < 2 * wave; ++c) {
+        uint4 q[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            q[u] = k4[c * 8 + u];
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            rank += (q[u].x >= key) + (q[u].y >= key) + (q[u].z >= key) + (q[u].w >= key);
+        }
+    }
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc) {
+        const int c = 2 * wave + cc;
+        uint4 q[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            q[u] = k4[c * 8 + u];
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int jb = c * 32 + 4 * u;
+            rank += (q[u].x > key) + ((q[u].x == key) & (jb + 0 < t));
+            rank += (q[u].y > key) + ((q[u].y == key) & (jb + 1 < t));
+            rank += (q[u].z > key) + ((q[u].z == key) & (jb + 2 < t));
+            rank += (q[u].w > key) + ((q[u].w == key) & (jb + 3 < t));
+        }
+    }
+    for (int c = 2 * wave + 2; c < N_CHUNKS; ++c) {
+        uint4 q[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            q[u] = k4[c * 8 + u];
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            rank += (q[u].x > key) + (q[u].y > key) + (q[u].z > key) + (q[u].w > key);
+        }
+    }
+
+    if (rank < k) {
+        indices[(int64_t)k * row + rank] =
+            is_pad_row ? static_cast<IndType>(-1) : static_cast<IndType>(should_process_row ? t : EXPERTS);
+        chosen[rank] = s;
+    }
+    __syncthreads();
+
+    if (t == 0) {
+        float selected_sum = 0.f;
+        if (renormalize) {
+            for (int r = 0; r < k; ++r) {
+                selected_sum += chosen[r];
+            }
+        }
+        float row_factor = static_cast<float>(routed_scaling_factor);
+        if (renormalize) {
+            const float denom = selected_sum > 0.f ? selected_sum : 1.f;
+            row_factor /= denom;
+        }
+        row_scale = row_factor;
+    }
+    __syncthreads();
+
+    if (t < k) {
+        const int64_t idx = (int64_t)k * row + t;
+        output[idx] = chosen[t] * row_scale;
+        source_rows[idx] = t * num_rows + row;
+    }
+}
+
+template <typename IndType, typename InputType, ScoringFunc SF>
+static bool topk_rank_launch(const InputType* gating_output, float* topk_weights, IndType* topk_indices,
+    int* token_expert_indices, const int num_tokens, const int num_experts, const int topk, const bool renormalize,
+    const float* bias, const double routed_scaling_factor, cudaStream_t stream, const bool* is_padding) {
+    // The rank kernel wins 25% for one to sixteen rows but loses at 64 (the
+    // one-expert-per-thread block spends 8 waves on 512 compares where the
+    // butterfly kernel spends 11 dependent rounds on 4 rows), so wide batches
+    // keep the existing kernel. Decode and MTP verify are both <= 16.
+    if (!topk_rank_enabled() || bias != nullptr || token_expert_indices == nullptr ||
+        topk <= 0 || topk > 64 || topk > num_experts || num_tokens <= 0 ||
+        num_tokens > 16) {
+        return false;
+    }
+    // One row per wavefront is what makes the tie term wave-uniform; 16-bit
+    // routers with 256 experts pack two rows per wave in the reference layout,
+    // so they keep the existing kernel.
+    if (num_experts == 512) {
+        constexpr int BYTES = MIN(16, (int)(sizeof(InputType) * 512));
+        using C = detail::TopkConstants<512, BYTES, 64, InputType>;
+        if constexpr (C::THREADS_PER_ROW == 64) {
+            topkRank<512, 64, IndType, InputType, SF><<<num_tokens, 512, 0, stream>>>(
+                gating_output, nullptr, topk_weights, topk_indices, token_expert_indices, num_tokens,
+                topk, 0, renormalize, nullptr, routed_scaling_factor, is_padding);
+            return true;
+        }
+    }
+    if (num_experts == 256) {
+        constexpr int BYTES = MIN(16, (int)(sizeof(InputType) * 256));
+        using C = detail::TopkConstants<256, BYTES, 64, InputType>;
+        if constexpr (C::THREADS_PER_ROW == 64) {
+            topkRank<256, 64, IndType, InputType, SF><<<num_tokens, 256, 0, stream>>>(
+                gating_output, nullptr, topk_weights, topk_indices, token_expert_indices, num_tokens,
+                topk, 0, renormalize, nullptr, routed_scaling_factor, is_padding);
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 template <int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG, typename IndType, typename InputType, ScoringFunc SF>
 void topkGatingLauncherHelper(const InputType* input, const bool* finished, float* output, IndType* indices,
     int* source_row, const int num_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
@@ -843,6 +1075,14 @@ void topkGatingKernelLauncher(
             routed_scaling_factor, is_padding);
         return;
     }
+#if defined(USE_ROCM)
+    if (topk_rank_launch<IndType, InputType, SF>(
+            gating_output, topk_weights, topk_indices, token_expert_indices,
+            num_tokens, num_experts, topk, renormalize, bias,
+            routed_scaling_factor, stream, is_padding)) {
+        return;
+    }
+#endif
     switch (num_experts) {
         case 1:
             LAUNCH_TOPK(1, WARPS_PER_TB, BYTES_PER_LDG_POWER_OF_2);

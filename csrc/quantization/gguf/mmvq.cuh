@@ -293,6 +293,137 @@ static void mul_mat_vec_q8_0_q8_1_row_tile_cuda(
             dst_stride < 0 ? nrows : dst_stride);
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// [gfx906-q8ops] Q8_0 decode candidates.  Both read the canonical block_q8_0 layout, so they need
+// no load-time repack and no extra VRAM.  Kill switches: VLLM_GFX906_Q8_MULTIVEC (0=off, 1|2 =
+// rows per block) and VLLM_GFX906_Q8_FEWROWS_MAX_ROWS (0=off).
+// ---------------------------------------------------------------------------------------------
+
+// One weight read for NVEC (<=8) activation columns: the accumulator array lives in registers and
+// the K loop is shared, so the weight row is streamed once instead of once per token.
+template <typename scalar_t, int ROWS, int NVEC>
+static __global__ __launch_bounds__(ROWS * 64) void mul_mat_vec_q8_0_q8_1_multivec(
+    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
+    const int ncols, const int nrows, const int nvecs, const int dst_stride) {
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int grp = threadIdx.x / WARP_SIZE;
+  const int row = blockIdx.x * ROWS + grp;
+  const int nb = ncols / QK8_0;
+  const int q8_blocks_per_vec = ((ncols + 512 - 1) / 512 * 512) / QK8_1;
+  const int wrow = row < nrows ? row : nrows - 1;
+  const uint32_t rmask = row < nrows ? 0xffffu : 0u;
+  const block_q8_0 * w = static_cast<const block_q8_0 *>(vx) + (size_t) wrow * nb;
+  const block_q8_1 * x = static_cast<const block_q8_1 *>(vy);
+
+  float tmp[NVEC];
+#pragma unroll
+  for (int v = 0; v < NVEC; ++v) {
+    tmp[v] = 0.0f;
+  }
+
+  for (int b = lane; b < nb; b += WARP_SIZE) {
+    const block_q8_0 * wb = w + b;
+    const uint16_t d_bits = __half_as_ushort(wb->d) & (uint16_t) rmask;
+    const float dw = __half2float(__ushort_as_half(d_bits));
+#pragma unroll
+    for (int v = 0; v < NVEC; ++v) {
+      if (v >= nvecs) {
+        break;
+      }
+      const block_q8_1 * xb = x + (size_t) v * q8_blocks_per_vec + b;
+      const float dx = __low2float(xb->ds);
+      int dot = 0;
+#pragma unroll
+      for (int i = 0; i < QK8_0 / 4; ++i) {
+        dot = __dp4a(get_int_from_int8(wb->qs, i),
+                     get_int_from_int8_aligned(xb->qs, i), dot);
+      }
+      tmp[v] += dw * dx * static_cast<float>(dot);
+    }
+  }
+
+#pragma unroll
+  for (int v = 0; v < NVEC; ++v) {
+    if (v >= nvecs) {
+      break;
+    }
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+      tmp[v] += VLLM_SHFL_XOR_SYNC(tmp[v], mask);
+    }
+    if (lane == 0 && row < nrows) {
+      dst[(size_t) v * dst_stride + row] = static_cast<scalar_t>(tmp[v]);
+    }
+  }
+}
+
+template <typename scalar_t, int ROWS, int NVEC>
+static void mul_mat_vec_q8_0_q8_1_multivec_cuda(
+    const void * vx, const void * vy, scalar_t * dst, const int ncols, const int nrows,
+    const int nvecs, cudaStream_t stream, const int dst_stride = -1) {
+  const dim3 grid((nrows + ROWS - 1) / ROWS, 1, 1);
+  mul_mat_vec_q8_0_q8_1_multivec<scalar_t, ROWS, NVEC>
+      <<<grid, ROWS * WARP_SIZE, 0, stream>>>(
+          vx, vy, dst, ncols, nrows, nvecs, dst_stride < 0 ? nrows : dst_stride);
+}
+
+// Few output rows, long K: one block per row, the K loop split across the block, one shared-memory
+// reduction per column.  Only worth it when nrows is much smaller than the CU count.
+template <typename scalar_t, int THREADS>
+static __global__ __launch_bounds__(THREADS) void mul_mat_vec_q8_0_q8_1_fewrows(
+    const void * __restrict__ vx, const void * __restrict__ vy, scalar_t * __restrict__ dst,
+    const int ncols, const int nrows, const int nvecs, const int dst_stride) {
+  const int row = blockIdx.x;
+  const int nb = ncols / QK8_0;
+  const int q8_blocks_per_vec = ((ncols + 512 - 1) / 512 * 512) / QK8_1;
+  const block_q8_0 * w = static_cast<const block_q8_0 *>(vx) + (size_t) row * nb;
+  const block_q8_1 * x = static_cast<const block_q8_1 *>(vy);
+  __shared__ float red[THREADS];
+
+  float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const int vmax = nvecs < 4 ? nvecs : 4;
+  for (int b = threadIdx.x; b < nb; b += THREADS) {
+    const block_q8_0 * wb = w + b;
+    const float dw = __half2float(wb->d);
+    for (int v = 0; v < vmax; ++v) {
+      const block_q8_1 * xb = x + (size_t) v * q8_blocks_per_vec + b;
+      const float dx = __low2float(xb->ds);
+      int dot = 0;
+#pragma unroll
+      for (int i = 0; i < QK8_0 / 4; ++i) {
+        dot = __dp4a(get_int_from_int8(wb->qs, i),
+                     get_int_from_int8_aligned(xb->qs, i), dot);
+      }
+      tmp[v] += dw * dx * static_cast<float>(dot);
+    }
+  }
+
+  for (int v = 0; v < vmax; ++v) {
+    red[threadIdx.x] = tmp[v];
+    __syncthreads();
+    for (int s = THREADS / 2; s > 0; s >>= 1) {
+      if (threadIdx.x < s) {
+        red[threadIdx.x] += red[threadIdx.x + s];
+      }
+      __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+      dst[(size_t) v * dst_stride + row] = static_cast<scalar_t>(red[0]);
+    }
+    __syncthreads();
+  }
+}
+
+template <typename scalar_t, int THREADS>
+static void mul_mat_vec_q8_0_q8_1_fewrows_cuda(
+    const void * vx, const void * vy, scalar_t * dst, const int ncols, const int nrows,
+    const int nvecs, cudaStream_t stream, const int dst_stride = -1) {
+  mul_mat_vec_q8_0_q8_1_fewrows<scalar_t, THREADS>
+      <<<nrows, THREADS, 0, stream>>>(
+          vx, vy, dst, ncols, nrows, nvecs, dst_stride < 0 ? nrows : dst_stride);
+}
+
 template<typename scalar_t>
 static void mul_mat_vec_q2_K_q8_1_cuda(const void * vx, const void * vy, scalar_t * dst, const int ncols, const int nrows, const int nvecs, cudaStream_t stream, const int dst_stride = -1) {
     const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
