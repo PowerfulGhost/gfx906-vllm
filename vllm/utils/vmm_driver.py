@@ -488,6 +488,13 @@ class HipVmmDriver(VmmDriver):
         return divmod(version.value // 100000, 100)
 
     def unusable_runtime_reason(self, device_index: int) -> str | None:
+        # gfx906 (MI50/MI60): on ROCm 7.14 hipMemSetAccess on a multi-allocation
+        # reservation spins inside the HIP runtime instead of returning an
+        # error, so the probe below hangs engine startup indefinitely. VMM
+        # export is not needed for gfx906 serving, so declare it unusable
+        # without probing.
+        if _is_gfx906(device_index):
+            return "HIP VMM probing is disabled on gfx906 (hipMemSetAccess hangs)"
         if not _set_access_fails_within_reservation(self, device_index):
             return None
         major, minor = self.runtime_version()
@@ -509,6 +516,20 @@ class HipVmmDriver(VmmDriver):
         self._check(self._lib.hipGetDevice(ctypes.byref(device)))
         if device.value != device_index:
             self._check(self._lib.hipSetDevice(device_index))
+
+
+def _is_gfx906(device_index: int) -> bool:
+    """Whether the device is a gfx906 (MI50/MI60) part."""
+    import torch
+
+    if torch.version.hip is None:
+        return False
+    try:
+        return torch.cuda.get_device_properties(
+            device_index
+        ).gcnArchName.startswith("gfx906")
+    except Exception:
+        return False
 
 
 def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -> bool:
