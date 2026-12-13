@@ -2104,6 +2104,93 @@ def get_gguf_weight_type_map(
     return weight_type_map
 
 
+# Checkpoint mmaps outlive loading: each worker keeps the whole GGUF file mapped
+# (`GGUFReader.data` is an `np.memmap`), so a TP8 worker carries ~220 GiB of
+# virtual address space for a file it has already copied to VRAM. On gfx906 that
+# VA/ page-table population costs seconds per kernel batch, so the mappings are
+# released once the model is fully built. Opt-in until validated.
+_GGUF_CHECKPOINT_READERS: list[Any] = []
+
+
+def _gguf_unmap_checkpoint_enabled() -> bool:
+    return os.getenv("VLLM_GFX906_UNMAP_CHECKPOINT", "0").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _vm_size_gib() -> tuple[float, float]:
+    """(VmSize, VmRSS) of this process in GiB."""
+    size = rss = 0.0
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmSize:"):
+                    size = int(line.split()[1]) / (1 << 20)
+                elif line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) / (1 << 20)
+    except OSError:
+        pass
+    return size, rss
+
+
+def release_gguf_checkpoint_mappings() -> None:
+    """Drop the checkpoint mappings once every weight has been copied out.
+
+    The VA is released with `munmap` when nothing references a mapping any more;
+    otherwise the resident pages are dropped with `MADV_DONTNEED` (safe for a
+    read-only copy-on-write mapping: a later access re-reads the file).
+    """
+    if not _gguf_unmap_checkpoint_enabled() or not _GGUF_CHECKPOINT_READERS:
+        return
+    import gc
+    import mmap as _mmap
+
+    before_size, before_rss = _vm_size_gib()
+    readers = _GGUF_CHECKPOINT_READERS[:]
+    _GGUF_CHECKPOINT_READERS.clear()
+    count = len(readers)
+    for entry in readers:
+        reader, path = entry if isinstance(entry, tuple) else (entry, None)
+        handle = getattr(getattr(reader, "data", None), "_mmap", None)
+        if handle is None:
+            continue
+        with suppress(AttributeError, OSError, ValueError):
+            handle.madvise(_mmap.MADV_DONTNEED)
+        with suppress(Exception):
+            handle.close()
+        with suppress(Exception):
+            reader.data = None
+        with suppress(Exception):
+            reader.tensors.clear()
+    # Drop the page cache for the checkpoint files too: the weights are already
+    # in VRAM, so the cached pages only add memory pressure (measured: ~45% of
+    # the per-segment stall on a 188 GiB checkpoint).
+    for path in {entry[1] for entry in readers if isinstance(entry, tuple)}:
+        if not path:
+            continue
+        with suppress(Exception):
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+    del readers
+    gc.collect()
+    after_size, after_rss = _vm_size_gib()
+    logger.info(
+        "gfx906: released %d checkpoint mappings, VmSize %.1f GB -> %.1f GB "
+        "(RSS %.1f -> %.1f GB)",
+        count,
+        before_size,
+        after_size,
+        before_rss,
+        after_rss,
+    )
+
+
 def gguf_quant_weights_iterator(
     gguf_file: str, gguf_to_hf_name_map: dict[str, str]
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -2118,9 +2205,10 @@ def gguf_quant_weights_iterator(
 
     # Copy-on-write mappings keep loader transforms safe while avoiding a
     # full host copy of large tensors such as the Qwen4Exp PLE table.
-    readers = [
-        read_gguf(shard, mode="c") for shard in get_gguf_shard_files(gguf_file)
-    ]
+    shard_paths = get_gguf_shard_files(gguf_file)
+    readers = [read_gguf(shard, mode="c") for shard in shard_paths]
+    if _gguf_unmap_checkpoint_enabled():
+        _GGUF_CHECKPOINT_READERS.extend(zip(readers, shard_paths, strict=True))
 
     for reader in readers:
         for tensor in reader.tensors:
