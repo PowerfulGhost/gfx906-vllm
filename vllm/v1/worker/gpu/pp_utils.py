@@ -11,10 +11,13 @@ import torch
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+logger = init_logger(__name__)
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -119,6 +122,58 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
+
+    def warmup_communicators(self) -> None:
+        """Materialise the PP stage-boundary and sampled-token communicators.
+
+        Invariant: the PP P2P communicator must exist before any collective is
+        posted on this group. RCCL creates the 2-rank P2P communicator lazily on
+        the first send/recv; on the first request that race against the
+        sampled-token broadcast wedges the matched send/recv pair and the whole
+        pipeline. One blocking exchange with each neighbour during worker
+        warmup creates it while no collective is in flight.
+
+        Every PP rank must call this from the same point in worker init
+        (`Worker.compile_or_warm_up_model`). Even group ranks send first and odd
+        ones receive first, so for every boundary one side sends in round 1 and
+        the other receives in round 1: no rank waits on a peer that is itself
+        waiting.
+        """
+        pp_group = get_pp_group()
+        if pp_group.world_size <= 1:
+            return
+
+        rank_in_group = pp_group.rank_in_group
+        tensor = torch.zeros(1, dtype=torch.int64, device=self.device)
+
+        def send() -> None:
+            if not pp_group.is_last_rank:
+                pp_group.send_tensor_dict(
+                    {"pp_warmup": tensor}, dst=rank_in_group + 1
+                )
+
+        def recv() -> None:
+            if not pp_group.is_first_rank:
+                received = pp_group.recv_tensor_dict(src=rank_in_group - 1)
+                assert received is not None and received["pp_warmup"].item() == 0
+
+        if rank_in_group % 2 == 0:
+            send()
+            recv()
+        else:
+            recv()
+            send()
+
+        # Materialise the broadcast communicator (a sibling of the PP device
+        # group), so the first request does no lazy NCCL communicator creation.
+        broadcast = self.broadcasts["sampled"]
+        if self.is_last_rank:
+            broadcast.send({"tokens": tensor})
+        else:
+            broadcast.recv({"tokens": (1,)})
+        logger.info_once(
+            "gfx906 PP warmup: stage P2P and broadcast communicators materialised"
+        )
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1

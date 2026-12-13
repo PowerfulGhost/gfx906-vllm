@@ -232,6 +232,14 @@ if TYPE_CHECKING:
 # can stay unreaped and the stage-1 forward waits in wait_for_comm forever.
 VLLM_GFX906_SYNC_PP = os.getenv("VLLM_GFX906_SYNC_PP", "0").lower() in {"1", "true", "yes", "on"}
 
+# gfx906: materialise the PP stage-boundary P2P communicators (and the
+# sampled-token broadcast sibling) before serving. RCCL creates the 2-rank P2P
+# communicator lazily on the first send/recv; on the first request that races
+# the sampled-token broadcast posted by the earlier stages, and the matched
+# send/recv pair never completes (notes/17 §5). Creating the communicators
+# during worker warmup, when no collective is in flight, removes the race.
+VLLM_GFX906_PP_WARMUP = os.getenv("VLLM_GFX906_PP_WARMUP", "0").lower() in {"1", "true", "yes", "on"}
+
 class AsyncIntermediateTensors(IntermediateTensors):
     """IntermediateTensors with lazy comm synchronization"""
 
@@ -1453,6 +1461,12 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # Materialise the PP communicators while no collective is in flight
+        # (see VLLM_GFX906_PP_WARMUP). All PP ranks run this together.
+        if VLLM_GFX906_PP_WARMUP:
+            pp_handler = getattr(self.model_runner, "pp_handler", None)
+            if pp_handler is not None:
+                pp_handler.warmup_communicators()
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
             return self._compile_or_warm_up_model()
