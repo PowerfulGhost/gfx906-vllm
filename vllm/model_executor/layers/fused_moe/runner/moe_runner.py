@@ -42,7 +42,6 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
-from vllm.model_executor.layers.wedge_trace import wt
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
@@ -665,21 +664,17 @@ class MoERunner(MoERunnerInterface):
         ):
             # The kernel's own routing would send padding rows to experts; use
             # vLLM's top-k, which marks them -1.
-            wt("moe.route_pre", hidden_states.device)
             topk_weights, topk_ids = self.router.select_experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 topk_indices_dtype=torch.int32,
                 input_ids=input_ids,
             )
-            wt("moe.route_post", hidden_states.device)
             if not self.router.masks_padding:
                 topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
-            wt("moe.apply_pre", hidden_states.device)
             fused_out = self.routed_experts.forward_monolithic_routed(
                 hidden_states, topk_weights, topk_ids
             )
-            wt("moe.apply_post", hidden_states.device)
         elif self.routed_experts.quant_method.is_monolithic:
             # Monolithic kernels: pass router_logits to routed_experts
             router_logits = self.router.prepare_monolithic_logits(router_logits)
@@ -692,16 +687,13 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
-            wt("moe.route_pre", hidden_states.device)
             topk_weights, topk_ids = self.router.select_experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
                 input_ids=input_ids,
             )
-            wt("moe.route_post", hidden_states.device)
 
-            wt("moe.apply_pre", hidden_states.device)
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
                 topk_weights=topk_weights,
@@ -709,7 +701,6 @@ class MoERunner(MoERunnerInterface):
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
             )
-            wt("moe.apply_post", hidden_states.device)
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -1019,14 +1010,12 @@ class MoERunner(MoERunnerInterface):
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
         if self.gate is not None:
-            wt("moe.gate_pre", hidden_states.device)
             if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
                     self, hidden_states, self._combined_gate_weight, None
                 )
             else:
                 router_logits, _ = self.gate(hidden_states)
-            wt("moe.gate_post", hidden_states.device)
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once
