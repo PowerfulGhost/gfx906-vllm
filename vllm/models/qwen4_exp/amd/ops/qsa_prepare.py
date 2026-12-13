@@ -597,6 +597,30 @@ def _qsa_prepare_kernel(
                     tl.store(tail + 2, pos_w.to(tl.int64), mask=valid_slot)
 
 
+def derive_main_q_heads(
+    main_qkv_width: int, main_head_dim: int, num_main_kv_heads: int
+) -> int:
+    """Query-head count of the packed main `[q|gate, k, v]` projection.
+
+    Each query head carries its gate in the adjacent head slot, so a rank's
+    projection is ``2 * (num_q_heads + num_kv_heads)`` head-sized rows. A K/V
+    shard that is not a whole number of heads would otherwise be silently
+    absorbed into a wrong query-head count.
+    """
+    if main_qkv_width % (2 * main_head_dim):
+        raise ValueError(
+            f"main qkv width {main_qkv_width} is not 2 x head_dim "
+            f"({2 * main_head_dim}) aligned"
+        )
+    num_q_heads = main_qkv_width // (2 * main_head_dim) - num_main_kv_heads
+    if num_q_heads < 1:
+        raise ValueError(
+            f"main qkv width {main_qkv_width} holds no query heads after "
+            f"{num_main_kv_heads} KV heads"
+        )
+    return num_q_heads
+
+
 def qsa_prepare(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -628,12 +652,15 @@ def qsa_prepare(
     main_k_scale: float,
     main_v_scale: float,
     main_gate_out: torch.Tensor | None = None,
+    num_main_q_heads: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
     and returns its Q and gate. `main_gate_out` lets the gate land in a
     caller-owned buffer, e.g. one that outlives an opaque custom op.
+    `num_main_q_heads` is the attention layer's head count; the width-derived
+    count is only a cross-check.
     """
     num_tokens = q.shape[0]
     scale_bytes = 4 if main_kv_cache.dtype == torch.int8 else 0
@@ -647,7 +674,17 @@ def qsa_prepare(
             for size, stride in zip(main_kv_cache.shape[:-1], main_kv_cache.stride())
         )
     num_main_kv_heads = main_kv_cache.shape[2]
-    num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
+    derived_q_heads = derive_main_q_heads(
+        main_qkv.shape[1], main_head_dim, num_main_kv_heads
+    )
+    if num_main_q_heads is None:
+        num_main_q_heads = derived_q_heads
+    elif num_main_q_heads != derived_q_heads:
+        raise ValueError(
+            f"main qkv width {main_qkv.shape[1]} with head_dim {main_head_dim} "
+            f"and {num_main_kv_heads} cached KV heads implies {derived_q_heads} "
+            f"query heads, but the attention layer has {num_main_q_heads}"
+        )
     main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
     if main_gate_out is None:
         main_gate_out = torch.empty_like(main_q_out)

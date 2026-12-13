@@ -351,6 +351,7 @@ class QSAIndexer(nn.Module):
             main_k_scale=attn._k_scale_float,
             main_v_scale=attn._v_scale_float,
             main_gate_out=None if gate_out is None else gate_out[:num_tokens],
+            num_main_q_heads=attn.num_heads,
         )
         return q, main_outputs
 

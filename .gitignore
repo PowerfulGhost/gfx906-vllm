@@ -306,6 +306,7 @@ test_*.py
 !tests/v1/attention/test_gdn_metadata_builder.py
 !tests/utils_/test_host_memory_lock.py
 !tests/gfx906/test_qwen38_gguf_static.py
+!tests/gfx906/test_qsa_tp4_layout.py
 *_test.py
 *_verify.py
 *_validation.py

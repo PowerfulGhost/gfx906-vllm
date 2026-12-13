@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
 from functools import partial
@@ -1147,6 +1148,57 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             yield name
 
 
+def gguf_qkv_local_shard(
+    loaded_shard_id: str,
+    loaded_out_size: int,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    total_num_kv_heads: int,
+    num_kv_head_replicas: int,
+    head_size: int,
+    v_head_size: int,
+    tp_rank: int,
+    tp_size: int,
+) -> tuple[int, int]:
+    """Rows of a GGUF q/k/v checkpoint shard that one TP rank keeps.
+
+    A GGUF checkpoint row is a whole number of quant blocks, so shards are
+    sliced as raw rows. Q is fully partitioned and its even split is head
+    aligned, and so is K/V whenever ``num_kv_head_replicas == 1`` (TP does not
+    outnumber the KV heads) -- that case must keep the historical
+    ``loaded_out_size // tp_size`` slice byte-for-byte. Only when TP outnumbers
+    the KV heads is a head *replicated* across a group of
+    ``num_kv_head_replicas`` adjacent ranks (``num_kv_heads = max(1,
+    total_kv_heads // tp_size)``), and then K/V must keep one whole local head
+    per rank; an even split would cut a head into tp_size pieces (e.g. 512 rows
+    / 4 = 128 of a 256-row KV head for Qwen4Exp QSA at TP4).
+
+    ``VLLM_GFX906_QSA_KV_REPLICATE=1`` opts into the replication-aware slice;
+    the default preserves the historical even split.
+    """
+    if loaded_shard_id == "q":
+        shard_size = num_heads * head_size
+        return tp_rank * shard_size, shard_size
+    if loaded_shard_id not in ("k", "v"):
+        raise ValueError(
+            f"GGUF QKV shard id must be q, k or v, got {loaded_shard_id}"
+        )
+    if num_kv_head_replicas == 1 or (
+        os.getenv("VLLM_GFX906_QSA_KV_REPLICATE", "0") == "0"
+    ):
+        shard_size = loaded_out_size // tp_size
+        return tp_rank * shard_size, shard_size
+    head_size = head_size if loaded_shard_id == "k" else v_head_size
+    if loaded_out_size != total_num_kv_heads * head_size:
+        raise ValueError(
+            f"GGUF {loaded_shard_id} shard has {loaded_out_size} rows, expected "
+            f"{total_num_kv_heads} KV heads x {head_size}"
+        )
+    shard_size = num_kv_heads * head_size
+    return (tp_rank // num_kv_head_replicas) * shard_size, shard_size
+
+
 class QKVParallelLinear(StackedColumnParallelLinear):
     """Linear layers for the attention's QKV transformation.
 
@@ -1363,10 +1415,22 @@ class QKVParallelLinear(StackedColumnParallelLinear):
 
         if is_gguf_weight:
             output_dim = getattr(param, "output_dim", None)
-            shard_size = loaded_weight.size(output_dim) // self.tp_size
-            start_idx = self.tp_rank * shard_size
 
             if loaded_shard_id is not None:
+                # Replicate KV heads rather than cutting them into tp_size
+                # pieces: see gguf_qkv_local_shard.
+                start_idx, shard_size = gguf_qkv_local_shard(
+                    loaded_shard_id,
+                    loaded_weight.size(output_dim),
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    total_num_kv_heads=self.total_num_kv_heads,
+                    num_kv_head_replicas=self.num_kv_head_replicas,
+                    head_size=self.head_size,
+                    v_head_size=self.v_head_size,
+                    tp_rank=self.tp_rank,
+                    tp_size=self.tp_size,
+                )
                 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
                 param.shard_id.append(loaded_shard_id)
                 param.shard_id_map[loaded_shard_id] = len(param.data_container)
