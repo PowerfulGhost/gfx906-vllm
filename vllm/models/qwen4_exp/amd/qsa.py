@@ -767,7 +767,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # The fused prepare writes 16-bit, platform-fp8 or INT8 K/V; an Octave cache
         # is packed by do_kv_cache_update instead.
         self.use_fused_qsa_prepare = (
-            self.attn_output_gate
+            __import__("os").getenv("VLLM_GFX906_QSA_FUSED_PREPARE", "1") != "0"
+            and self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
             and self.head_dim & (self.head_dim - 1) == 0
             and self.kv_cache_dtype != "int4_per_token_head"
