@@ -370,3 +370,64 @@ chased with the now-clean instrumentation:
 llama.cpp on this same box with the same weights: **pp512 857 t/s, tg128 46.2 t/s**. So there is still
 a very large gap, but for the first time every remaining second is attributable to named code rather
 than to an unexplained "wedge".
+
+---
+
+## 13. Addendum 4: the overnight optimization loop (state at 06:30)
+
+### 13.1 What was fixed and landed
+
+| commit | change | effect |
+|---|---|---|
+| `964408313d` | PP stage P2P + broadcast communicators materialised at init (`VLLM_GFX906_PP_WARMUP`) | TP2xPP4 went from hard deadlock to producing tokens |
+| `ef7d0f4928` + `192b6cf1e3` | **FLA chunk-prefill autotune pinned to one config per kernel** (`VLLM_GFX906_FLA_SINGLE_CONFIG`), witness logged | removed a ~150-variant host-side compile storm that cost >120 s per GDN call and re-triggered per layer; cache now static in-engine |
+| `2742d0358f` | MoE expert shards padded to whole Q8_0 blocks + shared-expert replication (`VLLM_GFX906_MOE_PAD_INTER`) | **TP8 becomes legal**: zero expert offload at 20.29 GiB/rank; L0 76-90 passed, L1 5.3e-4 vs tp1, unpatched control NaN |
+| `ba12e4cb79`/`29c31b1781` | checkpoint mmaps released after loading (`VLLM_GFX906_UNMAP_CHECKPOINT`) | VmSize 227 GB -> 71.4 GB per worker; ~25 % off the first-prefill segments |
+| `6b3a272037`/`e7f54a8a66` | CPU-only import + test gate repaired | `drun.sh --gpus none -- pytest tests/gfx906 -q` = 76 passed, 14 skipped |
+| `ce77b2d535` + 2 | env-gated in-engine all-reduce host/device probe | the tool that proved the collective is not the bottleneck |
+
+Host setup that is now **required** and documented in `notes/28`: `vm.compact_unevictable_allowed=0`
+and a real memlock limit (`--ulimit memlock=-1:-1`; the distro hard limit was 8 MiB, so
+`mlock2(MLOCK_ONFAULT)` had been failing on every boot). `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` must be
+raised (default 300 s kills workers mid-prefill at the current speed).
+
+### 13.2 The open bottleneck, stated precisely
+
+After the pin removed the compile storm, the engine still spends **~14 s in every kernel-bearing
+segment** of a forward (`linear_attn.proj_done`, `linear_attn.out_proj`, `moe.experts_post`), while:
+
+* the GPU sits at its **idle clock (925 MHz)** and 0-7 % busy during the stall, bursting to 1725 MHz;
+* VRAM has **12.6 GB free** and GTT is 14-62 MB (no capacity/migration effect);
+* the host is **not** blocked inside collectives (0.118 ms measured);
+* a 5 KiB and a 10 MB in-engine all-reduce cost the **same** ~13.3 s of stream time;
+* the same work standalone is fast: `pynccl` 0.060 ms @5 KiB / 0.963 ms @10 MB (19 GB/s, at the PCIe
+  roof), fp16 GEMM at the exact TP8 shapes 0.085-0.47 ms, a 36-layer cycle of the real
+  conv/MMQ/MoE ops **9 ms/layer**, the causal-conv kernel clean at every depth (4096 launches in
+  flight) and every shape;
+* the engine/environment is innocent: **Qwen3-0.6B TP1 runs at 46.1 tok/s with a 21.4 ms median gap**
+  on this same box, and a tiny Qwen4Exp at TP1 has 0.02-0.04 ms segments;
+* every memory lever moves it (PLE out of the fault path -39 %, unmap -25 %, drop_caches -45 %) but
+  none removes it, and none of the compute-side levers (queues, clocks, interrupts, thread counts,
+  backends, HSA tools, mlock of pinned shmem) moves it at all.
+
+The measurement that will close it is a CUDA-activity profiler trace of one real TP8 prefill, giving
+the top-15 kernels by device time together with the gap structure and the host runtime calls that
+overlap the gaps. That run is in flight; the candidate classes it distinguishes are (a) one kernel
+with a degenerate grid, (b) many kernels whose sum is the stall (then: per-launch cost in this
+process, and cudagraphs is the native fix — the cudagraph A/B is queued), or (c) mostly gaps (then:
+the host runtime is doing the work, and `hipModuleLoadDataEx`/rocBLAS JIT were both seen in the small
+arm and must be checked at these shapes).
+
+### 13.3 Best measured configurations
+
+| config | TTFT (512 tok) | decode |
+|---|---|---|
+| TP1xPP8 + pin, zero offload | 71.2 s | 8.7 s/token |
+| TP2xPP4 + PP warmup, zero offload | 297 s | ~235 s/token |
+| TP8 + pad + pin, zero offload | ~35 min/forward (not servable) | — |
+| Qwen3-0.6B TP1 (control) | 0.142 s | **46.1 tok/s** |
+| llama.cpp same weights/box (yardstick) | pp512 857 t/s | tg128 46.2 t/s |
+
+The gap between the 0.6B control and the 188 GB model on the same hardware, with every individual
+kernel measured fast in isolation, is the strongest single clue that the remaining cost is a
+*process-level* device interaction rather than arithmetic.
