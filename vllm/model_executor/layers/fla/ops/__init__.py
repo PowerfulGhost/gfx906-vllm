@@ -29,3 +29,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fused_sigmoid_gating_delta_rule_update_kv_cache_gfx906",
 ]
+
+from .gfx906_pin import apply as _apply_gfx906_pin  # noqa: E402
+
+_apply_gfx906_pin()
