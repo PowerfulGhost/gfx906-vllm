@@ -94,6 +94,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
+from vllm.model_executor.layers.wedge_trace import wt
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -353,9 +354,11 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.replicate_shared_expert and self.shared_expert is not None
             else None
         )
+        wt(f"{getattr(self.experts, 'prefix', 'moe')}.experts_pre", hidden_states.device)
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=hidden_states
         )
+        wt(f"{getattr(self.experts, 'prefix', 'moe')}.experts_post", final_hidden_states.device)
         if replicated_shared_output is not None:
             final_hidden_states += replicated_shared_output
 

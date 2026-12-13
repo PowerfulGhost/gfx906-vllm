@@ -38,6 +38,7 @@ from vllm.model_executor.layers.fla.ops import (
 )
 from vllm.model_executor.layers.fla.ops.chunk import l2norm_fwd
 from vllm.model_executor.layers.layernorm import RMSNormGated
+from vllm.model_executor.layers.wedge_trace import wt
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -692,6 +693,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 device=hidden_states.device,
             )
 
+        wt(f"{self.prefix}.proj_done", mixed_qkv.device)
         if (
             self._direct_eager_core
             and not torch.compiler.is_compiling()
@@ -719,6 +721,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         projected, _ = self.out_proj(core_attn_out)
+        wt(f"{self.prefix}.out_proj", projected.device)
         if output is None:
             # Buffer-less callers (upstream DecoderLayer contract) receive
             # the projection as the return value.
@@ -811,6 +814,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
 
     def _forward_core(self, mixed_qkv: torch.Tensor, b: torch.Tensor, a: torch.Tensor, core_attn_out: torch.Tensor):
         self._log_projection_debug_once()
+        wt(f"{self.prefix}.core_enter", mixed_qkv.device)
         forward_context = get_forward_context()
         attn_metadata: Any = forward_context.attn_metadata
 
@@ -903,6 +907,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         if attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+            wt(f"{self.prefix}.conv_pre", mixed_qkv_non_spec_T.device)
             mixed_qkv_non_spec = causal_conv1d_fn(
                 mixed_qkv_non_spec_T,
                 conv_weights,
@@ -915,6 +920,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 metadata=attn_metadata,
             ).transpose(0, 1)
             del mixed_qkv_non_spec_T
+            wt(f"{self.prefix}.conv_post")
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec = causal_conv1d_update(
@@ -1072,6 +1078,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 self, "use_chunk_prefill_on_gfx906", False
             ):
                 assert g_non_spec is not None and beta_non_spec is not None
+                wt(f"{self.prefix}.chunk_pre", query_non_spec.device)
                 core_attn_out_non_spec, last_recurrent_state = (
                     self._forward_chunk_prefill_gfx906(
                         query_non_spec,
@@ -1087,6 +1094,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 ssm_state[prefill_state_indices] = last_recurrent_state.to(
                     ssm_state.dtype
                 )
+                wt(f"{self.prefix}.chunk_post")
             elif _is_gfx906_rocm():
                 if spec_sequence_masks is not None:
                     a_non_spec = a.index_select(0, non_spec_token_indx)

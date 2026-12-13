@@ -12,6 +12,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.model_executor.layers.wedge_trace import wt
 from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
@@ -160,9 +161,11 @@ class GGUFMoEStaging:
             self._route_index = None
             self._route_count = 0
             if compact and topk_ids is not None and expert_count is not None:
+                wt("moe.unique_pre", topk_ids.device)
                 route_ids, route_index = torch.unique(
                     topk_ids.reshape(-1), sorted=True, return_inverse=True
                 )
+                wt("moe.unique_post", topk_ids.device)
                 # A nearly dense route does not save enough transfer to pay for
                 # the unique/remap work and the compact kernel indexing.
                 if route_ids.numel() * 4 < expert_count * 3:
