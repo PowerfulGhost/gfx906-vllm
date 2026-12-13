@@ -47,24 +47,6 @@ def _uses_global_input_scale(
     )
 
 
-def _gguf_expert_shard_width(width: int, moe_config: FusedMoEConfig) -> int:
-    """Per-rank width of a GGUF expert tensor along its sharded axis.
-
-    GGUF rows are self-contained quantization blocks, so a shard is only
-    well-formed when it holds whole blocks. A quant method that padded
-    ``intermediate_size_per_partition`` implies a block-aligned checkpoint
-    stride: scale the checkpoint width by the same ratio the pad applied.
-    """
-    intermediate = moe_config.intermediate_size
-    per_partition = moe_config.intermediate_size_per_partition
-    if per_partition == intermediate // moe_config.tp_size:
-        return width // moe_config.tp_size
-    # width / intermediate is the quantization block's bytes per row, so the
-    # scaled width stays exact as long as the pad was whole blocks.
-    assert width * per_partition % intermediate == 0
-    return width * per_partition // intermediate
-
-
 def _index_expert_mapping(
     mapping: list[tuple[str, str, int, str]],
 ) -> dict[str, list[tuple[str, str, int, str]]]:
@@ -857,9 +839,7 @@ class RoutedExperts(PluggableLayer):
             # w1 and w3 are merged per expert.
             if shard_id in {"w1", "w3"}:
                 final_shape[1] *= 2
-            final_shape[shard_dim] = _gguf_expert_shard_width(
-                final_shape[shard_dim], self.moe_config
-            )
+            final_shape[shard_dim] = final_shape[shard_dim] // self.moe_config.tp_size
             param.materialize(final_shape, dtype=loaded_weight.dtype)
 
         expert_data = param.data if full_load else param.data[expert_id]

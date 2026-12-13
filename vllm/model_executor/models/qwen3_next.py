@@ -85,7 +85,6 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.gguf import (
-    gguf_shared_expert_needs_replication,
     try_gguf_sigmoid_gated_out_proj_mmvq,
 )
 from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -256,12 +255,6 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 shared_expert_group_size,
                 parallel_config.enable_expert_parallel,
                 self.is_sequence_parallel,
-            ) or (
-                quant_config is not None
-                and quant_config.get_name() == "gguf"
-                and gguf_shared_expert_needs_replication(
-                    config.shared_expert_intermediate_size, self.tp_size
-                )
             )
         if self.tp_size > config.num_experts:
             raise ValueError(

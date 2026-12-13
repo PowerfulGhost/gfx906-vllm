@@ -27,7 +27,6 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
-    FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.linear import (
@@ -54,7 +53,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
 if TYPE_CHECKING:
@@ -75,34 +73,6 @@ def _env_int(name: str, default: int) -> int:
         return int(os.getenv(name, str(default)))
     except ValueError:
         return default
-
-
-# GGUF expert rows are self-contained quantization blocks, so a TP shard is
-# only legal when it holds a whole number of them. The 32-value formats
-# (Q8_0, Q4_0, Q5_0/1) need the per-rank intermediate width to be a multiple
-# of 32: 640/8 = 80 is not, so `VLLM_GFX906_MOE_PAD_INTER` rounds it up.
-GGUF_MOE_PAD_BLOCK = 32
-
-
-def gguf_moe_pad_inter_enabled() -> bool:
-    return _env_flag("VLLM_GFX906_MOE_PAD_INTER", False)
-
-
-def gguf_shared_expert_needs_replication(
-    intermediate_size: int, tp_size: int
-) -> bool:
-    """A GGUF shared expert must be replicated when its shard is mid-block.
-
-    The shared expert is a dense MLP: ``gate_up_proj`` shards whole output rows
-    (legal at any TP) but ``down_proj`` is row-parallel, so it shards the
-    *quantized* input axis. A per-rank width that is not a whole number of
-    GGML blocks (640/8 = 80 = 2.5 blocks of Q8_0) cannot be loaded, so the
-    expert is replicated instead: it is ~0.2 GiB, i.e. ~1% of the experts.
-    """
-    if not gguf_moe_pad_inter_enabled():
-        return False
-    partition, remainder = divmod(intermediate_size, tp_size)
-    return remainder == 0 and partition % GGUF_MOE_PAD_BLOCK != 0
 
 
 ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN = _env_flag(
@@ -3623,62 +3593,6 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
         return None
-
-    def maybe_roundup_sizes(
-        self,
-        hidden_size: int,
-        intermediate_size_per_partition: int,
-        act_dtype: torch.dtype,
-        moe_parallel_config: FusedMoEParallelConfig,
-    ) -> tuple[int, int]:
-        hidden_size, intermediate_size_per_partition = super().maybe_roundup_sizes(
-            hidden_size,
-            intermediate_size_per_partition,
-            act_dtype,
-            moe_parallel_config,
-        )
-        needs_pad = intermediate_size_per_partition % GGUF_MOE_PAD_BLOCK
-        if gguf_moe_pad_inter_enabled() and needs_pad:
-            # A per-rank slice that is not a whole number of quantization
-            # blocks cannot be loaded: the shard rows would stop being legal
-            # GGUF rows. Pad the local width and let the loader give every
-            # rank a block-aligned slice of the checkpoint.
-            intermediate_size_per_partition = round_up(
-                intermediate_size_per_partition, GGUF_MOE_PAD_BLOCK
-            )
-            self.moe.tp_shard_with_padding = True
-        return hidden_size, intermediate_size_per_partition
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if not self.moe.tp_shard_with_padding:
-            return
-        # The padded layout is only exact for 32-value quantization blocks: the
-        # loader copies checkpoint blocks verbatim and zero-fills the tail, so a
-        # wider block (QK_K formats) would have been padded too narrowly.
-        local = self.moe.intermediate_size_per_partition
-        w13_type = WeightType(layer.w13_qweight_type.weight_type)
-        w2_type = WeightType(layer.w2_qweight_type.weight_type)
-        for name, qtype in (("w13", w13_type), ("w2", w2_type)):
-            block, _ = gguf.GGML_QUANT_SIZES[qtype]
-            if block != GGUF_MOE_PAD_BLOCK:
-                raise ValueError(
-                    f"VLLM_GFX906_MOE_PAD_INTER pads to {GGUF_MOE_PAD_BLOCK}-value "
-                    f"blocks, but {name} is {qtype.name} ({block}-value blocks)."
-                )
-        _, w2_type_size = gguf.GGML_QUANT_SIZES[w2_type]
-        expected = {
-            "w13 rows": 2 * local,
-            "w2 row bytes": local // GGUF_MOE_PAD_BLOCK * w2_type_size,
-        }
-        actual = {
-            "w13 rows": layer.w13_qweight.shape[1],
-            "w2 row bytes": layer.w2_qweight.shape[2],
-        }
-        if actual != expected:
-            raise ValueError(
-                "VLLM_GFX906_MOE_PAD_INTER loaded expert weights do not match the "
-                f"padded local width {local}: expected {expected}, got {actual}."
-            )
 
     def apply(
         self,
