@@ -63,9 +63,18 @@ def apply() -> None:
         return
     import importlib
 
+    pinned = 0
     for mod_name, names in _KERNELS:
         module = importlib.import_module(
             f"vllm.model_executor.layers.fla.ops.{mod_name}"
         )
         for name in names:
             _pin(module, name)
+            pinned += 1
+    from vllm.logger import init_logger
+
+    init_logger(__name__).info_once(
+        "gfx906: FLA chunk-prefill autotune pinned to one config per kernel "
+        "(%d kernels); set VLLM_GFX906_FLA_SINGLE_CONFIG=0 to restore full tuning",
+        pinned,
+    )
