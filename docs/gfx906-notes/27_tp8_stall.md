@@ -8,10 +8,28 @@ PCIe-only. Date: 2026-12-14 04:42-… (Asia/Shanghai).
 
 ## 0. TL;DR
 
-1. **The (a)/(b)/(c) verdict is PENDING** — one TP8 profiler arm is running (§3). The
-   decision tree it will be read against is §4; the analysis is automated
-   (`scratch/tp8_trace_analyze.py`, tested on the PP trace of `notes/22`).
-2. **The confound that bit the last 24 h of numbers:** every "mitigated" TP8 boot that
+1. **The kernel table was NOT obtained, and TP8 cannot be profiled on this stack as it
+   stands.** Two profiler arms failed on the *harness*, not on the engine:
+   (i) the 48-layer prefill exceeds the default **300 s** `execute_model` RPC timeout, so
+   the executor SIGKILLed all 8 workers mid-step and no trace was written (`EngineDeadError`
+   + `TimeoutError: RPC call to execute_model timed out`, 05:56); (ii) with
+   `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` the prefill entered the profiler, but the
+   roctracer interposition layer wedged the queues — **1478** `queue_interposition.cpp:374
+   Async signal handler still waiting on signal` lines (0 in un-profiled boots) — and the
+   profiled prefill did not finish in 45 min; killed, no trace. `rocprofv3` is not
+   available on this box (ptrace refused in container). So **(a)/(b)/(c) is UNMEASURED**;
+   §4 keeps the decision tree for a harness that can profile here, and the practical
+   question moved to the cudagraph A/B (§9).
+2. **The practical replacement experiment is the cudagraph/compile A/B (§9), and its first
+   half already says something:** with `--enforce-eager` dropped (vLLM compiles the
+   backbone: `Compiling a graph for compile range (1, 128) takes 111 s`, then
+   `cudagraph_mode=FULL_AND_PIECEWISE`, prefill token graphs only for sizes 1-2), the
+   **compiled profile run stalls exactly like the eager one** — `gpu_busy_percent`
+   alternates 0-5 % and 100 %, sclk 1485 MHz, same 60 s broadcast heartbeat. So
+   compilation/fusion alone is not the lever; the remaining question is whether a
+   graph-replayed decode step (FULL decode graph, capture size 1) is fast — that is
+   measured by the 128-id x 16-token request once the arm finishes (§9).
+3. **The confound that bit the last 24 h of numbers:** every "mitigated" TP8 boot that
    used `--engram-config '{"cpu_offload": false}'` ran with **~14.94 GiB/rank of experts
    offloaded**, not the zero-offload config of `notes/23`. The estimator charges the PLE
    table to device memory when it is *not* host-staged, which pushes the estimate over
@@ -23,7 +41,7 @@ PCIe-only. Date: 2026-12-14 04:42-… (Asia/Shanghai).
      20.29 GiB memory`.
    The profile in §3 therefore runs **PLE on host** (`--engram-config` default), the
    config where the 12.6-15.2 s per segment was measured.
-3. **The ~19 GB/worker is real host memory, and it is not a hidden copy of the weight
+4. **The ~19 GB/worker is real host memory, and it is not a hidden copy of the weight
    shard.** Live `/proc` of all 8 workers during a TP8 startup forward (§5.1):
    `RssShmem` + `RssAnon` + `RssFile` = 18.3-19.0 GB in the **offloaded** arm
    (`RssShmem 16.11 GB`) and 8.8 GB in the **zero-offload** arm
@@ -35,7 +53,7 @@ PCIe-only. Date: 2026-12-14 04:42-… (Asia/Shanghai).
    + `Loaded GGUF PLE table … storage=6.33 GiB on cpu`), and the **extra ~9.2 GB in the
    16.11 GB snapshot is the 14.94 GiB/rank expert offload of that arm** — i.e. the
    confound of §0.2, not a weight copy in the zero-offload config.
-4. **The mlock mitigation was inoperative; the host setup is now fixed — and the stall
+5. **The mlock mitigation was inoperative; the host setup is now fixed — and the stall
    did not move. This is a decisive negative result.** `host_memory_lock.py` (on by
    default) exists to stop reclaim/compaction of pinned host shmem, which it documents
    as stopping **every KFD queue of the process**. Untl 05:25 the container
@@ -51,13 +69,13 @@ PCIe-only. Date: 2026-12-14 04:42-… (Asia/Shanghai).
    Evidence: `logs/tp8trace-mlock.mlock-ab.out`, `notes/28`. So: the two host settings
    are required hygiene (`notes/28`), but pinned-host-shmem reclaim is **not**
    the cause of the stall.
-5. **1952 `fill_` calls in one request is not the model's code** (§6): `qwen4_exp/amd`
+6. **1952 `fill_` calls in one request is not the model's code** (§6): `qwen4_exp/amd`
    has 16 fill/zero sites, all per-layer or per-request. The row is either framework
    code (§6.2 ranks it) or stall-contaminated timings (avg 1.03 ms, max 144.9 ms for a
    fill — a 145 ms fill at 800 GB/s would be 116 GB, so the duration is the stall, not
    bytes). It cannot by itself explain a token-independent 13 s/segment unless it is a
    per-batch path, which §3 will show.
-6. **CPU-only gate fixed** (§7): `drun.sh --gpus none -- pytest tests/gfx906 -q` is
+7. **CPU-only gate fixed** (§7): `drun.sh --gpus none -- pytest tests/gfx906 -q` is
    **76 passed, 14 skipped** again (was: `RuntimeError: No CUDA GPUs are available`, then
    a SIGSEGV in `libLLVM`); three small guards, two commits.
 
@@ -139,6 +157,13 @@ NAME=tp8trace-prof ./scratch/tp8trace_profile.sh
 # timed out' and no trace is written (observed 2026-12-14 05:56, logs/tp8trace-prof.out).
 ```
 
+Profiler artifacts to keep in mind when reading this arm: the profiled process logs
+thousands of `W queue_interposition.cpp:374 Async signal handler still waiting on signal
+...` lines (1478 in this boot, **0** in the un-profiled boots `tp8trace-mlock`,
+`tp8pad-q1`, `tp8pad-wt`), i.e. roctracer interposition perturbs the queue; and the
+profiler itself adds a CUDA-activity hook per kernel, so wall times in this arm are
+upper bounds on the un-profiled arm.
+
 `scratch/tp8trace_profile.sh`: waits for `/health`; records the arm's
 `Estimated … offload` / `Model loading took` / `released … mappings` lines into
 `/tmp/p8/arm_meta.txt`; `POST /start_profile`; sends one **512 exact-id** request with
@@ -162,11 +187,36 @@ i.e. a single workgroup for a 10 MB all-reduce), so a degenerate grid is directl
 checkable in the top-15 rows; the `correlation` id additionally attributes each kernel
 to its host launch call.
 
-### 3.2 The table (rank 0, to be pasted from the analyser)
+### 3.2 The table (rank 0) — NOT OBTAINED
 
-**PENDING.** Filled in as soon as `/tmp/p8/*pp0*tp0*.profiler_out.txt` exists; the raw
-vLLM table (top 100 by `self_device_time_total`) is written next to the gzipped trace
-in `/tmp/p8/` by `vllm/profiler/wrapper.py::_write_profiler_table`.
+Both attempts failed before a trace could be written (§3.3), so there is no
+`/tmp/p8/*.profiler_out.txt` and **no kernel table**. The raw vLLM table (top 100 by
+`self_device_time_total`) would have been written next to the gzipped trace in `/tmp/p8/`
+by `vllm/profiler/wrapper.py::_write_profiler_table`; the analysis command is
+`python3 scratch/tp8_trace_analyze.py /tmp/p8 --top 15`.
+
+### 3.3 Why there is no trace (both failure modes, reproducible)
+
+1. **`execute_model` RPC timeout (300 s default).** The 48-layer prefill is ~35 min, so
+   the multiproc executor kills the workers mid-step:
+   ```
+   vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue.
+   TimeoutError: RPC call to execute_model timed out.
+   [shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=8
+   ```
+   `/stop_profile` then returns an empty reply (curl rc=52) and nothing is written.
+   Fixed by `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` (`notes/28` §5b).
+2. **roctracer queue interposition wedges the profiled prefill.** With the timeout
+   raised, `/start_profile` succeeds, the request enters the engine, and the process
+   emits **1478** lines of
+   `W queue_interposition.cpp:374 Async signal handler still waiting on signal
+   {.handle=...} after N iterations` (0 occurrences in the un-profiled boots
+   `tp8trace-mlock`, `tp8pad-q1`, `tp8pad-wt`). The prefill did not finish in 45 min
+   (un-profiled it is ~35 min); killed. The interposition layer is measuring itself.
+   `rocprofv3` is unavailable on this box (ptrace refused in the container), so there is
+   currently **no working in-engine kernel timeline at TP8** — a future attempt needs a
+   different mechanism (e.g. a device-side timestamp sink or a lower-overhead tracer that
+   does not interpose the HSA signal path).
 
 Wall-vs-kernel-total ratio to report with it: `wall` = prefill duration measured by the
 client (`TTFT`), `kernel total` = the analyser's `kernel_total_ms`. If the ratio is
@@ -280,6 +330,21 @@ and are now verified in `notes/28`, but they are **not** the stall: the segment 
 the same to within run-to-run noise. The per-batch, multi-second, device-idle stall is
 therefore *not* pinned-host-shmem reclaim/compaction.
 
+### 5.3b VRAM headroom and GTT during the stall (measured 06:11, same arm as §3)
+
+| quantity | during the startup forward (stall samples) |
+|---|---|
+| per-card `mem_info_vram_used` | **21.70 GB of 34.34 GB** (63 % used, **12.6 GB free**) |
+| per-card `mem_info_gtt_used` | 14-62 MB |
+| system-wide GTT max over the whole boot | **0.2 GB** |
+| `gpu_busy_percent` at 1 Hz | alternates **100 %** (kernel burst) and **0-7 %** (stall) |
+| `pp_dpm_sclk` during the stall / burst | **925 MHz** / 1725 MHz |
+
+So the device does not idle because of VRAM pressure: it sits at its idle clock with
+12.6 GB of VRAM free and no GTT fallback. A `--gpu-memory-utilization 0.70` control
+cannot move this (nothing is oversubscribed); the "driver backs pages with GTT" variant
+of the memory story is excluded by the 14-62 MB GTT reading.
+
 ### 5.4 What that leaves
 
 Kernel-level attribution is the remaining measurement (§3): one kernel with a huge total
@@ -358,10 +423,14 @@ While the board was busy, `vllm/platforms/rocm.py::_get_gcn_arch` was making
 `import vllm` require a GPU (`RuntimeError: No CUDA GPUs are available`), which broke
 the CPU-only test gate. Fixing it uncovered a second, independent CPU-only crash.
 
-| commit | change | evidence |
+My two commits were later squashed away by the coordinator's landing; the same content is
+on `gfx906-opt` as **`e7f54a8a66`** (`_get_gcn_arch`) and **`6b3a272037`** (the
+`env_override` + fixture hunks), verified with the same command.
+
+| landed commit (my orphaned equivalent) | change | evidence |
 |---|---|---|
-| **`ba5a1f9bce`** | `_get_gcn_arch`: amdsmi first (unchanged), then `torch.cuda` **only** when `is_available()`/`device_count() > 0`, else return `""`; all `_ON_*` predicates are substring tests and read False | CPU-only: `_GCN_ARCH=''`, `on_gfx906() False`, `import vllm.platforms.rocm` clean |
-| **`ea4ed48935`** | (1) `env_override._maybe_promote_torch_symbols_for_rocm`: skip the `libtorch_cpu.so` RTLD_GLOBAL preload when `/dev/kfd` is absent — with no device the later Triton import SIGSEGVs in `libLLVM.so.23.0git` (fixed offset `0x842890`, `segfault at 0`; control: `HSA_TOOLS_LIB=1`, which the function already treats as "skip", makes the import pass); (2) `tests/gfx906/test_moe_pad_inter.py` local `default_vllm_config` fixture falls back to `DeviceConfig(device="cpu")` when there is no device | `drun.sh --gpus none -- pytest tests/gfx906 -q` -> **76 passed, 14 skipped** (was: RuntimeError at collection, then SIGSEGV) |
+| **`e7f54a8a66`** (mine: `ba5a1f9bce`) | `_get_gcn_arch`: amdsmi first (unchanged), then `torch.cuda` **only** when `is_available()`/`device_count() > 0`, else return `""`; all `_ON_*` predicates are substring tests and read False | CPU-only: `_GCN_ARCH=''`, `on_gfx906() False`, `import vllm.platforms.rocm` clean |
+| **`6b3a272037`** (mine: `ea4ed48935`) | (1) `env_override._maybe_promote_torch_symbols_for_rocm`: skip the `libtorch_cpu.so` RTLD_GLOBAL preload when `/dev/kfd` is absent — with no device the later Triton import SIGSEGVs in `libLLVM.so.23.0git` (fixed offset `0x842890`, `segfault at 0`; control: `HSA_TOOLS_LIB=1`, which the function already treats as "skip", makes the import pass); (2) `tests/gfx906/test_moe_pad_inter.py` local `default_vllm_config` fixture falls back to `DeviceConfig(device="cpu")` when there is no device | `drun.sh --gpus none -- pytest tests/gfx906 -q` -> **76 passed, 14 skipped** (was: RuntimeError at collection, then SIGSEGV) |
 
 Also fixed the environment: the venv was missing `tblib` (declared in
 `requirements/test/rocm.in:29`), which made `tests/conftest.py` fail before any test;
@@ -372,12 +441,59 @@ dump** (committed in `ba12e4cb79`) and crash dumps keep overwriting it in the wo
 (`VmSize`-era artifacts). It should be `git rm --cached` + `.gitignore`d; the crash
 cores I produced while bisecting the `libLLVM` SIGSEGV were removed (9 files, ~13 GB).
 
+## 9. The cudagraph A/B (the practical question, after profiling was ruled out)
+
+Rationale: a segment has ~40 launches; 14 s / 40 = ~350 ms **per launch**, a number no
+kernel measurement supports. CUDA/HIP graphs replay the whole forward with one launch.
+If capture succeeds and the stall collapses, the diagnosis is "per-launch cost inside
+this process" and the fix is to ship graphs (vLLM's default mode anyway).
+
+Arms (identical flags except eager): main tree, TP8, zero offload, PLE on host,
+`UNMAP=1 HSA_TOOLS_LIB=0`, `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400`,
+`--max-model-len 2048 --max-num-batched-tokens 128`, no `--profiler-config`.
+
+| arm | `--enforce-eager` | startup-forward metrics | 128-id request TTFT / decode gaps |
+|---|---|---|---|
+| A | dropped (cudagraphs on) | PENDING | PENDING |
+| B (control) | on | PENDING | PENDING |
+
+First attempt at arm A failed to **initialize** for a non-graph reason: with
+`VLLM_GFX906_WEDGE_TRACE=1` the markers call `time.monotonic()`, which Dynamo cannot
+trace once `--enforce-eager` is gone:
+
+```
+RuntimeError: Worker failed with error 'Attempted to call function marked as skipped
+  ... builtin `time.monotonic`'  (from vllm/model_executor/layers/wedge_trace.py:42)
+Engine core initialization failed.
+```
+
+So arm A runs with `WT=0` and is measured by **wall time** of the startup forward and of
+one 128-id prefill (not by markers). The control arm B can keep `WT=1`; for a like-for-like
+number, note that B's eager forward has ~14 s/segment (measured with `WT=1` in
+`logs/tp8trace-mlock.mlock-ab.out`).
+
+Arm A interim (07:26, `logs/tp8trace-cg.out`): with compile+cudagraphs on, each rank
+spends 19 s in Dynamo and **111 s compiling the backbone graph for the (1,128) range**,
+then the compiled profile run stalls exactly like the eager one — `gpu_busy_percent`
+swings 0-5 % <-> 100 %, `sclk` 1485 MHz, same 60 s `shm_broadcast` heartbeat. The captured
+config is `cudagraph_mode=FULL_AND_PIECEWISE` with `cudagraph_capture_sizes=[1,2]`,
+`max_prefill_cudagraph_capture_tokens=2`, `decode_cudagraph_capture_request_sizes=[1]`,
+so a 128-token **prefill is not graph-captured** (compiled piecewise, still many
+launches) while the **decode step is a FULL graph replay**. That makes the 16-token
+decode in the request the decisive part of arm A: if graph replay is fast, the per-batch
+cost is launch/queue-side and graphs are the fix; if the decode gaps stay at ~13 s, the
+stall survives graph replay and is device/driver-side, not launch-side.
+
 ## 8. Files
 
 | file | what |
 |---|---|
-| `scratch/tp8trace_serve.sh` | TP8 launcher for this note (`MODE=real\|dummy`, `PROFCFG`, `UNMAP`, `HSATOOLS`, `WT`) |
+| `scratch/tp8trace_serve.sh` | TP8 launcher for this note (`MODE=real\|dummy`, `EAGER`, `PROFCFG`, `UNMAP`, `HSATOOLS`, `WT`, `EXEC_TIMEOUT`) |
 | `scratch/tp8trace_profile.sh` | wait-for-health -> `start_profile` -> 512-token request -> `stop_profile` -> dump, with the arm's guard lines |
-| `scratch/tp8_trace_analyze.py` | trace -> top-15 kernels / gaps / long host calls / (a)/(b)/(c) verdict |
-| `logs/tp8trace-prof.out` | the profiled arm (see `/tmp/p8/arm_meta.txt` for the guard lines) |
-| `/tmp/p8/*.profiler_out.txt`, `/tmp/p8/*.pt.trace.json.gz` | vLLM's table + Chrome trace, one pair per rank |
+| `scratch/tp8trace_markers.py` | `[WT]`/`[WS]` parser: per-tag sync p50/p90/max, marker rate, per-layer time |
+| `scratch/tp8trace_mem.sh` | read-only sampler: global meminfo, per-card VRAM/GTT, per-worker RSS classes |
+| `scratch/tp8_trace_analyze.py` | trace -> top-15 kernels (with grid/block) / gaps + host calls inside them / (a)/(b)/(c) verdict |
+| `logs/tp8trace-mlock.mlock-ab.out` | the mlock/compact_unevictable A/B (negative) |
+| `logs/tp8trace-prof.out` | the two failed profiler arms (execute timeout; interposition) |
+| `logs/tp8trace-cg.out` | the cudagraph/compile arm |
+| `/tmp/p8/arm_meta.txt`, `/tmp/p8/client.log` | arm guard lines and the client result (no trace was ever written) |

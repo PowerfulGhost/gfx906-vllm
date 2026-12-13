@@ -80,6 +80,24 @@ i.e. every `mlock`/`mlock2` returns `ENOMEM` (RLIMIT), `mlocked 0.00 GiB`, and t
 host shmem stays reclaimable/migratable. With `compact_unevictable_allowed=1` the locks
 can succeed and compaction can still invalidate the PTEs, so check both.
 
+## 5b. `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` (any run at the current speed)
+
+A 48-layer TP8 prefill at ~14 s/kernel-bearing-segment takes **~35 min**, but the
+multiproc executor's `execute_model` RPC timeout defaults to **300 s**. A request longer
+than that kills all 8 workers mid-step:
+
+```
+vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue.
+TimeoutError: RPC call to execute_model timed out.
+[shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=8
+```
+
+Measured 2026-12-14 05:56 (`logs/tp8trace-prof.out`): the request died 5 min in and no
+profiler trace was written. Any request-bearing boot on this box needs
+`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` (or more) in the worker environment; the
+startup profiling forward is not affected (it runs inside worker init, not through the
+RPC).
+
 ## 6. Also worth keeping
 
 * `VLLM_GFX906_UNMAP_CHECKPOINT=1` (checkpoint mmaps released after load:
