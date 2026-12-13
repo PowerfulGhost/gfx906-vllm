@@ -115,12 +115,55 @@ ENABLE_GGUF_FORCE_DEQUANT_MATMUL = _env_flag("VLLM_GGUF_FORCE_DEQUANT_MATMUL", F
 # gfx906, below the native iq4_xs paths (~440-600 GB/s). Off by default; set
 # VLLM_GGUF_REPACK_IQ4_XS_TO_Q8_0=1 to restore the repacked layout.
 ENABLE_GGUF_REPACK_IQ4_XS_TO_Q8_0 = _env_flag("VLLM_GGUF_REPACK_IQ4_XS_TO_Q8_0", False)
+# Q8_0 prefill GEMM on the two-plane repacked weight layout (gfx906). The
+# canonical block_q8_0 tensor is kept for the decode/MMVQ path, so this costs
+# one extra copy of the dense Q8_0 weights (34 B per 32 values + up to 16 B of
+# row de-alias padding). The C++ dispatch picks it per call from the registered
+# pointer plus a token and K threshold, so e2e A/B needs no rebuild.
+# VLLM_GFX906_Q8_REPACK_MIN_TOKENS / _MIN_K tune the crossover.
+ENABLE_GFX906_Q8_REPACK_MMQ = _env_flag("VLLM_GFX906_Q8_REPACK_MMQ", False)
 
 _GGUF_Q8_1_BUFFER_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
 _GGUF_TENSOR_BUFFER_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
 _GGUF_MOE_PROFILE_COUNTS: dict[str, int] = {}
 _GGUF_MOE_TIMING_COUNTS: dict[str, int] = {}
 _GGUF_LINEAR_PROFILE_COUNTS: dict[tuple[Any, ...], int] = {}
+_GFX906_Q8_REPACK_LOG = {"tensors": 0, "bytes": 0, "witness": False}
+# canonical weight pointer -> its two-plane copy. A packed tensor is only ever
+# handed to the MMQ call site, so no other kernel can read the layout by mistake.
+_GFX906_Q8_REPACKED: dict[int, torch.Tensor] = {}
+
+
+def _gfx906_q8_repack_min_k() -> int:
+    return _env_int("VLLM_GFX906_Q8_REPACK_MIN_K", 1024)
+
+
+def _gfx906_q8_repacked_swap(
+    x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
+) -> torch.Tensor:
+    """Return the two-plane copy of ``qweight`` when the repacked GEMM wins.
+
+    Below ~1024 columns the kernel's two __syncthreads per 128-value K stage
+    cost more than the layout saves (K=320 measured -51%, K=640 -8%), so those
+    shapes keep the canonical layout. Measured table: notes/13_port_mmq.md.
+    """
+    if not _GFX906_Q8_REPACKED or int(qweight_type) != int(WeightType.Q8_0):
+        return qweight
+    if x.shape[1] < _gfx906_q8_repack_min_k():
+        return qweight
+    return _GFX906_Q8_REPACKED.get(qweight.data_ptr(), qweight)
+
+
+def _gfx906_q8_repack_witness() -> None:
+    """One startup line naming the active prefill path."""
+    if _GFX906_Q8_REPACK_LOG["witness"]:
+        return
+    _GFX906_Q8_REPACK_LOG["witness"] = True
+    logger.info(
+        "gfx906 Q8_0 prefill GEMM: two-plane repacked layout + 64x128 dp4a tile "
+        "(dense; decode keeps the canonical layout). "
+        "Kill switch VLLM_GFX906_Q8_REPACK_MMQ=0."
+    )
 
 
 @lru_cache(maxsize=1)
@@ -1139,6 +1182,7 @@ def _fused_mul_mat_gguf(
     ):
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit("single_mmq", x, [qweight], [qweight_type])
+        qweight = _gfx906_q8_repacked_swap(x, qweight, qweight_type)
         y = ops.ggml_mul_mat_a8(qweight, x, qweight_type, qweight.shape[0])
     # If there is no available MMQ kernel (or the shape gate sent an i-quant
     # here), fallback to dequantize
@@ -2950,6 +2994,7 @@ class GGUFLinearMethod(LinearMethodBase):
         self._maybe_repack_iq4_xs_to_q8_0(layer)
         self._cache_gguf_shards(layer)
         self._cache_gguf_shard_metadata(layer)
+        self._maybe_repack_q8_0_mmq(layer)
         # The planar packing replaces weight storages one tensor at a time;
         # the freed originals linger as cached blocks in the CUDA allocator,
         # which the later KV-cache sizing counts as consumed GPU memory.
@@ -3077,6 +3122,83 @@ class GGUFLinearMethod(LinearMethodBase):
         set_weight_attrs(repacked_param, attrs)
         layer.register_parameter("qweight", repacked_param)
         logger.info_once("Repacked GGUF IQ4_XS weights to Q8_0 for faster MMVQ.")
+
+    def _maybe_repack_q8_0_mmq(self, layer: torch.nn.Module) -> None:
+        """Register the two-plane Q8_0 copy the prefill GEMM reads.
+
+        ``ggml_repack_q8_0_two_plane`` permutes bytes only, so the result is the
+        same matrix in a de-aliased, scale-plane layout; the C++ dispatch routes
+        a registered pointer to ``mul_mat_q8_0_repacked`` above a measured token
+        and K threshold and leaves everything else on the canonical kernels.
+        The canonical tensor stays resident for decode/MMVQ, hence the extra
+        copy.
+        """
+        if not ENABLE_GFX906_Q8_REPACK_MMQ:
+            return
+        if not hasattr(ops, "ggml_repack_q8_0_two_plane"):
+            logger.warning_once(
+                "VLLM_GFX906_Q8_REPACK_MMQ is set but this build has no "
+                "ggml_repack_q8_0_two_plane op; keeping the canonical Q8_0 layout."
+            )
+            return
+        if isinstance(layer, VocabParallelEmbedding) and not isinstance(
+            layer, ParallelLMHead
+        ):
+            return
+        q8_type = int(WeightType.Q8_0)
+        block_size, type_size = gguf.GGML_QUANT_SIZES[q8_type]
+        targets: list[torch.Tensor] = []
+        # Merged same-type layers run the prefill GEMM on the whole padded
+        # concat (apply() takes this handle first); its shards cannot be packed
+        # individually because a packed block's scale-plane offset depends on
+        # the row count of the block.
+        full = getattr(layer, "_gguf_full_shard_mmvq", None)
+        if full is not None:
+            if int(full[1]) == q8_type:
+                targets.append(full[0])
+        else:
+            collected = getattr(layer, "_gguf_collected_shards", None)
+            if collected is not None:
+                qweights, qtypes = collected
+                targets.extend(
+                    qweight
+                    for qweight, qtype in zip(qweights, qtypes)
+                    if int(qtype) == q8_type
+                )
+            else:
+                qweight = getattr(layer, "qweight", None)
+                qweight_type = getattr(layer, "qweight_type", None)
+                if (
+                    qweight is not None
+                    and qweight_type is not None
+                    and not isinstance(qweight, GGUFUninitializedParameter)
+                    and qweight.numel() > 0
+                    and int(qweight_type.weight_type) == q8_type
+                ):
+                    targets.append(qweight)
+        packed: list[torch.Tensor] = []
+        for qweight in targets:
+            if not qweight.is_cuda or not qweight.is_contiguous():
+                continue
+            if qweight.shape[1] % type_size:
+                continue
+            col = qweight.shape[1] // type_size * block_size
+            if col // block_size * type_size != qweight.shape[1]:
+                continue
+            if qweight.dim() != 2 or qweight.shape[0] == 0:
+                continue
+            packed.append(
+                ops.ggml_repack_q8_0_two_plane(qweight, col)
+            )
+            _GFX906_Q8_REPACK_LOG["tensors"] += 1
+            _GFX906_Q8_REPACK_LOG["bytes"] += packed[-1].numel()
+        if not packed:
+            return
+        # Kept alive on the module: the C++ registry holds the raw pointer only.
+        layer._gguf_q8_0_repacked = packed
+        for canonical, copy in zip(targets, packed):
+            _GFX906_Q8_REPACKED[canonical.data_ptr()] = copy
+        _gfx906_q8_repack_witness()
 
     def _create_padded_weight_param(self, layer: torch.nn.Module):
         """Create padded weight parameter for GGUF MergedLinear layer."""
