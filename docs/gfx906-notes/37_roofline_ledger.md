@@ -175,7 +175,7 @@ kernel profile is `profile-decode`'s queued run).
 | 13 | GDN conv1d + norms (F32) | 755,712 | 0.7 | 0.001 | — | inside segments | — |
 | 14 | QSA KV-cache write (12 L, 1 head) | 12,288 | 0.0 | 0.000 | — | — | — |
 | 15 | token_embd (1 gathered row) | 2,720 | 0.0 | 0.000 | — | — | — |
-| | **TOTAL** | **2,765,527,200** | **2637.4** | **3.596** | 100 % | **eager c4 total 57.1** (graph c4 = 34.5) | **6.1×** (vs graph 21.95 ms @c1) |
+| | **TOTAL** | **2,765,527,200** | **2637.4** | **3.596** | 100 % | **eager c4 total 57.1** (graph c4 = 34.5) | **6.0×** (vs canonical graph 21.43 ms @c1; 21.95 gave 6.1×) |
 
 Reading the ratio column: **only components 1 and 2 have a genuine bandwidth gap** (7–9×,
 4–8×). Everything from 3 down is small-byte and its huge eager ratio is launch overhead — it
@@ -300,7 +300,7 @@ execution (HC's 2-pass and the MoE grouped path the worst offenders).**
 | candidate | arithmetic from the ledger | verdict |
 |---|---|---|
 | long-context indexer / QSA | depth term = 0.52 ms HBM at 128 k vs a 24.0 ms measured step | **not a lever** (~2 % of step at 128 k; the +1.94 ms measured growth is 1.4 ms of top-k compute, still ≤9 %) |
-| HBM bandwidth in general | roof is 3.60 ms of a 21.95 ms step | **not a lever at batch 1**; *is* a lever at batch ≥5 because re-streaming makes bytes 2.25× |
+| HBM bandwidth in general | roof is 3.60 ms of a 21.43 ms step | **not a lever at batch 1**; *is* a lever at batch ≥5 because re-streaming makes bytes 2.25× |
 | expert offload / PCIe streaming | zero offload, all expert bytes in HBM; 376 MB/token | **closed** |
 | PLE host table | layer 0 only; 33 MB weights + a few host rows | **closed** |
 | bf16 / dtype | fp16 already; bf16 is 1.96× slower | **closed** |
@@ -607,7 +607,7 @@ the measured constants at the top of this note. No GPU needed.
 | HC prefill | **335.9 ms = 13.7 %** of the 2455 ms step, fp16 at **60 % of roofline**; Q8 reroute **1.77× slower (595 ms)** → HC Q8 is **decode-only** | `hc-opt` |
 | HIP graph node cost (MI50) | **1.26 µs/node (`fill_`), 1.41 (`add_`)** → ~2000 nodes = 2.5–2.8 ms floor | `hc-opt` / lead hand-off |
 | `NCCL_ALGO=Tree` @5 KB | 83.5 vs 83.8 µs (neutral), worse ≥10 KB → **closed** | `ar-fuse` 00:15 |
-| shipped ladder with MULTIVEC | c5/c6/c8 **55.5/56.2/57.1 ms → 140.1 tok/s** (pre: 57.8/58.4/60.0) | `notes/36` §1 |
+| shipped ladder with MULTIVEC (rev 3) | c5/c6/c8 **55.5/56.2/57.1 ms → 140.1 tok/s** (pre: 57.8/58.4/60.0) — **superseded** by rev 4 `kfusion-gdn`: c8 **55.58 ms → 143.94 tok/s** | `notes/36` §1; `notes/38` |
 | withdrawn pricing "12.545 → 7.09/5.57 GB → 316–413 t/s" | assumed dense read once **at the byte roof**; the measured read-once floor is 4.6–5.1 ms over the real shards, so the whole dense lever is ≤4.7 ms e2e and ~90 % is banked by MULTIVEC → **removed from lever ①** (kept here as provenance) | this note |
 
 #### Rev 4 (2026-12-15 01:20) — reconciliation pass
