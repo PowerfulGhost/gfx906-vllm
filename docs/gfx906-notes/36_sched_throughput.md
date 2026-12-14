@@ -313,6 +313,41 @@ Boot witness failures (PIECEWISE stripped for B/D, no KV line, RCCL fallback) ab
 arm; results land in `results/mixed/m36-<arm>/` and `logs/m36/<arm>/`. The raw commands
 are kept below for the log/record; prefer the wrapper.
 
+**Provenance is mandatory before any arm-to-arm comparison** (post-MTP-corruption rule).
+`bench/m36_provenance.py` parses the boot log and records the *resolved* config — the
+EngineCore startup line prints `Initializing a V1 LLM engine ... with config: {...}` which
+contains the post-resolution `compilation_config` — plus requested args, chunked-prefill
+budget, KV cache size, graph-capture kinds, CUDAGraph memory, image id, and the **engine
+code identity** (`git log -1 -- vllm csrc ...` + hash of dirty state under those paths;
+docs-only commits do not count). `m36_arm.sh boot` calls it automatically and diffs
+against arm A (`m36_arm.sh provenance <arm>` re-runs it).
+
+Expected resolved config, checked automatically (the shipped baseline log was used to
+validate the parser offline):
+
+| arm | mode | cudagraph_mode | breakable | prefill token grid | decode request grid |
+|---|---|---|---|---|---|
+| A/C/F/G | NONE | FULL_DECODE_ONLY | False | `[1,2,4,8]` (legacy) | `[1,2,4,8]` (legacy) |
+| E | NONE | FULL_DECODE_ONLY | False | unused | **`[1,2,3,4,5,6,8]`** |
+| B/D | NONE | FULL_AND_PIECEWISE | **True** | `[1,2,4,8,16,…,4096]` | `[1,2,3,4,5,6,8]` |
+
+Anything else (especially A resolving `prefill_cudagraph_capture_token_sizes=[1,2,4,8]`,
+which is the trap in §4) is a provenance FAIL. A clean arm-A baseline is expected to show
+`kv=584 612`, `cudagraph_memory=0.06 GiB`, `graphs FULL:2/2 + FULL:4/4`, code
+`15199cfa9ca0` (last code commit) — record whatever it actually is and require the same
+code identity in every arm.
+
+**Pre-registered cut rule (lead, 2026-12-14):** after arms **A and E**, if
+`chunk_step_ms` and the mixed-2 ITL p90/p99 are within 2 % of each other, the
+graph-coverage hypothesis is dead — stop, report the null, and do not spend the slot on
+B/D (the arm C/F policy axis is then only worth running if the slot has ≥ 25 min left and
+lead approves). `bench/m36_report.py` evaluates and prints this verdict automatically.
+
+**Report order:** every arm report leads with `chunk_step_ms` (the prefill-step cost that
+ties the policy axis to `moerepack`'s kernel axis), then mixed-2/mixed-1 ITL p50/p90/p99,
+TTFT ladder ratios, long-burst wall aggregate, S3 TTFT and the pure-decode guard. The
+same order is printed by `bench/m36_report.py`.
+
 Base env from `logs/ab/server-final-8100.log.meta.txt`:
 
 ```bash
@@ -448,6 +483,18 @@ arm × prefill-kernel on/off, measured with the same protocol in §6 (the kernel
 appears in `chunk_step_ms` and `S3 TTFT` exactly like B's). The policy comparison in this
 note is therefore the *first* axis; the final report should carry both numbers together
 and never attribute a kernel gain to a policy or vice versa.
+
+**2×2 record structure (prepared before the GPU slot so it is cheap later):** the
+policy axis is `results/mixed/m36-<arm>/…` + `logs/m36/<arm>/provenance.json`; the kernel
+axis re-uses the same two scripts with (a) the engine booted from moerepack's patched
+worktree (`scratch/wt-moerepack`) — provenance records `code_commit`/`code_tree_sha` so
+the two trees cannot be confused — and (b) the env delta
+`VLLM_GFX906_MOE_PREFILL_TOKEN_TILE=32` added to `BASE_ENV`, results under
+`results/mixed/m36-<arm>-tile32/`, tag `m36-<arm>-tile32`. Only long-prefill workloads
+(`long-burst`, `mixed`, S3) are run in the kernel-on half (its 32-token tile pads 512-token
+prompts and may lose TTFT@512); the S1/`chat-burst` cell is recorded as the documented
+trade-off. The expected interaction is multiplicative on `chunk_step_ms`:
+`new_chunk = old_chunk / kernel_gain`, and every ITL/wall number follows from it.
 
 Coordination with `moerepack` (updated 23:25, its answer):
 
