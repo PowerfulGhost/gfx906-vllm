@@ -431,3 +431,58 @@ arm and must be checked at these shapes).
 The gap between the 0.6B control and the 188 GB model on the same hardware, with every individual
 kernel measured fast in isolation, is the strongest single clue that the remaining cost is a
 *process-level* device interaction rather than arithmetic.
+
+---
+
+## 14. RESOLVED: the per-segment stall was the PyNccl all-reduce call path
+
+**One flag, found by elimination, then made a property of the fork.**
+
+`VLLM_DISABLE_PYNCCL=1` removes the stall completely. The engine's `PyNcclCommunicator.all_reduce`
+has a **fixed ~13.3 s cost per call inside this engine process**, independent of payload (5 KiB and
+10 MB cost the same). Standalone, in a clean process, the same library is at the PCIe roof
+(0.060 ms @5 KiB, 0.963 ms @10 MB = 19 GB/s), so this is an engine-side call-path defect, not a
+transport limitation.
+
+### Before / after (TP8, zero offload, 512 ids)
+
+| segment | pynccl | RCCL process group |
+|---|---|---|
+| `linear_attn.proj_done` | 12.6-15.2 s | **1.00 ms** (p50) |
+| `linear_attn.out_proj` | 13.1-15.2 s | **0.47 ms** |
+| `moe.experts_post` | 12.8-13.6 s | **0.21 ms** |
+| startup forward (48 layers) | 23-30 min | **~35 s** |
+
+| request | before | after |
+|---|---|---|
+| 512 ids, 64 out | >300 s TTFT, no token | **TTFT 1.59 s, 10.76 tok/s** (median gap 90.0 ms), coherent text |
+| 128 ids, 64 tok | — | TTFT 2.05 s, 8.98 tok/s |
+
+### Why it disguised itself so well
+
+* `wt()` markers call `torch.cuda.synchronize(device)` — **device-wide**, so each marker drains
+  whatever pynccl wait was pending, no matter which segment it came from. That is why a segment with
+  **no collective of its own** (`proj_done` = HC + column-parallel in-projections) appeared to stall
+  identically, and it is why the entire investigation kept chasing kernels.
+* The GPU was genuinely idle (925 MHz, 0-7 % busy) and the host returns from the call in 0.118 ms, so
+  every host-side and device-side probe pointed elsewhere.
+* Every memory lever moved the number by tens of percent, which looked like a memory cause.
+
+### Landed
+
+Commit `2bcc79abd6`: `pynccl_disabled()` in `vllm/distributed/device_communicators/pynccl.py` skips
+PyNccl by default on gfx906 with a witness log line, keeping `VLLM_GFX906_USE_PYNCCL=1` as the escape
+hatch. Verified with a boot that sets **no** pynccl env at all: witness printed, `Using [] all-reduce
+backends`, sub-millisecond segments, TTFT 1.59 s, 10.76 tok/s.
+
+`notes/26` §10 records the correction (its earlier "the collective is exonerated" was wrong; its
+*transport* conclusion was right), and `notes/27` §0.1/§10 records the resolution.
+
+### Where this leaves the project
+
+First servable configuration of the whole exercise: **TP8, zero expert offload, 10.8 tok/s decode,
+1.6 s TTFT at 512 tokens**. For reference, llama.cpp on the same box with the same weights reaches
+46.2 tok/s at depth 0, and the HBM decode roof measured earlier is ~353 tok/s at TP4. So the remaining
+gap is now ordinary engineering — launch overhead (~2000 launches/step), 96 all-reduces/step, and the
+per-component kernels — instead of an unexplained 10^4 stall. The benchmark matrix and the four A/B
+arms are running on this configuration.
