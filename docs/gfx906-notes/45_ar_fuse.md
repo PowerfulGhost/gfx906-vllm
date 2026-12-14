@@ -80,6 +80,8 @@ seen on the two-flag build `b4fe2226cb37`).
    99 nodes**; final kernel block 5.95 / 26.24 ms → **AR is 31.1 % of busy at c1 and
    21.6 % at c8** (≈33 % / 22 % of the unprofiled step) — the AR cost barely moved
    (6.07→5.93, 11.51→11.22); the share rose because everything else got faster.
+   AR-constrained c8 ceilings re-based on 11.22: **433** ideal / **391** shipped dense /
+   ~355–363 dense-floor (was 427 / 386 / ~350–360; +1.5 %, notes/37 rev 5.16).
    **c4 does not change: 7.23 ms** (the batch-8 corruption touched rows 5–8 only, so
    the B4 4-row trace was coherent on build#2; no c4 re-take) → final AR line
    **5.93 / 7.23 / 11.22 ms @c1/c4/c8**.
@@ -352,6 +354,13 @@ minus the 2 extra collectives). **The push-8 e2e was tested only on the two-flag
 `b4fe2226cb37`, never on the final binary** `ff25938d2c7d`; whether the host-load
 regression reproduces there is unknown — any future retry must be on the final config
 (and on the `tp8final` baseline, not `kfusion-gdn`).
+
+**Ceilings re-based on the final AR line** (notes/37 rev 5.16): c8 AR-constrained
+**433 tok/s** on the ideal byte set (`8/(7.24+11.22)`; was 427 on 11.51), **391** on the
+shipped MULTIVEC dense set (`8/(9.22+11.22)`; was 386), **~355–363** with the measured
+dense floor (was ~350–360); +1.5 %, no conclusion changes, and notes/37's tables keep
+the conservative 11.51 figures. c1: 1/(3.60+5.93) = 105 tok/s on the final AR line;
+notes/37's tables keep 103 on 6.07.
 
 **NCCL env sweep is closed** (my run + `profile-decode`, standalone 8 ranks):
 `NCCL_ALGO=Tree` 83.5 µs @5 KB (neutral) but 121.1 @10 KB and 1380 @10 MB (worse);
