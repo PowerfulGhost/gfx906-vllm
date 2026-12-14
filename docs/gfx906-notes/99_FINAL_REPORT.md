@@ -1,6 +1,6 @@
 # 99 — Final report: Qwen3.8-Flash-Next Q8_0 on vLLM with 8x MI50 (gfx906)
 
-Date: 2026-12-13. Author: coordinator (`lead`) + 12 subagents.
+Date: 2026-12-13 (round 1) → 2026-12-15 04:12 (round 2 final). Author: coordinator (`lead`) + 12 subagents.
 Everything below is traceable to a file in this repo; every number carries the command that produced it
 in the referenced note. Where we failed, it says so and says why.
 
@@ -8,7 +8,21 @@ in the referenced note. Where we failed, it says so and says why.
 
 ## 1. Executive summary
 
-**Delivered**
+> **FINAL STATUS (2026-12-15 04:12, `tp8final`, coherent fixed binary `.so ff25938d`):** the stack is
+> servable and benchmarked end-to-end. **c1 17.87 ms / 56.0 t/s** (S1 56.07), **c8 52.20 ms / 153.3
+> t/s aggregate** (ladder pure 52.97 ms / 151.0), **prefill@4096 2004.7 t/s** (S2 2008.8),
+> **TTFT@512 462.0 ms**, TTFT@4096 2043 ms; package = **TP8 × PP1, zero expert offload, KV 589,491
+> tokens, 8/8 GPUs**; **batch-8 decode numerics GREEN**. **Honest comparison with llama.cpp on this
+> box (same Q8_0 weights): decode c1 56.1 vs 46.2 t/s (1.21×, now above), decode 32k 53.5 vs 41.5
+> (1.29×), 128k 50.3 vs 35.3 (1.42×); prefill pp512 1102 vs 857 (1.29×), pp4096 2009 vs 2190
+> (0.92×, within 8.5 %), pp131072 1855 vs 1728 (1.07×); aggregate 2/4/8 streams
+> 75.8/119.5/141.5 t/s.** The "Not delivered" section below is the **phase-1 state (2026-12-14
+> ~06:30, §13)** and is kept only as history — every item in it was subsequently resolved or
+> superseded (§14–§18); see §17 for the final results and §19 for closed leads. **§15 is superseded
+> by §17 for every batch-5–8/concurrency number** (`kfusion-gdn`/build#2-era c8 rows are c8-void,
+> §19.3).
+
+**Delivered — round 1 (2026-12-13/14; history — the final package is the FINAL STATUS block above)**
 
 1. A **working gfx906 inference stack in containers** (ROCm 7.14 + prebuilt `torch 2.14.1+gfx906` +
    `triton 3.9.0`), with the whole metal characterised (HBM, P2P, RCCL, rocBLAS, Triton, `torch.compile`):
@@ -16,10 +30,12 @@ in the referenced note. Where we failed, it says so and says why.
 2. A **fork of the maintained gfx906 vLLM** (`ttdxq/gfx906-vllm` @ `2d34adc8`, vLLM 0.26-dev) that
    **builds from source on our stack with zero HIP/C++ compile errors** — 3 build fixes + 3 runtime
    fixes, all documented: `notes/10_build_gfx906.md`, `infra/build_vllm_gfx906.sh`.
-3. The **188 GB Q8_0 GGUF loads and serves** on 8x MI50. Three legal parallel shapes were measured:
-   TP4 (20.8 GiB/rank), TP2xPP2 (25.7 GiB/rank + 6 GiB expert offload), and **TP2xPP4
-   (16.1 GiB/rank, no offload, 2,043,084 KV tokens)**. Config and tokenizer are synthesised from GGUF
-   metadata; 1224/1224 tensors map: `notes/09_gguf_integration.md`.
+3. The **188 GB Q8_0 GGUF loads and serves** on 8x MI50. Three legal parallel shapes were measured
+   in phase 1: TP4 (20.8 GiB/rank), TP2xPP2 (25.7 GiB/rank + 6 GiB expert offload), and TP2xPP4
+   (16.1 GiB/rank, no offload, 2,043,084 KV tokens). **The shipped final shape is TP8 × PP1, zero
+   expert offload (20.31 GiB/rank, KV 589,491)** — §17.4; TP2×PP4 / TP4 / TP2×PP2 were closed
+   leads (§19.1 #5). Config and tokenizer are synthesised from GGUF metadata; 1224/1224 tensors
+   map: `notes/09_gguf_integration.md`.
 4. **Three llama.cpp optimizations ported into vLLM and measured** (kernel L1 + module L2):
    - **Q8_0 repacked two-plane prefill GEMM: +34 % … +55 %** on the model's real dense GEMM list,
      **bitwise identical** to the existing MMQ, 24.6 TFLOPS = 47 % of the `v_dot4_i32_i8` roofline.
@@ -34,21 +50,27 @@ in the referenced note. Where we failed, it says so and says why.
 7. A **complete decode roofline ledger** from the checkpoint's own headers: 1889 MiB/rank/token at TP4
    → **2.83 ms/token = 353 tok/s** HBM ceiling, with the per-component split (`results/profile/roofline_ledger.json`).
 
-**Not delivered (and why)**
+**Phase-1 state (2026-12-14 ~06:30 — superseded; kept as history)**
 
-**No steady-state end-to-end tok/s for the real model.** The engine loads and serves, but every legal
-configuration fails at the first forward step or runs at ~0.1 tok/s. Three distinct root causes were
-isolated; none is our code:
+*(Resolved/superseded by §14–§18; final status in the block at the top of §1 and in §17. The
+TP4 / TP2×PP2 / TP2×PP4 rows below are the phase-1 shapes — the final shape is TP8 × PP1, §17.4.)*
 
-| config | memory | outcome | root cause |
+**Phase-1 state: no steady-state end-to-end tok/s for the real model.** The engine loaded and
+served, but every phase-1 legal configuration failed at the first forward step or ran at ~0.1 tok/s.
+Three distinct root causes were isolated; none was our code:
+
+| config (phase-1 shapes) | memory | outcome | root cause |
 |---|---|---|---|
 | TP4 | 20.8 GiB/rank | no forward | **QSA merged-QKV cannot shard 2 KV heads over 4 ranks**: `13312/4 = 3328 = 6.5 x 512`. Fused path: `assert main_gate_out.shape == main_q_out.shape`; non-fused path: `split_with_sizes … 3328`. Needs KV-head **replication**, not sharding. |
 | TP2xPP2 | 25.7 GiB/rank + 6 GiB offload | generates at **0.1 tok/s** | routed experts stream over PCIe every token (random top-10 of 512) — the "bad regime" of the offload model |
 | TP2xPP4 | 16.1 GiB/rank, **0 offload**, 2.04 M KV tokens | first step **RPC timeout**, then ~0.1 tok/s | not yet isolated; the workers sit idle in `worker_busy_loop` while the engine reports 0.1 tok/s, so it is not a kernel or an OOM |
 
-The honest comparison: llama.cpp does **35.3 tok/s** at 128k with the same weights on the same GPUs.
-vLLM currently does ~0.1 tok/s and therefore cannot yet be benchmarked against it. See §5 for the
-ranked fix list — this is a fork bug, not a hardware or toolchain limit.
+**Phase-1 honest comparison (2026-12-14 ~06:30):** llama.cpp did **35.3 tok/s** at 128k with the
+same weights on the same GPUs, while the phase-1 vLLM shapes ran at ~0.1 tok/s. **Final state
+(2026-12-15 04:12, `tp8final`):** the shipped TP8 config does **c1 56.1 t/s / c8 151.0 t/s agg
+(attach 153.3) and prefill 2004.7 t/s** — above llama.cpp's c1 decode (46.2) and within 8.5 % of
+its pp4096 (2190), and it is the *shipped* config, not a test arm. See the FINAL STATUS block above
+and §17. §5's ranked fix list is the phase-1 plan; the fixes that resolved it are §13–§16.
 
 ---
 
@@ -103,6 +125,10 @@ architecture), T2 (push-based AR already default at TP2), few-block launch fusio
 
 ## 4. Status of every configuration tried
 
+*(Phase-1 status, 2026-12-14 ~06:30 — kept as history. The resolved final state is TP8 × PP1
+zero-offload, c1 56.0 t/s / c8 151.0 t/s agg / prefill 2004.7 t/s, §17; TP4 / TP2×PP4 / TP2×PP2
+were closed leads, §19.1 #5.)*
+
 | # | config | GPUs | memory | result |
 |---|---|---|---|---|
 | 1 | TP4, fused QSA prepare | 4 | 20.8 GiB/rank | assert `main_gate_out.shape == main_q_out.shape` |
@@ -120,6 +146,9 @@ sound on gfx906; the failure is specific to the Qwen4Exp execution path at TP>2 
 ---
 
 ## 5. What to do next (ranked, with the evidence)
+
+*(Phase-1 ranked plan as of 2026-12-14 ~06:30 — kept as history; resolved/superseded by §13–§18.
+The final status is the block at the top of §1 and §17.)*
 
 1. **QSA KV-head replication for TP>2** (blocks TP4; ~100 lines in the GGUF merged-QKV adapter +
    `qsa_prepare`'s per-rank head derivation). Evidence: `13312/4 = 3328 = 6.5 x 512`.
@@ -373,7 +402,7 @@ than to an unexplained "wedge".
 
 ---
 
-## 13. Addendum 4: the overnight optimization loop (state at 06:30)
+## 13. Addendum 4: the overnight optimization loop (state at 06:30 — history; superseded by §14–§18)
 
 ### 13.1 What was fixed and landed
 
@@ -577,7 +606,10 @@ Plus the three original kernel/module ports (Q8_0 repacked prefill GEMM +34-55 %
 
 ## 16. Shipped numbers after the two decode-cliff fixes (REVAL2, 2026-12-14 ~22:00)
 
-> **§15 is superseded by this section for every batch-5–8 decode and concurrency number**
+> **Round-2 start row, kept as history and as the "before" column of §17.5.** Measured on the old
+> `.so` (pre-build#2) and coherent; **superseded as the shipped row by §17** (final `tp8final`,
+> 2026-12-15 04:12: c1 17.87 / c8 52.20 / prefill 2004.7 / TTFT 462.0). §15 is superseded by this
+> section for every batch-5–8 decode and concurrency number
 > (its c8 = 128 ms / 58–61 t/s / M8 131 ms are pre-fix). §15's single-stream cells stand
 > (re-measured within 0.7 %). §15.3 (serialized prefills) and §15.5 (commit table) remain
 > valid; §16.7 lists exactly what changed.
