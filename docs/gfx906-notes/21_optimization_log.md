@@ -314,3 +314,108 @@ device-bound and fixed-per-step, exactly matching the signature.
 Residual: 57.1 ms vs the 4-row trend's 45.6 ms = +11.5 ms of padded-batch overhead (8× dense weight
 re-streaming + doubled attention/MoE). The 30 ms / 267 t/s target would need weight sharing across rows
 beyond these GEMV kernels; no dispatch cliff remains.
+
+### 22:00 — resumed: two agents dispatched for the next phase
+Customer service stopped (llama services left `enabled`, one command to restore:
+`sudo systemctl start llama-server llama-webui llama-tunnel`), all 8 GPUs free.
+
+| agent | owns | mission |
+|---|---|---|
+| `reval2` | all 8 GPUs | full re-validation matrix on the two cliff fixes (S1-S4, P1, M2/M4/M8, fine ladder 1..8) + numerics gate (greedy canary, PPL batch1-vs-8, first-divergence) |
+| `moerepack` | none yet (CPU-only) | close the 4k-prefill gap (1668 vs llama.cpp 2190 t/s): measure where Q8_0 MoE expert prefill time actually goes, then decide repack vs grouping-overhead fix vs nothing |
+
+**Decode budget analysis to guide the next round** (batch-8 step = 57 ms, batch-1 = 22 ms):
+- weight bytes are *shared across the batch*, so the 8-stream floor is close to the 1-stream floor;
+  the 1-stream floor is ~0.6-1.1 ms of HBM traffic per rank per token, i.e. **we are ~20-35x off the
+  roofline even at batch 1**.
+- ~6.5 ms of the 22 ms is the 96 all-reduces (96 x 68 us, measured).
+- the rest is ~2000 kernels/step at ~8 us of GPU-side scheduling each -> the forward is
+  **kernel-count-bound**, not bandwidth-bound. That is the next big lever: fewer, larger kernels
+  (fusions) or a coarser graph decomposition, not more bandwidth tuning.
+
+### 22:05 — external research round (49 citations) and the power-cap check
+`research-web` delivered `notes/39_external_research.md`. Key external facts that changed priorities:
+- **An external fork runs our exact model (177B Qwen3.8-Flash-Next/Q8_0) on 4x MI50** and publishes
+  tg64 49.2 tok/s no-spec / ~62 with MTP (draft-len 2), claim **MTP +17-40 %**. Our 45.6 tok/s is
+  therefore ~7 % behind a hand-tuned fork, and our earlier MTP **-26 %** is almost certainly an
+  artifact: on ROCm vLLM silently overrides `cudagraph_mode` to PIECEWISE for dynamic spec decode,
+  and forcing FULL recovered 105.6 -> 168.2 tok/s. -> new agent `mtp-retry`.
+- **Breakable cudagraph flags**: our arch is already in the ROCm breakable default list
+  (`vllm/config/vllm.py:134`) and `_normalize_piecewise_cudagraph_mode` (`:1322-1342`) silently strips
+  PIECEWISE when `mode=none` — so `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + `FULL_AND_PIECEWISE` is a
+  **zero-code** experiment, plus `--long-prefill-token-threshold` (default 0) for the serialized-prefill
+  pathology. -> `sched-throughput`.
+- **llama.cpp PR #21698 two-phase `load_tiles_q8_0`** (VRAM->reg->LDS): MI50-measured Q8_0 MoE
+  pp512 +28.6 %, MoE pp512 +36.2 %, tg ~0 %. Our only losing cell is prefill @4096. -> `moerepack`.
+- **All-reduce `NCCL_ALGO=Tree`** (ring over 8 ranks = 14 hops vs <=3 tree) and **HIP graph per-node
+  replay cost** (published 2.6-2.75 us/node, where graphs gave zero gain and "the only mitigation is
+  fusing kernels") -> added to `profile-decode`'s run.
+- **Power cap: CLOSED.** All 8 cards report `power1_cap = power1_cap_max = 225 W` (max for MI50), sclk
+  1725 MHz / mclk 1000 MHz under load. The external +22 % was a card capped at 125 W; we have no headroom.
+
+### 22:20 — reval2 ladder: the concurrency cliff is gone
+| streams | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pure step ms | 22.0 | 27.8 | 33.9 | 34.4 | **57.8** | 58.4 | **60.0** |
+| aggregate tok/s | 45.6 | 71.9 | 88.5 | **116.2** | 86.5 | 102.7 | **133.4** |
+
+* 4->5 jump is now **+23.4 ms (1.68x)** vs the pre-fix **3.74x**; the >=5 plateau is flat at 57.8-60.0 ms.
+* **8-stream aggregate 133.4 tok/s vs 62.3 pre-fix = 2.14x**, and <=4 streams bit-for-bit at the
+  published 22.0 / 27.8 / 33.9 / 34.4 ms.
+* Numerics gate PASS: intra-boot greedy canary identical, PPL b1 1.3421 vs b8 <= 1.3421, 8 concurrent
+  streams coherent over 4 distinct prompts, divergence pattern consistent with fp16 accumulation order.
+  (`bench/ppl.py`'s 4.22-4.25 "gate band" is the llama.cpp fork's own corpus reference, not a vLLM
+  gate — flagged so it is never quoted as a failure.)
+* Missing free win identified: `VLLM_GFX906_Q8_MULTIVEC=1` is not in the shipped env; batch8 measured
+  c8 59.7 -> 57.1 ms with it (~140 tok/s aggregate). reval2 is adding it as a third arm.
+
+### 22:35 — roofline ledger: HC is 47 % of the traffic, and the ceiling is ~1.1 ktok/s
+`roofline-model` delivered `notes/37_roofline_ledger.md` (commit `6803a22ae8`). The most important
+corrections and the roadmap:
+
+**One decode token at TP8 costs 2.766 GB/rank = 3.596 ms at the 769 GB/s roof. Measured 21.95 ms => 6.1x.**
+
+| component | GB/token/rank | share | measured | ratio |
+|---|---:|---:|---:|---:|
+| **HC mixes (fp16, REPLICATED)** | 1.303 | **47.1 %** | 15.62 ms | 7.2-9.2x |
+| MoE routed experts (top-10, 96-col pad) | 0.376 | 13.6 % | 15.18 ms | 5.2-7.8x |
+| GDN projections | 0.277 | 10.0 % | 13.14 ms | launch-bound |
+| router (F32 replicated) | 0.252 | 9.1 % | — | ~9x |
+| shared expert | 0.251 | 9.1 % | — | — |
+| QSA projections + indexer | 0.131 | 4.7 % | 3.66 ms | launch-bound |
+| lm_head + PLE + state + gather + rest | 0.176 | 6.4 % | — | — |
+
+* The old TP4 ledger was **75 % short**: it assumed HC was Q8 and sharded; it is **fp16, replicated**
+  (1.24 GiB, required for 20.31 GiB/rank to add up). TP8 is only 17 % less per-rank traffic than TP4.
+* Step budget: **6.5 ms AR + 3.60 ms HBM-at-roof + 11.85 ms kernel fixed cost** (~2000 launches x 5.9 us;
+  independently cross-checked by eager 57.1 ms vs graph 34.4 ms = 22.7 ms of launch cost).
+* **Batch 8 reads 12.545 GB/rank/step** (dense weights re-streamed 8x by generic MMVQ `grid.y=vecs`,
+  HC x2, experts x8 routes) => 16.31 ms roof; with weight sharing 5.570 GB => 7.24 ms => **1105 tok/s**
+  aggregate. Measured 134. So the 4.3x is levers 1+3+4, not bandwidth.
+* **Honest ceiling: ~1105 tok/s aggregate at batch 8** (HBM-only, 74 distinct expert routes
+  irreducible); 582 practical with the un-fused 96-AR chain. Batch 1: 278 roof / 99 practical /
+  45.6 measured.
+
+**Ranked levers** (all with arithmetic in the note):
+1. batch-5..8 weight-sharing GEMV + true 8-row HC (12.545 -> 5.57 GB) -> 330-437 tok/s aggregate;
+2. **HC fp16->Q8 + fewer HC kernels** (-2.6 ms c1, -5.2 ms c8) -> new agent `hc-opt`;
+3. fuse the 96 ARs into 48 (-3.3 ms = 15 %);
+4. kernel-count fusions (HC 291->97, GDN in-proj 144->36, MoE 144->96);
+5. MoE expert prefill repack (prefill only, `moerepack`); 6. fills are <3 % — deprioritised.
+
+### 22:50 — HC 专项：账本被证实，且发现"零代价"量化
+`hc-opt` 的 phase-1（`notes/42_hc_opt.md`, `6151937bd8`）：
+* HC 确实是 **fp16 且全 8 卡复制**：`down_block_inject [336,10240] + up [10240,320]` x96 两段混合 +
+  final，共 **1,302,855,680 B/token/rank = 47.11 %**，与账本逐字节一致。
+* **关键**：checkpoint 里这些张量**本来就是 Q8_0**（679,608,320 B），加载时被展开成 fp16（1.30 GB）。
+  用 ggml 公式重新量化后**完全恢复 checkpoint 的 int8 码与 fp16 scale：0 处不匹配，max|Δw| = 0.0**。
+  所以 HC→Q8 **没有量化质量代价**，只是撤销一次浪费的加载期展开，且累加精度还略好。
+* `GGUF_HC_UP_QUANT` 不能直接扩展：GGUF 量化 linear 没有 `.weight`，会让融合的 native op
+  (`_use_native_decode_mix`) 静默失效。改法：在 `process_weights_after_loading` 里另建 Q8_0 缓冲
+  （+692 MB/rank 常驻）。
+* **lever ④（把 3 个 HC kernel 融成 1）被算术否决**：N→D→U 是硬跨 CTA 依赖，需要 grid-wide barrier，
+  194 次 barrier（1-3 µs）≈ 省下的 194 次 launch（0.3-1.1 ms），且有死锁风险。不值得投。
+* 预期收益：Q8 单独 **−1.8…−2.4 ms c1 / −3.5…−4.9 ms c8**；两者都上 **−2.0…−2.9 ms c1（19.0-19.9 ms，
+  +10-13 % → 50.5-52.6 tok/s）**、**−4.4…−6.2 ms c8（145-150 tok/s 聚合）**。
+* 顺带发现：c8 时 HC 是 **582 次 launch / 2.606 GB/step**（被 4 行分块重复流式读 2 次），
+  这是 `wide-gemv` lever ① 的前置条件。
