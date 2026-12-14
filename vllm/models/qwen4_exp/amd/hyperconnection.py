@@ -61,6 +61,44 @@ from .ops.hc import (
 
 logger = init_logger(__name__)
 
+# The fused HC decode op is templated for 1..4 token rows; a wider decode
+# batch is served by running the same token-parallel op over 4-row slices.
+_NATIVE_HC_MIX_ROWS = 4
+
+
+def _native_hc_mix_max_rows() -> int:
+    """Row cap for the fused HC decode op (env can widen it to 8)."""
+    try:
+        return max(
+            _NATIVE_HC_MIX_ROWS,
+            int(os.getenv("VLLM_QWEN4EXP_HC_MIX_MAX_ROWS", "4")),
+        )
+    except ValueError:
+        return _NATIVE_HC_MIX_ROWS
+
+
+def _native_hc_mix(hidden_states, block, injection, norm, down, up, eps):
+    """Run the fused HC decode op, chunking rows past its template width."""
+    if hidden_states.shape[0] <= _NATIVE_HC_MIX_ROWS:
+        return torch.ops._rocm_C.qwen4exp_hc_mix(
+            hidden_states, block, injection, norm, down, up, eps
+        )
+    parts = []
+    for start in range(0, hidden_states.shape[0], _NATIVE_HC_MIX_ROWS):
+        rows = slice(start, start + _NATIVE_HC_MIX_ROWS)
+        parts.append(
+            torch.ops._rocm_C.qwen4exp_hc_mix(
+                hidden_states[rows],
+                None if block is None else block[rows],
+                None if injection is None else injection[rows],
+                norm,
+                down,
+                up,
+                eps,
+            )
+        )
+    return tuple(torch.cat([p[i] for p in parts], dim=0) for i in range(3))
+
 
 def _hc_two_stage_combine_and_mix(
     residual: torch.Tensor,
@@ -279,7 +317,7 @@ class GatedResidual(nn.Module):
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if self._use_native_decode_mix(hidden_states):
-            return torch.ops._rocm_C.qwen4exp_hc_mix(
+            return _native_hc_mix(
                 hidden_states,
                 None,
                 None,
@@ -323,7 +361,7 @@ class GatedResidual(nn.Module):
         module's input RMSNorm.
         """
         if self._use_native_decode_mix(hidden_states):
-            return torch.ops._rocm_C.qwen4exp_hc_mix(
+            return _native_hc_mix(
                 hidden_states,
                 prev_block_output,
                 prev_injection,
@@ -395,7 +433,7 @@ class GatedResidual(nn.Module):
             or self.hc_lowrank != 320
             or hidden_states.ndim != 2
             or hidden_states.shape[0] < 1
-            or hidden_states.shape[0] > 4
+            or hidden_states.shape[0] > _native_hc_mix_max_rows()
             or hidden_states.shape[1] != 10240
             or hidden_states.dtype != torch.float16
             or not hidden_states.is_cuda
