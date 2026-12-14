@@ -581,15 +581,16 @@ Corrections this table carries:
 If levers 1–3 and 5 hit their measured ceilings: 2453 − (147+148+190+88) = **1880 ms → ~2180 t/s
 ≈ llama.cpp's 2190**; the MoE recovery (lever 4) is on top.
 
-### ⑤ Memory fills — **CLOSED: ~15 ms = 0.6 % of prefill; the "fills dominate" trace is retracted**
+### ⑤ Memory fills — **CLOSED: 19 ms = 0.8 % of prefill (P4; L1 15 ms); the "fills dominate" trace is retracted**
 The earlier sub-budget here ("220 fills × 0.326 ms = 72 ms = 2.9 %") is **retracted**: it cited
 `notes/27` §6's trace as "TP2 real 48-layer arch", but that trace is the `/tmp/p8d`
 **`qwen4exp-dummy` model** (2 layers, hidden 256, 4 experts, `--load-format dummy`, TP2,
 `max-num-batched-tokens 512`); its 268 MB × 244 `FillFunc<int>` bursts cannot be real-model
 buffers, and the **real-model traces on disk (`/tmp/prof`, TP1×PP8, 48-layer config) contain zero
 `FillFunc` kernels** (`notes/33` §5).
-* **Real-path fills are ~15 ms = 0.6 %** of the 2455 ms prefill step: L1 measurement of the two
-  `Y.zero_()` in the MoE op plus static pricing (`notes/33` §3.4/§8.4).
+* **Real-path fills are ~15–19 ms = 0.6–0.8 %** of the prefill step: L1 measurement of the two
+  `Y.zero_()` in the MoE op (~15 ms, `notes/33` §3.4/§8.4) and the P4 trace's `FillFunctor<half>`
+  470×39 µs = **19.1 ms (0.8 %)** with no big `FillFunc<int>` (`notes/33` §9.2).
 * On decode the FULL-graph trace measures **fill = 0.24 / 0.23 / 0.62 ms** (57 → 152 calls at
   4.1 µs) — ~1 % of the step, confirming the estimate. **Not a lever at either stage; do not
   fund.**
@@ -669,7 +670,7 @@ L1/e2e pending. Removing that stale-allowlist GEMM plus halving `norm_elem` woul
 | trace family map (c1: gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03) | **medium-high** — sums to busy_adj; HC 11.50 @c8 matches the HC L1 11.837; routed experts 1.27 vs 0.489 roof; **provisional** classification | family boundaries are heuristic (`_hc_gemv` lands in gemm_dense, `hc` includes hc_norm; `Cijk` could be another projection set) | `profile-decode` confirms family mapping; kernel-name gate list |
 | **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8** (+ 12-call `triton_matmul` 1.35 ms @c8) **= GDN `out_proj`** | **high** (attribution, `notes/47` draft + trace TIDs): stale shape allowlist `gguf.py:1155` accepts only TP2/unsharded `(2560,3072)/(2048,4096)`, so the TP8 `(2560,768)` fp16 weight stays on `x @ w.T` at 37 GB/s | the expected **−3.4…−3.5 ms** is L1-modelled, not yet measured; numerics gate (fp16 row-GEMV = 2.9e-4 rel-L2 vs gold) and prefill impact unknown | `gdn-outproj`'s L1 + env-ON boot (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`, default-OFF) |
 | the c8 step outside dense+HC (~32 ms kernel block) | **medium** — trace families: gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83 | **MoE at 8 rows is 7.95 ms, not 20–30 ms** — so `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is worth ≤~2 ms at c8, not a top lever; the real weight is gemm_dense/HC/norm_elem | one boot with `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` to price it; `Cijk` attribution |
-| fills closed | **high** — real-path ~15 ms = 0.6 % prefill (L1 of two `Y.zero_()`); decode trace fill = 0.24 / 0.23 / 0.62 ms (57→152 calls) | a future kernel might add a large fill | P4 trace counts FillFunc bytes |
+| fills closed | **high** — real-path **15 (L1) / 19.1 ms (P4) = 0.6–0.8 % prefill**; P4 sees `FillFunctor<half>` 470×39 µs and no big `FillFunc<int>`; decode trace fill = 0.24 / 0.23 / 0.62 ms (57→152 calls) | a future kernel might add a large fill | P4 trace counts fill bytes |
 
 
 ---
