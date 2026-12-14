@@ -5,10 +5,14 @@ Tree: `gfx906-vllm` @ `gfx906-opt`; frozen build `a154805d8d`, `_C.abi3.so`
 `b4fe2226cb37…` (unchanged by this lever — Python only). Numbers are measured
 on the 8× MI50 box unless marked emulated; provenance in §8.
 
-**Status: c1 arm VALIDATED (17.952 ms, −3.48 ms, coherent); c8 arm VOID — the
-two-flag base it was measured on was batch-8 corrupt; corrected 2026-12-15 03:00
-(§6.5). L1 + L0 + CPU gate stand; the out_proj rows-5–8 path is L1-verified
-rocBLAS-equivalent (§5.3).**
+**Status: COMPLETE AND VALIDATED on the fixed binary (`ff25938d`, csrc revert
+`d8c175c0f0`). Final-bundle row `tp8final` (fixed base + out_proj rows 1–8 +
+SMALL_M=8 + HC/QSA/FLA prefill + two-flag base, `[1..8]`): c1 17.867 ms (−3.62
+vs fixed control 21.484), c8 52.195 ms (−4.45 vs fixed control 56.642), batch-8
+numerics GREEN (§6.6).** The build#2 arm row's c8 (52.314) is void (base was
+batch-8 corrupt); c1 17.952 stands and is reproduced at 17.87 on the fixed
+binary. L1 + L0 + CPU gate stand; rows-5–8 path L1-verified rocBLAS-equivalent
+(§5.3) and e2e-coherent (§6.6).
 
 **Question.** `notes/37` §5.1 and `notes/35` attribute **3.78 / 3.77 / 3.97 ms**
 (c1/c4/c8) of the c1 decode step to 36 calls of
@@ -56,30 +60,34 @@ fix?
    `_thin_gemv_ladder` (the default 4-warp ladder runs the M=8 wide kernel at
    43.5 µs/call → 1.57 ms/step). Files: `gguf.py` + `envs.py` +
    `low_latency_gemm.py` (5 lines). A boot without the env var behaves as today.
-5. **e2e arm (1 boot, §6): c1 17.952 ms** (attach 17.954) vs `kfusion-gdn`
-   21.433 → **−3.48 ms (−16.2 %), coherent c1 output; VALID.** c8 52.314
-   (attach 52.292) vs 55.580 is **VOID**: the two-flag base was batch-8 corrupt
-   on build#2 (all two-flag boots — `hc-mmq`, `qsa-maxm`, `iso-legacy`,
-   `gdn-outproj` — produce garbage chars at c8; old-A pre-build#2 is coherent;
-   the `[1..8]` grid is exonerated by `iso-legacy`; the out_proj flag is
-   exonerated by `qsa-maxm` which has no out_proj flag but the same garbage).
-   `gdn-outproj` c8 latency was measured on that corrupt base and must be
-   re-measured on a fixed-base control; the out_proj c8 *delta* should still
-   be ≈−3.3 ms (L1: 36× rocBLAS 3.973 → `_hc_gemv` 0.565 ms), but absolute c8
-   and the 52.5 gate need re-basing. c1 is unaffected by the base c8 incident
-   (c1–c4 are coherent in every boot; only rows 5–8 are hit). Root cause of
-   the base corruption: build#2's grouped-multivec csrc arm was shared with
-   the sharded same-type dispatch and ignored `dst_stride`/row_offset at rows
-   5–8 (env-independent); fixed by csrc revert `d8c175c0f0` + rebuild (§6.4).
-6. **Numerics (§6.3): prompt PPL 1.23188 and forced NLL 0.16044 are bit-identical
-   to reference (0.00 % rel; prefill path unchanged). L1 device numerics with
-   the in-engine `warps=1` config (§5.3): `_hc_gemv` vs rocBLAS rel-L2
-   5.9e-7 @M=1 / 8.0e-6 @M=8, cos 1.00000000; vs fp64 gold identical to
-   rocBLAS (2.09e-4 / 2.08e-4).** The c1 greedy canary vs old-A diverges at 49
-   (match 39.8 %) with token-4 logprobs shifted — a ~1-ulp perturbation is
-   sufficient to flip a MoE router near-tie (notes/44 gate-2 caveat), so the
-   greedy canary/logprobs are not a clean gate for this lever; the c8
-   corruption of the base is **not** caused by `_hc_gemv` (§6.5).
+5. **e2e, final bundle on the fixed binary (§6.6): c1 17.867 ms, c8 52.195 ms,
+   agg 153.27 t/s** vs fixed-base control `iso-revert` (21.484 / 56.642 /
+   141.24) → **c1 −3.62 ms (−16.8 %), c8 −4.45 ms (−7.9 %), agg +12.0 (+8.5 %)**;
+   prefill 2004.7 t/s (+20.2 %), TTFT@512 462.0 (−29.3 ms), TTFT@4096 2043.2
+   (−412 ms) from the co-bundled prefill flags (not this lever). Both original
+   absolute gates are met (c1 ≤18.5, c8 ≤52.5). c8 delta decomposition:
+   out_proj ≈ −3.4 (trace-bounded 3.971→0.565; L1 36×99.3→15.7 µs) + SMALL_M
+   residual ≈ −1.05; c8 **latency** is attributable only against the fixed
+   binary — the old `kfusion-gdn` 55.580 row is void (build#2 base batch-8
+   corrupt; +1.08 ms retires with it).
+   *History: the first arm boot (build#2, 02:34) gave c1 17.952 (−3.48, valid,
+   coherent) and c8 52.314, but its c8 output was garbage because **every**
+   build#2 two-flag boot was batch-8 corrupt (all two-flag boots; old-A
+   pre-build#2 coherent; `[1..8]` grid exonerated by `iso-legacy`; out_proj
+   flag exonerated by `qsa-maxm`; root cause = build#2's grouped-multivec csrc
+   arm shared with the sharded same-type dispatch, ignoring
+   `dst_stride`/row_offset at rows 5–8, env-independent; fixed by csrc revert
+   `d8c175c0f0` + rebuild, §6.4).*
+6. **Numerics (§6.3, §6.6): final-bundle batch-8 gate GREEN** — prompt PPL
+   **1.2318803027669676** (identical to reference), b1 decode PPL **[1.1195,
+   1.1195]**, **b8 decode PPL [1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15,
+   1.118] ×2**, first-divergence 4–61, coherence 8/8; bench/ppl b1 1.3732, b8
+   1.3119–1.3732. **The out_proj rows-5–8 c8 path is e2e-validated coherent on
+   the fixed base.** L1 warps=1: `_hc_gemv` vs rocBLAS rel-L2 5.9e-7 @M=1 /
+   8.0e-6 @M=8, cos 1.00000000; vs fp64 gold identical to rocBLAS. c1 greedy
+   canary vs old-A diverges at 49 with token-4 logprobs shifted — a ~1-ulp
+   change can flip a MoE router near-tie (notes/44 gate-2 caveat), so greedy
+   ids are not a clean gate; prompt PPL/forced NLL are bit-identical.
 
 ---
 
@@ -513,11 +521,9 @@ This note only records what it means for the out_proj lever:
 
 * **c1 (rows 1, and rows 2–4 via the same `_hc_gemv` path) is unaffected** and
   remains valid: c1–c4 are coherent in every boot.
-* **c8 is unproven**: the out_proj rows-5–8 path itself is L1-verified
-  rocBLAS-equivalent (§5.3), so once the base c8 is fixed the arm's c8
-  output should be coherent; the c8 *latency* win must be re-measured against
-  a fixed-base control (the base's own c8 cost may change if the corrupt
-  rows-5–8 path is disabled).
+* **c8 is now proven on the fixed base**: the out_proj rows-5–8 path is
+  L1-verified rocBLAS-equivalent (§5.3) and the final bundle's batch-8
+  numerics are GREEN with c8 52.195 vs fixed control 56.642 (§6.6).
 * **Fallback if rows 5–8 cannot be validated cleanly:** restrict the new
   gate to `rows <= 4` (one-line change: `x_rows <= 8` → `<= 4`); c1 then
   keeps the full −3.48 ms win, rows 5–8 fall back to rocBLAS (c8 unchanged
@@ -532,40 +538,97 @@ Server stopped + lease `gdn-outproj-boot` released 02:38:15: 0 containers,
 numerics, §5.3) ran 03:00:51–03:01:38 and was released before the bisect
 boots; no containers/leases remain from this agent.
 
-### 6.6 Fixed-base re-measurement (after csrc revert `d8c175c0f0` + rebuild)
+### 6.6 FINAL RESULT on the fixed binary (`ff25938d`, csrc revert `d8c175c0f0`)
 
-_(to be filled from the fixed-build control + arm boots: expected fixed-base
-c8 ≈57.4–58 ms, arm ≈54.1–54.7 ms, delta ≈−3.3 ms, with batch-8 numerics
-coherent on both; c1 17.952 is expected to reproduce unchanged since the
-rows-1 path and the `.so` ABI are unchanged.)_
+The final TP8 matrix (`tp8final`, 03:21–04:12, one boot, `.so` `ff25938d2c7d`,
+engine `d8c175c0f0` + Python `95bee55420`, build anchor `d8c175c0f0`; env =
+two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` + `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`
++ `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` +
+`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`; flags `[1..8]`) ran the **batch-8 gate
+first** (GREEN, 03:31:27) and then the full protocol. The fixed-base control is
+`iso-revert` (same `.so`, two-flag base, `[1..8]`, no extra env; batch-8
+coherent: b8 PPL 1.11–1.27; `logs/reval2/numerics-iso-revert.json`).
+
+| quantity (quick_probe protocol) | fixed control `iso-revert` | **final bundle `tp8final`** | Δ |
+|---|---:|---:|---:|
+| step_c1_ms | 21.484 (boot 21.478) | **17.867** | **−3.62 (−16.8 %)** |
+| step_c8_ms | 56.642 (boot 56.66) | **52.195** | **−4.45 (−7.9 %)** |
+| agg_c8_tok_s | 141.24 (boot 141.19) | **153.27** | +12.03 (+8.5 %) |
+| prefill_4096_tok_s | 1668.3 (boot 1665.0) | **2004.7** | +336 (+20.2 %) |
+| ttft_512_ms | 491.3 (boot 493.2) | **462.0** | −29.3 ms |
+| ttft_4096_ms | 2455.2 (boot 2460.1) | **2043.2** | −412.0 ms |
+
+Provenance: `tp8final` attach 04:12:17, HEAD `551bce3909b0` (docs; engine
+`d8c175c0f0`), `env_sha=a9cee315`, `.so ff25938d2c7d`, `dirty=0`,
+`bin_stale=0`, `csrc_dirty_since_build=0`, KV 589,491, capture `[1..8]`,
+`allreduce=[]`, `probe_s=14.2`. (`iso-revert`: HEAD `60e6e66ce5`,
+`env_sha=9f208440`, `.so ff25938d2c7d`, KV 584,168.)
+
+**Batch-8 gate (first measurement, GREEN):** prompt PPL **1.2318803027669676**
+(= reference), batch1 decode PPL **[1.1195, 1.1195]** (old arm: 1.11947),
+batch8 decode PPL **[1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15, 1.118] ×2**
+(healthy control 1.07–1.31; corrupt 2.5–93), first divergence
+[4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61], coherence 8/8; `bench/ppl.py`
+b1 1.3732, b8 1.3119–1.3732 (all within `numerics_gate.py` F bands).
+`logs/tp8final/numerics_gate-final.json`; `logs/reval2/numerics-final.json`.
+(NB: the gate's own `--dir` default is `logs/tp8final` while `reval2_numerics.py`
+writes `logs/reval2/numerics-final.json`; attempt 1 stopped on that path
+mismatch, not numerics — archived `logs/tp8final/boot1-gatepath-bug/`. Attempt
+2 copied the JSON into `logs/tp8final/` and went GREEN.)
+
+**Timing cross-checks (same boot):** ladder S1 (512/256, warmup1+2 reps) c1
+tpot **17.97 / 17.89 ms** (med 17.93), c8 tpot **52.92 / 52.86 ms** (med
+52.89; ladder c8 agg 130.5 t/s = tokens/wall, distinct from the quick_probe
+agg 8/c8_ms = 153.3); churn b1..b8 **17.9 / 24.3 / 27.5 / 31.0 / 41.2 / 43.6 /
+49.5 / 50.7 ms**; M2 reps tpot 173.84 / 167.22 / 167.40 ms; M8 reps 499.73 /
+500.19 / 500.79 ms; M4 (1 rep) 453.16 ms; S4 TTFT 70.64–70.68 s, P1 70.74–70.90 s.
+
+**Decomposition / attribution (c8 delta −4.45 ms vs fixed control):**
+* **out_proj ≈ −3.4 ms** — trace-bounded 3.971 → 0.565 ms (36 calls), L1
+  36×99.3 → 15.7 µs = −3.01 ms at the isolated-chain price; the in-engine/L1
+  rocBLAS factor (0.94 @c1 / 0.90 @c8) puts it at ≈−3.3…−3.4; c1 validates the
+  model at −3.48 vs 17.952→17.867 (−3.62 measured, mask 1.04).
+* **SMALL_M (`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`) residual ≈ −1.05 ms**
+  (matches the corrupt-base `qsa-maxm`−`kfusion-gdn` c8 delta of −1.01 ms);
+  attribution exact only by subtraction — the robust number is the bundle
+  delta vs the fixed control.
+* prefill/TTFT deltas belong to the co-bundled prefill flags (HC_PREFILL +
+  QSA_PREFILL_NARROW + FLA_CHUNK_H), not to out_proj/SMALL_M.
+* c1 delta −3.62 = out_proj −3.48 (L1/trace) + residual ≈ −0.14 (run/binary
+  noise; fixed control c1 21.484 vs old `kfusion-gdn` 21.433 = +0.05).
+
+**Gates:** old absolute bands c1 ≤ 18.5 (17.87 ✓) and c8 ≤ 52.5 (52.20 ✓) are
+both met; the meaningful fixed-binary comparison is −3.62 / −4.45 ms vs
+`iso-revert`. c8 numerics + timing are now both valid, so the out_proj lever
+is **adopted at rows 1–8** (no rows≤4 fallback needed; `rows4_fallback.patch`
+stays as the rollback option only).
 
 ---
 
 ## 7. Recommendation
 
-**c1: ADOPT `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` on the strength of the valid
-c1 row (−3.48 ms, −16.2 %, 21.433 → 17.952 ms, coherent c1, prefill/TTFT
-unchanged, prompt PPL + forced NLL bit-identical).** It is the largest
-single-stream decode lever measured tonight; L1 explains it (the chosen path
-is 11× faster than the shipped rocBLAS GEMM at M=1 and 6.3× at M=8) and the
-e2e c1 matches the model to 1 %. Numerics: L1 warps=1 hc-vs-rocblas rel-L2
-5.9e-7 @M=1 / 8.0e-6 @M=8, cos 1.00000000; c1 output coherent.
+**ADOPT `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` at rows 1–8 — final bundle row
+`tp8final` on the fixed binary: c1 17.867 (−3.62 ms, −16.8 %) and c8 52.195
+(−4.45 ms, −7.9 %) vs fixed control `iso-revert` 21.484 / 56.642; agg +12.0
+t/s (+8.5 %); both old absolute gates met (c1 ≤18.5, c8 ≤52.5); batch-8
+numerics GREEN (prompt PPL identical 1.23188; b8 PPL 1.07–1.25; coherence
+8/8).** L1 explains it (11× faster than rocBLAS at M=1, 6.3× at M=8), the c1
+e2e matches the model to 1 %, and rows 5–8 are e2e-coherent on the fixed base.
 
-**c8: NOT YET CLAIMED — the arm's c8 row is VOID** because the two-flag base
-was batch-8 corrupt at measurement time (§6.4). The out_proj rows-5–8 path is
-L1-verified rocBLAS-equivalent (§5.3), so on a fixed base the lever should
-still deliver the ≈−3.3 ms c8 delta, but that must be shown with (a) coherent
-c8 outputs and (b) a fixed-base control row. **Keep the flag default-OFF (as
-committed) until the fixed-base c8 measurement**; then either add
-`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` to the canonical env block (or flip the
-default in `envs.py`) or — if rows 5–8 cannot be validated — restrict the gate
-to `rows <= 4` and adopt the c1-only lever.
+Attribution: c8 delta −4.45 = out_proj ≈−3.4 (trace-bounded 3.971→0.565) +
+SMALL_M ≈−1.05; c1 delta −3.62 = out_proj −3.48 + noise. To make it permanent:
+add `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` to the canonical env block (as with
+`GDN_GROUPED_MMVQ`/`SMALL_M`), or flip the default in `envs.py` to `"1"`.
+Keep the default-OFF flag + `scratch/gdn_outproj/rows4_fallback.patch` as the
+rollback path (restrict to rows≤4 → c1-only lever) — not needed on the
+evidence.
 
-**Do not use the old c8 base rows as the control for re-basing:** `kfusion-gdn`
-55.580 and the sched-E b5–b8 timings were measured with the corrupt rows-5–8
-path active (timing valid for that path, outputs void). A fixed-base,
-numerically-gated c8 control row is needed before any c8 claim (this lever's
-or the grouped in-proj's).
+**c8 control note:** only the fixed-binary control (`iso-revert`, 56.66/56.642)
+is admissible for c8; `kfusion-gdn` 55.580 and the sched-E b5–b8 timings were
+measured with the corrupt build#2 rows-5–8 path active (outputs void, +1.08 ms
+retires with it). The 01:11 FULL-graph trace's c8 column is build#2 timing;
+re-trace on the fixed binary is optional — the delta vs fixed control is the
+robust number (roofline notes/37 rev 5.12–5.13).
 
 **Not a quantisation trade:** the out_proj weight is unchanged (checkpoint
 Q8_0 → fp16 dequant + permutation; TP8 shard holds that exact fp16 copy); the
@@ -579,9 +642,16 @@ only arithmetic change is fp32-accumulated reduction order in the row GEMV
 * **Commits on `gfx906-opt`:** engine `6cf14c8377bc3ddae694576b4650a23e22d96ca8`
   (3 files: `gguf.py` gate+helper, `envs.py` `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`
   default 0, `low_latency_gemm.py` `_THIN_GEMV_WARPS={(2560,768):1}`); note-47
-  draft `a303164a7b`; e2e fill `a5bf2da72e` (**c8-win framing, superseded by
-  this correction**); this correction = the docs-only commit after
-  `f2e1290cac`/current HEAD at commit time.
+  draft `a303164a7b`; e2e fill `a5bf2da72e` (c8-win framing, superseded);
+  corrections `acca6ffce1` (c1 valid/c8 void), `dc2ee21166` (root cause),
+  and this final fill (after `551bce3909`/current HEAD at commit time).
+  **Fixed binary for the c8 result:** csrc revert `d8c175c0f0` (engine; `_C`
+  back to pre-fusion), Python fix `95bee55420` (M=1-only grouped GDN + no
+  grouped matrix-major split), rebuild → `.so` `ff25938d2c7d`
+  (`_rocm_C` `6997287e0925`), build log `logs/kfusion_rebuild_d8c175c0f0.log`.
+  The 02:34 arm row ran on the corrupt build#2 `.so` `b4fe2226cb37`; only its
+  c1 (17.952) carries over (reproduced at 17.867). `kfusion-gdn` (`b4fe2226cb37`)
+  c1 21.433 valid timing; c8 55.580 void.
 * **Boot provenance:** HEAD at boot `08cccc14e9c08efd7c07cf7257de1ae6061d9430`
   (docs; engine `6cf14c8377`), `env_sha=935ef39f`, `_C.abi3.so`
   `b4fe2226cb37…` (built from `a154805d8d`, mtime 00:27:57), `git diff
@@ -597,10 +667,15 @@ only arithmetic change is fp32-accumulated reduction order in the row GEMV
 * Patch: `scratch/gdn_outproj/tp8_gemv_full.patch`; e2e driver
   `scratch/gdn_outproj/e2e.sh` → `logs/gdn_outproj_e2e_20261215T023122Z.log`
 * e2e: `results/quick_probe/<utc>.json`, `results/scoreboard.csv` rows
-  `gdn-outproj` (boot 02:34:41, attach 02:34:56),
-  `logs/ab/server-gdn-outproj-8100.log` (+ `.meta.txt` / `.provenance.txt`);
-  numerics `logs/44_shard/gdn-outproj.json` + `compare.json`
-  (`results/2026-12-15/gdn_outproj/numerics_*.json`).
+  `gdn-outproj` (boot 02:34:41, attach 02:34:56; c8 void),
+  `iso-revert` (fixed control, boot 03:15:55, attach 03:16:12), and
+  **`tp8final`** (final bundle, attach 04:12:17,
+  `results/quick_probe/20261214T201217816499-attach-551bce3909b0.json`);
+  `logs/ab/server-{gdn-outproj,iso-revert,tp8final}-8100.log`;
+  numerics `logs/44_shard/gdn-outproj.json`, `logs/reval2/numerics-{iso-revert,final}.json`,
+  `logs/tp8final/numerics_gate-final.json`, `logs/tp8final/quick_probe.log`,
+  `logs/tp8final/run.log`; analysis `logs/tp8final/` tables + roofline
+  notes/37 rev 5.12–5.13; `scratch/gdn_outproj/matrix_fill.py`.
 * Incident evidence (other agents / boots, for the c8 void): `logs/reval2/numerics-{hc-mmq,qsa-maxm,iso-legacy,iso-fix,iso-nogdn}.json`,
   `logs/ab/server-{hc-mmq,qsa-maxm,iso-legacy,iso-fix}-8100.log*`,
   notes/46 addendum, notes/99, `notes/queue_status.md`; csrc fix
