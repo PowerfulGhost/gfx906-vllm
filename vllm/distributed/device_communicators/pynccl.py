@@ -4,6 +4,7 @@
 
 # ===================== import region =====================
 import contextlib
+import os
 import threading
 
 import torch
@@ -26,6 +27,39 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
 
 logger = init_logger(__name__)
+
+
+def pynccl_disabled() -> bool:
+    """Whether the pynccl all-reduce path must be skipped.
+
+    On gfx906 the in-engine pynccl call path costs a fixed ~13 s per
+    all-reduce (payload-independent, GPU idle, all ranks simultaneously),
+    while the torch/RCCL process group is sub-millisecond on the same
+    buffers. Opt back in for A/B with VLLM_GFX906_USE_PYNCCL=1.
+    """
+    if envs.VLLM_DISABLE_PYNCCL:
+        return True
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906():
+        return False
+    if os.getenv("VLLM_GFX906_USE_PYNCCL", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
+    logger.info_once(
+        "gfx906: PyNccl all-reduce has a fixed ~13 s per-call cost in this engine "
+        "process; using the RCCL process group (VLLM_GFX906_USE_PYNCCL=1 re-enables)."
+    )
+    return True
+
 
 _warmup_tls = threading.local()
 
@@ -124,7 +158,7 @@ class PyNcclCommunicator:
         self.group = group
 
         # if world_size == 1, no need to create communicator
-        if self.world_size == 1 or envs.VLLM_DISABLE_PYNCCL:
+        if self.world_size == 1 or pynccl_disabled():
             self.available = False
             self.disabled = True
             return

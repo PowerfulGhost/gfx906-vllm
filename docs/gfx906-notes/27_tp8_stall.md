@@ -6,7 +6,53 @@ Owner: agent `tp8-trace` (delegated by `lead`). Tree: `gfx906-vllm` @ `gfx906-op
 (`ba5a1f9bce`, `ea4ed48935` = the CPU-only fixes of §7). Board: 8x MI50, gfx906,
 PCIe-only. Date: 2026-12-14 04:42-… (Asia/Shanghai).
 
-## 0. TL;DR
+## 0.1 The answer (2026-12-14 07:58-08:05)
+
+**One environment switch fixes TP8: `VLLM_DISABLE_PYNCCL=1`.** It makes vLLM skip its
+in-engine `PyNcclCommunicator` and call `torch.distributed.all_reduce(..., group=device_group)`
+instead; the worker log changes from
+`Using ['PYNCCL'] all-reduce backends` to
+`Using [] all-reduce backends (in dispatch order) for group 'tp:0'`.
+
+| measurement (TP8, zero offload, PLE host, `UNMAP=1 HSA_TOOLS_LIB=0`, eager) | PYNCCL | `VLLM_DISABLE_PYNCCL=1` |
+|---|---|---|
+| `proj_done` p50 | 12 600-15 200 ms | **0.030 ms** (p90 0.040, max 17.3) |
+| `out_proj` p50 | 13 100-15 200 ms | **0.090 ms** (p90 0.33, max 78.9) |
+| `experts_post` p50 | 12 800-13 600 ms | **0.050 ms** (p90 0.24, max 7.7) |
+| `core_enter` / `attn_done` / `moe_done` | 0.02-4 ms | 0.010 / 0.010 / 0.020 ms |
+| marker rate, per layer | 4/s, ~45 s/layer | **3687/s, 0.03 s/layer** |
+| 48-layer startup forward | 23-30 min | **~35 s** |
+| 128 ids x 64 tok (greedy) | ~30 min/forward, not servable | **TTFT 2.05 s, 8.98 tok/s**, median gap 90.2 ms |
+| 512 ids x 64 tok (greedy) | " | **TTFT 1.42 s, 10.65 tok/s**, median gap 91.3 ms |
+
+Coherent text in both requests. Evidence: `logs/tp8trace-rccl.out` (16 1648 markers,
+`Python scratch/tp8trace_markers.py logs/tp8trace-rccl.out`), `/tmp/tp8rccl_client*.log`.
+
+**It is now a property of the fork, not an env var.** `vllm/distributed/device_communicators/pynccl.py`
+skips pynccl on gfx906 by default (`pynccl_disabled()`), logs the witness
+`gfx906: PyNccl all-reduce has a fixed ~13 s per-call cost in this engine process;
+using the RCCL process group (VLLM_GFX906_USE_PYNCCL=1 re-enables)`, and keeps
+`VLLM_GFX906_USE_PYNCCL=1` as the A/B escape hatch (`VLLM_DISABLE_PYNCCL=1` still works).
+Verified on a boot that sets **no** pynccl env var: `Using [] all-reduce backends ... for
+group 'tp:0'`, the same 2048-token startup forward gives `proj_done` p50 **1.00 ms**
+(p90 1.76), `out_proj` p50 **0.47 ms**, `experts_post` p50 **0.21 ms** — against
+12.6-15.2 s / 13.1-15.2 s / 12.8-13.6 s for the identical shapes with pynccl — and
+512 ids x 64 tok gives **TTFT 1.59 s, 10.76 tok/s** (`logs/tp8trace-auto.out`,
+`/tmp/tp8auto_client512.log`).
+
+**Why this is the cause and not the transport:** a standalone `PyNcclCommunicator` is
+0.963 ms at the engine's 10 MB buffer (19 GB/s busbw, `notes/26` §2), and the torch
+process-group all-reduce on the same 8 GPUs is the same 0.975 ms — both at the PCIe roof.
+The fixed ~13.3 s-per-call exists **only inside the engine process**, which no standalone
+test can reproduce. The remaining primitive is the call path inside
+`vllm/distributed/device_communicators/pynccl.py::PyNcclCommunicator.all_reduce`
+(out-of-place `torch.empty_like` + `ncclAllReduce` on `current_stream()`): a stream or
+device-identity mismatch there would make every call wait on a fixed event that the
+compute stream never satisfies, which matches every observed property (fixed per call,
+payload-independent, GPU idle, all ranks, host not blocked). That is the hypothesis to
+confirm if the root cause is ever wanted; the **fix is the switch**.
+
+
 
 1. **The kernel table was NOT obtained, and TP8 cannot be profiled on this stack as it
    stands.** Two profiler arms failed on the *harness*, not on the engine:
@@ -114,7 +160,8 @@ Mitigation ladder (each a one-variable A/B on the same TP8 config):
 
 | hypothesis | verdict | one-line evidence |
 |---|---|---|
-| the TP all-reduce itself | **excluded** | standalone pynccl 0.060 ms @5 KB / 0.963 ms @10 MB / 2.66 ms @32 MB (19-22 GB/s busbw = PXE-P2P roof); host time inside `ncclAllReduce` in-engine = 0.118 ms median |
+| the TP all-reduce **transport** | **excluded** | standalone pynccl 0.060 ms @5 KB / 0.963 ms @10 MB / 2.66 ms @32 MB (19-22 GB/s busbw = PCIe-P2P roof); host time inside `ncclAllReduce` in-engine = 0.118 ms median |
+| the in-engine **PYNCCL call path** | **THE CAUSE** (see §0.1) | `VLLM_DISABLE_PYNCCL=1` alone takes `proj_done` 12.6-15.2 s -> 0.030 ms, the forward 23-30 min -> ~35 s, and makes TP8 serve at TTFT 1.42 s / 10.65 tok/s |
 | the collective *backend* / env switches | **excluded** | RCCL default PG, RCCL subgroup (`VLLM_DISABLE_PYNCCL=1`) and PYNCCL agree within 6 % at every size; second communicator over the same 8 GPUs has no stall (`pynccl2` 0.954 ms) |
 | per-byte cost / buffer placement | **excluded** | in-engine 5 KiB AR costs the **same** 12.76-13.48 s as 10 MB; a fresh 10 MB buffer also 13.0-13.7 s |
 | the collective at all | **excluded** | `proj_done` (HC + in-proj GEMMs) contains **no collective** and stalls 12.7-15.2 s; a `[ARX]`-style non-collective control was prepared but is redundant |
@@ -471,6 +518,12 @@ So arm A runs with `WT=0` and is measured by **wall time** of the startup forwar
 one 128-id prefill (not by markers). The control arm B can keep `WT=1`; for a like-for-like
 number, note that B's eager forward has ~14 s/segment (measured with `WT=1` in
 `logs/tp8trace-mlock.mlock-ab.out`).
+
+**Arm A: the compiled profile run is not faster than the eager one.** Eager reference
+(`logs/tp8trace-prof.out`): `Model loading took` 22:03:51 -> `GPU KV cache size` 22:27:14
+= **~23.3 min**. Compiled arm (`logs/tp8trace-cg.out`):
+`[backbone] Initial profiling/warmup run took **1369.43 s** = 22.8 min` (after 111 s of
+Inductor). ~2 % difference: compiling and fusing the backbone does not move the stall.
 
 Arm A interim (07:26, `logs/tp8trace-cg.out`): with compile+cudagraphs on, each rank
 spends 19 s in Dynamo and **111 s compiling the backbone graph for the (1,128) range**,

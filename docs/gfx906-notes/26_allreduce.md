@@ -418,3 +418,40 @@ PYNCCL in this investigation and it takes ~3 minutes per world size.
 | `scratch/wt-ar/vllm/distributed/device_communicators/cuda_communicator.py` | two `with ar_timer(...)` wrappers in `all_reduce` (commit `ce77b2d535`) |
 | `logs/ar-inproc.out` | the in-engine `[AR]` lines of §5.1 |
 | `logs/tp8pad-b512.out`, `logs/tp8pad-q1.out` | TP8 wedge-trace logs (the 13 s segment table) |
+
+## 10. Addendum (2026-12-14 08:05): the collective **was** the stall — the in-engine pynccl call path
+
+This note's transport conclusions (§2/§3/§4) stand: pynccl == RCCL == RCCL-subgroup at
+the PCIe roof, and no alternative backend can beat RCCL here. But the **conclusion in
+§5 — "the all-reduce is one of the victims, not the cause" — is wrong**, and so is the
+interpretation of §5.1's host/device split.
+
+The in-engine `PyNcclCommunicator.all_reduce` **call path** costs a fixed ~13.3 s per call
+on this stack, payload-independent, on all ranks, with the GPU idle and the host
+returning in 0.1 ms. Replacing it with the torch/RCCL process group
+(`VLLM_DISABLE_PYNCCL=1`, or now the default on gfx906) removes it entirely:
+
+| segment (same 2048-token startup forward, TP8) | pynccl | RCCL group |
+|---|---|---|
+| `proj_done` p50 | 12.6-15.2 s | **1.00 ms** |
+| `out_proj` p50 | 13.1-15.2 s | **0.47 ms** |
+| `experts_post` p50 | 12.8-13.6 s | **0.21 ms** |
+| 48-layer forward | 23-30 min | **~35 s** |
+| 512 ids x 64 tok | not servable | **TTFT 1.59 s, 10.76 tok/s** |
+
+Why the non-collective segment looked equally slow: `wedge_trace.wt()` uses
+`torch.cuda.synchronize(device)` (device-wide), so each marker's sync drains *all*
+pending work in the process, including the pynccl call's wait; a segment that contains no
+collective of its own still inherits the previous call's fixed wait. That is also why the
+segments were uniformly ~13 s and why the stall was attributed to whichever tag came
+next. The `VLLM_GFX906_AR_PROBE` host/device split (0.118 ms host / 13.66 s device) is
+consistent with the wait being on the device side of the call, not in the transport.
+
+Root cause (optional, not needed for the fix): stream/device identity inside
+`PyNcclCommunicator.all_reduce` (`_comm_for(stream)` + `ncclAllReduce` on
+`current_stream()`); the AR probe bracketed with `torch.cuda.current_stream()` on both
+sides would pin it down.
+
+Fork change: `pynccl_disabled()` in `vllm/distributed/device_communicators/pynccl.py`
+skips pynccl on gfx906 by default with a one-line `logger.info_once` witness;
+`VLLM_GFX906_USE_PYNCCL=1` re-enables it for A/B. See `notes/27` §0.1/§10.
