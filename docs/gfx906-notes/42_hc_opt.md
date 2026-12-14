@@ -2,15 +2,29 @@
 
 Owner: `hc-opt` (delegated by `lead`), levers **②** (HC fp16 → Q8) and **④** (HC kernel count)
 of [`37_roofline_ledger.md`](37_roofline_ledger.md) §7. Phase 1 = **CPU-only**; no GPU has been
-touched (`notes/34`: `reval2` owns the board until handover). Tree `gfx906-opt` @ `62900f3797`
-(phase-1 analysis `6151937bd8`, patch `4a2a5b8f8b`).
+touched (`notes/34`: `reval2` owns the board until handover). Tree `gfx906-opt` @ `a154805d8d`
+(phase-1 analysis `6151937bd8`, patches `4a2a5b8f8b` + `da50116705` + `a154805d8d`).
 
-**Status.** Phase-1 deliverable (inventory 1a / mechanism 1b / kernel anatomy 1c / gain table 1d)
-complete, plus one new L0 result: **the checkpoint already stores every HC projection as Q8_0, and
-re-quantising the shipped fp16 weights recovers the checkpoint's exact int8 codes and fp16 block
-scales on 98.9 M sampled weights (0 mismatches, 0.0 max abs difference)** — so the Q8 lever has no
-weight-quality cost; see §7.1. The patch is committed behind four default-OFF flags and its two
-TUs compile; L1/e2e/quality are waiting for the shared **build burst** (§9).
+**Status (final for tonight).** All three phases are done: inventory/mechanism/kernel anatomy/gain
+table (§§0-6), implementation behind default-OFF flags (commits `4a2a5b8f8b`, `da50116705`,
+`a154805d8d`), L0 CPU numerics, on-device numerics and L1 on one MI50.
+
+**The two results that matter:**
+1. **Quality: the lever is nearly free.** The GGUF checkpoint already stores every HC projection as
+   Q8_0, and repacking the shipped fp16 copy recovers the checkpoint's exact int8 codes and fp16
+   block scales (0 mismatches / max |Δw| = 0.0 over 20.0 M blocks = 100 % of the HC mass, §7.1).
+   The one new numerical step in the final kernels (q8_0 quantisation of the shared K=320 low-rank
+   activation, needed by dp4a) was measured **on device** at **3.3-3.5e-4 relative on the mix
+   output** (§10.5) — ~0.03 %, not the 0.5 % L0b upper bound (L0b charged the weight-format change
+   to the activation quantisation as well).
+2. **Speed: below the gate.** The Q8 down projection halves its kernel exactly (27.9 -> 14.1 us,
+   1.98x), but the up-gate kernel is bound by its **2560-CTAs x 1-output-column geometry**, not by
+   ALU: fp16 25.2 us, v1 scalar 33.1 us, v2 dp4a 35.7 us. Net chain **-0.10 ms at M=4** (batch-1
+   step ~-0.1 ms, the 1.5 ms gate fails) and **-1.91 ms at a padded width of 8** (single 8-row pass
+   9.906 vs 11.819 ms; c8 ~55.0 ms, just at the gate). The fix path (quantise the low-rank once
+   outside the up kernel, or 4 columns per CTA) is specified in §10.5 and needs one more build
+   cycle; the flags stay **default-OFF**. Independently useful pieces: the Q8 down projection
+   (1.98x) and the 8-row template for b>=5 (§10.5).
 
 ---
 
@@ -48,6 +62,15 @@ TUs compile; L1/e2e/quality are waiting for the shared **build burst** (§9).
    shipped one only by the fp16-kernel noise the model already runs with (~1e-3 relative). That is
    what makes this safe to consider default-ON later; PPL b1/b8 will still be measured, not assumed.
 6. **Do not TP-shard HC** — the ledger's arithmetic holds: −1.3 ms of bytes for +6.5 ms of AR.
+7. **Measured outcome (L1, one MI50, §10.5):** the down projection halves (1.98x) but the up gate is
+   geometry-bound (35.7 us vs fp16 25.2), so the chain is only **−0.10 ms at M=4** and
+   **−1.91 ms at a padded width of 8**. Below the c1 gate (1.5 ms), just at the c8 gate (55 ms);
+   default-OFF, with the fix path (§10.5) needing one more build. Quality is not the obstacle: the
+   on-device activation-quant error is 3.3-3.5e-4 relative (§10.5), ~15x below the L0b bound.
+8. **Prefill is not a precision lever** (measured by `moerepack`, §10.4): live fp16 HC prefill GEMMs
+   are 335.9 ms = 13.7 % of the 2455 ms step at 60 % of the fp16 roof; the shipped Q8 MMQ path
+   `ggml_mul_mat_a8` is 1.77x *slower* on these shapes (595.2 ms). Routing prefill to Q8 was
+   drafted, priced and dropped.
 
 ---
 
@@ -354,6 +377,14 @@ layers 0/24/47 + the final mixer, with random fp16 activations, against a float6
 | 4 | 7.02e-4 | **5.84e-4** | 4.10e-4 |
 | injection (m=1 / m=4) | 7.60e-4 / 6.67e-4 | **7.30e-4 / 3.69e-4** | 7.56e-4 / 4.86e-4 |
 
+**On-device check (`scratch/hc_v2_gpu_check.py`, after the build).** With weights put through the
+pack round trip so both paths see the same numbers, the final kernel pair differs from the shipped
+fp16 chain by **`block_input` rel 3.3-3.5e-4 and injection 3-6e-4 at M=1/2/4/8** (`materialized`
+exact), and the 8-row template is **bit-exact** against two 4-row chunks. The isolated
+activation-quantisation step is therefore ~0.03 % on the mix output, not the 0.5 % of the table
+above (L0b compared against fp16-resident weights, so it charged the weight-format change to the
+activation quantisation as well). The L0b table is kept as the conservative bound.
+
 So the Q8 chain is **closer to the unrounded reference than the shipped fp16 chain in every case**,
 and the shipped-vs-Q8 divergence (the thing PPL would see) is **≤ 4.1e-4 relative** on the
 weight-dependent outputs at M=1..4. Compounding is not extrapolated from a synthetic layer stack
@@ -404,18 +435,32 @@ MoE path.
 
 ---
 
-## 9. Ask
+## 9. Outcome and what is left
 
-1. **Build window** (CPU-only, ~6 min, `infra/build_vllm_gfx906.sh --build`; no GPU): I will send
-   the exact diff first; nothing runs while `reval2` serves.
-2. Then **one board slot after the build** for: `hc_l1.py` (~5 min, 1 GPU, no boot) + **one**
-   `quick_probe.py --attach` e2e (40 s) — either attached to the boot the lead already plans, or a
-   single boot of my own (~75 s) if a slot is available. Default-OFF means the first boot is a
-   no-op control and its provenance lines (`Model loading took N GiB`, offload line, `GPU KV cache
-   size`) are recorded for the +692 MB memory delta.
-3. `bench/ppl.py` b1+b8 on the same boot if the session allows (~2-3 min).
+Delivered tonight: inventory/mechanism/counts/gain table (§§0-6), the implementation behind four
+default-OFF flags (commits `4a2a5b8f8b`, `da50116705`, `a154805d8d`), L0 weight exactness (§7.1),
+L0b chain bound (§7.1), on-device numerics and L1 (§10.5), and the prefill pricing that closed the
+prefill half as a pessimisation (§10.4).
 
----
+**Closed, default-OFF:** `VLLM_QWEN4EXP_HC_Q8` (packed weights + dp4a decode), `_HC_MIX_ROWS8`,
+`_HC_FINAL_NATIVE`, `_HC_Q8_DROP_FP16`. They do no harm unset (a no-op boot reproduces the shipped
+step) but miss the c1 acceptance gate, so nobody should turn them on as-is.
+
+**Open, in priority order (all need one more build cycle):**
+1. up-gate parallelisation: quantise the K=320 low-rank **once outside** the up kernel (97 launches
+   per step, +~0.3 ms, or a 32-row cooperative quantiser in the down kernel) and drop phase A, or
+   **4 output columns per CTA** (640 CTAs x 256 threads) — target <= 25 us/call (ideally 13-15 us);
+   this is the remaining ~2 ms of lever ② at batch 1;
+2. then the e2e arm `HC_Q8 + HC_MIX_ROWS8` with `quick_probe.py --attach` + PPL b1/b8 (deprioritised
+   by lead tonight in favour of AR/GDN/profiler/scheduler; the env must be set at boot — the flags
+   are read in-process);
+3. the +692 MB/rank of dual storage is only worth paying if (1) lands: with the fix the recommended
+   production arm is `HC_Q8 + HC_MIX_ROWS8 + HC_PREFILL`-free, and `HC_Q8_DROP_FP16` would turn the
+   memory delta negative (−1.2 GiB/rank vs today) at ~+0.1 % prefill.
+
+**Constraint for anyone else touching this path:** `HC_MIX_ROWS8` must only be enabled together
+with the Q8 kernels — the fp16 8-row template is 1.34x slower than two 4-row chunks (register
+spill in `down_vec<8>`, §10.1). And do not TP-shard HC (§6): −1.3 ms of bytes for +6.5 ms of AR.
 
 ## Appendix A — one-line answers to 1a-1d
 
@@ -529,3 +574,59 @@ left. Two corrections from that table belong here: the merged 336-wide down+inje
 `10240x4` pathology (2116 us merged vs 2207 + 1375 us split), i.e. **padding 324 -> 336 is free**,
 and the "0.22 TFLOPS inject" claim only exists in the split form, not in the live path. The
 remaining prefill HC lever is work reduction (elementwise chain / layout), not precision.
+
+
+### 10.5 v2 measured: the up-gate kernel is structural, not ALU-bound — lever-② closes at −0.1 ms c1 / −1.9 ms c8
+
+The dp4a up-gate kernel above was built (`a154805d8d`, `.so` `_C` b4fe2226cb37 / `_rocm_C`
+3907faadd49c) and measured on one MI50. **Numerics pass and are better than predicted**:
+
+| check | result |
+|---|---|
+| decode fp16 vs Q8, `materialized` | bit-exact (weights only enter the block input / injection) |
+| decode `block_input` relative error (M=1/2/4/8) | **3.3-3.5e-4** |
+| decode injection relative error | 3-6e-4 |
+| 8-row template vs two 4-row chunks (Q8) | **bit-exact** on all three outputs |
+| prefill MMQ vs fp16 (not shipped, see §10.4) | 5.4e-3 relative |
+
+So the isolated activation-quantisation step costs ~0.03 % on the mix output, not the 0.5 % of the
+L0b upper bound: L0b had conflated the weight-format change (fp16 copy -> fp32 dequant) with the
+activation quantisation. The quality question for `HC_Q8` is therefore much smaller than feared.
+
+**But the speed target was missed, and the reason is now measured, not guessed.** L1 per call
+(97-mix chain, CUDA graph, same harness):
+
+| kernel | fp16 | Q8 v1 | Q8 v2 (dp4a) |
+|---|---:|---:|---:|
+| norm | 11.1 us | 10.8 | 10.8 |
+| down+inject | 27.9 us | **14.1** | **14.1** |
+| up-gate (M<=4) | **25.2 us** | 33.1 | **35.7** |
+
+| arm (97-mix HC chain) | ms / step |
+|---|---:|
+| fp16, 4-row chunks (today) | 5.679 |
+| Q8 v1, 4-row | 5.252 |
+| **Q8 v2 (dp4a), 4-row** | **5.575** |
+| fp16, 8-row via 2x4 chunks (shipped c8) | 11.819 |
+| **Q8 v2, single 8-row pass** | **9.906 (-1.91 ms vs c8 today)** |
+
+The down projection still halves exactly as designed (1.98x). The up gate is bound by its *shape*:
+2560 CTAs each producing one output column, so each CTA pays a full memory-latency chain (weight
+block load -> activation -> reduce -> branch gather) for one value. Replacing 64 scalar ops with 8
+dp4a did not shorten that chain; the in-CTA activation mask/quantisation phase (40 lanes, LDS,
+`__syncthreads`) added critical-path latency, making v2 slower than v1 at M<=4. Net at batch 1:
+**-0.1 ms/step** (v1 was -0.43), i.e. **below the 1.5 ms gate**; at a padded width of 8 the single
+8-row pass is worth **-1.9 ms/step** (56.87 -> ~55.0 ms, right at the 55 ms gate).
+
+**What this closes and what remains.** Lever ② as a whole is not a default-ON win on this shape:
+the proven pieces are the **Q8 down projection (1.98x, −1.3 ms of the chain)** and the **8-row
+template at c5-c8** (−1.9 ms), while the up projection needs a different parallelisation before it
+can give the other half. Two candidate fixes, both requiring one more build cycle and neither
+attempted in the queue-limited window:
+1. **quantise the K=320 low-rank once outside the up kernel** (a 10-block pre-pass, 97 extra
+   launches/step ≈ +0.3 ms, or fold it into the down kernel's epilogue via a 32-row cooperative
+   block) and drop phase A + its barrier from the up kernel;
+2. **4 output columns per CTA** (640 CTAs × 256 threads) so the activation/weight loads and the
+   phase-A cost are amortised over 4 outputs and 4-wave CTAs schedule better than 1-wave ones.
+The honest next step is L1 on those two variants before any further e2e; the numbers above are the
+baseline they must beat (up-gate <= 25 us, ideally ~13-15 us for the full -2.5 ms).
