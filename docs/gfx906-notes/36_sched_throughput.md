@@ -1,0 +1,484 @@
+# 36 — Serving-throughput collapse at concurrency > 1: prefill admission diagnosis & experiment plan
+
+Status: **CPU-side diagnosis complete 2026-12-14 23:10**, GPU arms pending (queue #3,
+`notes/34_gpu_queue.md`). Owner: `sched-throughput`. Parent goal: the second-largest
+remaining opportunity after the decode-step cost (`notes/29_e2e_matrix.md` §A.2/§A.4).
+
+Everything below was read from the fork `gfx906-vllm` @ `gfx906-opt` and the frozen
+2026-12-14 measurements; no GPU was used. The mixed-workload driver is
+`bench/mixed_load.py` (self-test PASS on CPU). Lead's decision (2026-12-14): the four-arm
+policy comparison below is approved, a fifth **sizes-only** arm is added and run early,
+**ITL p90/p99 + TTFT ladder + prefill-step cost are the headline metrics** (not wall
+aggregate), and the whole comparison is re-run after `moerepack`'s prefill kernel lands
+(§7) as a separate multiplicative axis.
+
+---
+
+## 0. TL;DR
+
+1. **The batching is not broken.** With `--max-num-seqs 8` the engine schedules every
+   decoding stream *every* step. The M8 ITL trace proves it: one token per decoding
+   stream per **2.5 s step**, and 2.5 s is exactly the time to process **one 4096-token
+   prefill chunk** at the measured 1606 t/s chunk throughput. The 2.5 s is the chunk, not
+   a missed batch.
+2. **`Running: 1 Waiting: n` is token-budget starvation, not a separate admission gate.**
+   A running long prefill is granted `min(remaining, token_budget)`, i.e. the *whole*
+   4096-token step budget; the waiting loop then sees `token_budget <= 0` and admits
+   nobody until that prefill completes. `--long-prefill-token-threshold` (default **0 =
+   off**) is the existing knob that caps the chunk, so yes: **threshold = 0 is exactly what
+   makes one prefill run to completion before another starts** (`scheduler.py:807-822`,
+   `:861-865`, `:1428-1431`).
+3. **Wall aggregates on the M4/M8 cells are ~98 % unavoidable prefill work.** M8: 262 144
+   prefill tokens at 1606 t/s = 163.2 s of its 178.6 s wall; decode tokens already ride
+   those chunk steps for free. Scheduler headroom is **+7 % (M8) / +1.6 % (M4)** at best.
+   The 538/651 ms cell-mean TPOT is a **latency/QoS artifact**, not lost output
+   throughput. No admission policy can move those cells much; only cheaper prefill can —
+   hence `moerepack` and the breakable-graph arm are the throughput levers.
+4. **The policy knobs move QoS, which is what we now lead with.** During a long prefill
+   every decoding stream gets 1 token per 2.5 s chunk step ⇒ **3.1 tok/s aggregate at 8
+   streams vs the 61 tok/s pure-decode engine**. `--long-prefill-token-threshold 1024`
+   halves the worst-case stall (2.5 s → 1.36 s, p99) at −6 % prefill rate when two long
+   prefills are in flight; `--prefill-schedule-interval 2` halves the mean/p50 ITL at
+   −1.5 % prefill rate, but leaves the 2.5 s worst case and — important — **is inert
+   whenever a waiting backlog exists** (`prefill_capacity_bound`, §2.4). They are
+   complementary on different moments and different topologies; both get an arm.
+5. **Two boot-flag facts:**
+   * The shipped `-cc.cudagraph_capture_sizes=[1,2,4,8]` is a *legacy* setting that forces
+     the **prefill token capture grid to [1,2,4,8]** (`vllm/config/vllm.py:2979`).
+     Booting breakable+PW with it captures piecewise graphs only for ≤8-token batches —
+     every 4096-token prefill chunk would still run eager and the arm would measure
+     nothing. The breakable arm must drop it and use
+     `-cc.max_prefill_cudagraph_capture_tokens=4096 -cc.max_decode_cudagraph_capture_requests=8`.
+   * Those split flags also widen FULL decode coverage from `[1,2,4,8]` to
+     `[1,2,3,4,5,6,8]` request counts — today decode batches of 3/5/6/7 requests are
+     **eager** in any mixed workload. That is an independent, code-free change: **arm E
+     isolates it before we attribute anything to piecewise**.
+
+---
+
+## 1. Measured evidence (frozen 2026-12-14 data, re-analysed)
+
+Source: `results/2026-12-14/l3/<run>/requests.jsonl` rep 0 (`final` arm, shipped config:
+TP8×PP1, chunk 4096, max_num_seqs 8, cudagraph FULL_DECODE_ONLY, prefix cache off).
+
+| run | wall | per-stream TTFT ladder (s) | stalls >200 ms per stream | steady ITL | pure agg |
+|---|---:|---|---:|---:|---:|
+| M8 `20261214T015939Z-final-m8` | 178.6 s | 20.5 / 43.5 / 64.1 / 84.8 / 105.4 / 126.0 / 146.7 / 165.2 | 57, 48, 40, 32, 24, 16, 8, 0 | **130.6–131.4 ms** | **61.1 tok/s** |
+| M4 `20261214T021509Z-final-m4` | 357.8 s | 85.8 / 175.7 / 263.3 / 349.0 | 97, 64, 32, 0 | **36.9 ms** | **108.5 tok/s** |
+
+* The stall count is exactly `remaining_streams × 8 chunks` — one stall per 4096-token
+  prefill chunk of another stream. The stall duration is 2.45–2.63 s ⇒ **the decoding
+  stream is scheduled every step; the step is the chunk**. Median stalled interval
+  (`chunk_step_ms` in the driver) is the prefill-step cost metric that both breakable
+  graphs and `moerepack` attack.
+* The TTFT ladder is arithmetic serialisation: 131 072 tokens / 4096 = 32 chunks × ~2.7 s
+  ≈ 86 s per 131 k prefill, four of them = 85.8/175.7/263.3/349.0 s. M8's ladder step is
+  ~20.5 s (32 768 tokens × 8 chunks). Serial ratio max/min = 8.05× (M8), 4.07× (M4);
+  1.0× means fair/concurrent admission.
+* Engine stats during the M8 window (`logs/ab/server-final-8100.log`, lines stamped
+  02:00:08–02:02:58): `Running: 2..7, Waiting: 6..1`, `Avg generation throughput:
+  0.4..2.4 tokens/s`, `GPU KV cache usage` climbing 8.5 % → 40.5 % monotonically. This
+  is the `Running: 1 Waiting: n` sentence in `notes/29_e2e_matrix.md` §A.4, with the
+  admission ladder and the KV ramp visible together.
+
+---
+
+## 2. Code diagnosis — mechanism and file:line
+
+All line numbers are `gfx906-vllm` (branch `gfx906-opt`).
+
+### 2.1 The step budget and the chunk
+
+| what | where |
+|---|---|
+| step token budget = `max_num_scheduled_tokens` (falls back to `max_num_batched_tokens` = **4096**) | `vllm/v1/core/sched/scheduler.py:772` (`token_budget`), init `:156-160`; `input_budget` `:775` |
+| scheduling is "assign each request the tokens it needs, catch-up style", not phase-based | `scheduler.py:746-758` (comment) |
+| RUNNING requests first | `scheduler.py:824` (`# First, schedule the RUNNING requests`) |
+| a decode request gets exactly **1** token | `scheduler.py:856-860` then `num_new_tokens=min(...,token_budget,...)` `:866-871` |
+| a running prefill gets `min(remaining, token_budget, input_budget - draft_slots, _request_prefill_budget)` → **4096** | `scheduler.py:856-871`; `_request_prefill_budget` `:731-744` |
+| so one long prefill consumes the entire step budget, every step, until it is done | consequence of the two rows above |
+
+### 2.2 Why nobody else is admitted (`Running: 1 Waiting: n`)
+
+| what | where |
+|---|---|
+| WAITING requests are scheduled only after RUNNING ones | `scheduler.py:1089` |
+| admission loop gates on budget: `loads_only = num_running >= max_num_active_reqs or token_budget <= 0` | `scheduler.py:1123-1126` |
+| a new long request's first chunk is also `min(remaining, token_budget, ...)` → 4096 | `scheduler.py:1386-1390` (`request_token_budget`), `:1440` (`num_new_tokens = min(num_new_tokens, request_token_budget)`) |
+| ⇒ while a >4096-token prefill is running, `token_budget` is exhausted by it every step, so **no second prefill can enter RUNNING until the first finishes**. Only the *last* chunk of the first prefill leaves slack. | rows above |
+
+There is **no** `max_num_partial_prefills`-style cap in this tree (that was V0; the V1
+design does it with the token budget). The related existing limits are
+`max_num_active_seqs` (`vllm/config/scheduler.py:77-85`; it caps *all* RUNNING requests,
+not partial prefills — do not use it here) and `max_num_inflight_kv_loads` (P/D KV
+transfers only).
+
+### 2.3 The knobs that already exist for exactly this (all default OFF)
+
+| knob | default | semantics | code |
+|---|---|---|---|
+| `--long-prefill-token-threshold X` | **0 = off** | cap a request's prefill chunk at X when `X < num_new_tokens` and the request is not alone | config `vllm/config/scheduler.py:113-119`; CLI `vllm/engine/arg_utils.py:1797-1800`; gate `scheduler.py:807-822`; running chunks `:861-865`; new admissions `:1428-1431` |
+| `--long-prefill-token-threshold-adaptive` | False | floors X at `max_num_batched_tokens // (running + waiting)` so it never cuts below a fair share | config `:121-125`; CLI `:1801-1804`; math `scheduler.py:817-822` |
+| `--prefill-schedule-interval N` | **1** | admit prefill only every N-th engine step; the other N−1 steps are **decode-only** (a deferred step carries *no* prefill, including chunks of in-progress prompts) | config `vllm/config/scheduler.py:253-258`; CLI `vllm/engine/arg_utils.py:1835-1838`; control `vllm/v1/engine/core.py:955-960` + `:971-973`; apply `scheduler.py:801-805` (gate), `:844-848` (running prefill deferred), `:1378-1384` (waiting prefill deferred) |
+| `--max-num-batched-tokens` | 4096 here | chunk size *and* physical budget; also sizes the prefill workspace (0.5 GiB + 0.5 MiB/token, `v1/core/sched/prefill_budget.py`) | CLI `arg_utils.py:1758-1763` |
+| `--max-num-scheduled-tokens` | None (= batched tokens) | scheduling budget separate from the physical budget | CLI `arg_utils.py:1764-1770`; `scheduler.py:772` |
+| `--scheduler-reserve-full-isl` | **True** | admits a prompt only if its *full* ISL fits KV (matters for 4×131 k admission; 524 288 < 584 612 so M4 is not blocked by it) | config `:240-245`; `scheduler.py:1558` |
+
+**How the cap interacts with the step:** with a 4096 budget, `threshold=512` allows 8 long
+prefills to progress per step (`Running: 8` instead of `1`), `1024` allows 4, `2048` allows
+2. Two independent effects: (a) admissions stop being serial, so the TTFT ladder
+flattens; (b) when only *one* long prefill is in flight the step itself gets shorter, so
+the stall shrinks. When the remaining budget is still filled by multi-request chunks the
+step stays ~2.5 s — the cap alone does not shorten a *saturated* step.
+
+### 2.4 `--prefill-schedule-interval` is inert under a waiting backlog (finding)
+
+The deferral gate is
+
+```python
+defer_prefills = (throttle_prefills and not self.prefill_capacity_bound) \
+                 and any(not r.is_prefill_chunk for r in self.running)
+```
+(`scheduler.py:801-805`), and `prefill_capacity_bound` is set after every non-deferred step
+to "the waiting queue was not fully drained" (`scheduler.py:1721-1726`). Consequence for
+our topologies:
+
+* cold prefill bursts (M4/M8): `running` contains only prefill chunks ⇒
+  `any(not is_prefill_chunk)` is false ⇒ **no deferral ever; interval is a no-op on the
+  cold-burst cells** (nice: it cannot regress the matrix);
+* mixed load with a prefill queue: as soon as one long prefill occupies the budget and a
+  second request is left waiting, `prefill_capacity_bound` latches True and the interval
+  is **disabled** for as long as a backlog exists;
+* mixed load with no backlog (requests fit/admitted together, or one long arrival at a
+  time): the interval **does** engage and its effect is the documented one.
+
+So the interval is **not strictly worse than the cap — it is inert in exactly the
+saturated regime, and complementary in the unsaturated one.** That is why arm F is run on
+both topologies (`mixed --mixed-long 2` = saturated, `mixed --mixed-long 1` =
+unsaturated) and why arm G (cap + interval) is conditional on both C and F winning: with
+all prefills admitted there is no backlog, so the interval engages on top of the cap.
+
+---
+
+## 3. Arithmetic and model predictions (falsifiable)
+
+Measured chunk-step throughput: 4096 tokens / 2.55 s = **1606 t/s** (M8 prefill steps;
+S2 single-stream 4096-token TTFT 2455 ms gives 1668 t/s, S1 512 tokens 494 ms gives
+1037 t/s ⇒ fixed per-step cost ≈ 0.21 s + tokens/1830 t/s — which is why *smaller* chunks
+lose prefill throughput and why `threshold=512` is a bad choice on M4).
+
+| cell | prefill work | measured wall | floor if decode fully overlaps | scheduler headroom |
+|---|---:|---:|---:|---:|
+| M8 (8×32 768, 128 out) | 262 144 tok / 1606 t/s = **163.2 s** | 178.6 s | ≈ 163.2 s (all 1024 output tokens can ride the 64 chunk steps) | 1024/178.6 = 5.73 → **≈ 6.1 tok/s (+7 %)** |
+| M4 (4×131 072, 256 out) | 524 288 / 1524 t/s = **344.0 s** (depth-limited: 131 k prefill is 1524 t/s) | 357.8 s | ≈ 344 + ~9 s tail | 2.855 → **≈ 2.90 tok/s (+1.6 %)** |
+
+**Wall aggregate in the long-burst cells is ~98 % unavoidable prefill work**; no scheduler
+policy can move it much. Only cheaper prefill can (§4, §7).
+
+Model predictions for the arms (event-driven step model calibrated on the numbers above:
+`t_step(T) = 0.21 + T/1786` s, pure-decode step 0.131 s; no depth-dependence, no graph
+effects; ±2 % vs the measured frozen cells — use as expectations, not results):
+
+| workload / arm | TTFT ladder (s) | serial ratio | chunk step | contended p99 ITL | window_agg |
+|---|---|---:|---:|---:|---:|
+| **M8 long-burst** A base | 20.0→161.8 | 8.1× | 2.5 s | — | 5.74 |
+| M8 `lpt=512` | 160.2 ×8 | 1.0× | 2.5 s | — | 5.79 |
+| M8 `lpt=1024` | 80.1×4, 160.2×4 | 2.0× | 2.5 s | — | 5.78 |
+| M8 `lpt=2048` | 40.1×2, 80.1×2, 120.2×2, 160.5×2 | 4.0× | 2.5 s | — | 5.78 |
+| M8 interval N | identical to A (no decoders ⇒ inert) | 8.1× | 2.5 s | — | 5.74 |
+| **M4 long-burst** A base | 80.1/160.4/240.8/321.2 | 4.0× | 2.7 s | — | 2.89 |
+| M4 `lpt=512` | 347.3 ×4 | 1.0× | 5.4 s (half-full step!) | — | **2.69 (−7 %)** |
+| M4 `lpt=1024` | 320.4 ×4 | 1.0× | 2.7 s | — | 2.89 |
+| **mixed, 2 long arrivals** A base | long: 20.3, 40.6 | 2.0× | 2.5 s | 2504 ms | 29.2 |
+| mixed `lpt=1024` | long: 43.6, 43.6 | 1.0× | **1.36 s** | **1361 ms** | 27.7 (−5 %) |
+| mixed `lpt=512` | long: 50.4, 50.4 | 1.0× | 0.79 s | 788 ms | 24.7 (−15 %) |
+| mixed `lpt=2048` | long: 40.1, 40.3 | 1.0× | 2.5 s | 2503 ms (no gain: 2×2048 fills the step) | 29.3 |
+| mixed interval 2 | long: 21.5, 42.9 | 2.0× | 2.5 s | 2504 ms (p50 halves) | 28.9 |
+| **mixed, 1 long arrival** `lpt=1024` | long: 43.6 | — | **0.79 s** | 788 ms | prefill rate −19 % |
+| mixed, 1 long arrival interval 2 | long: 21.5 | — | 2.5 s (p50 halves) | 2504 ms | prefill rate −1.5 % |
+
+Reading of the table (this is the experiment's hypothesis):
+* the cap (C) is a **worst-case-ITL / ladder** tool; it is cheapest when several long
+  prefills are in flight, and it is a **throughput loser at 512 on M4** (−7 %) because the
+  step stops being full ⇒ use 1024;
+* the interval (F) is a **p50/mean** tool that is cheap on prefill rate but cannot touch
+  the 2.5 s worst case, and only engages in the unsaturated regime;
+* neither moves the M8/M4 wall aggregate beyond ±1 %; the one arm predicted to move it is
+  B/E (graph coverage + cheaper prefill steps).
+
+---
+
+## 4. Breakable CUDA graphs and the capture-size trap
+
+`research-web` found this path; verified in our tree:
+
+| claim | where |
+|---|---|
+| env gate, default 0 | `vllm/envs.py:214` (`VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False`), lambda `:822-825` |
+| enabling it forces `compilation_config.mode = NONE` (no torch.compile needed) and sets `use_breakable_cudagraph` | `vllm/config/vllm.py:1007-1040` (`_maybe_enable_breakable_cudagraph`) |
+| `Qwen4ExpForCausalLM` is in the arch list that *may* default to breakable | `vllm/config/vllm.py:134` (`DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`) |
+| but ROCm does **not** auto-enable it for us on gfx906 (ROCm defaults = DeepseekV41/HYV4 family + Qwen3.5, and Qwen3.5 is excluded on gfx906) ⇒ must force `VLLM_USE_BREAKABLE_CUDAGRAPH=1` | `vllm/config/vllm.py:144-180` (`default_breakable_cudagraph_architectures`) |
+| PIECEWISE is silently stripped when compilation mode ≠ VLLM_COMPILE **and** breakable is off — that is why the shipped config has no piecewise pass | `vllm/config/vllm.py:1322-1342` (`_normalize_piecewise_cudagraph_mode`), call sites `:2184-2186`, `:2337-2339`; `without_piecewise` `vllm/config/compilation.py:191-197` |
+| breakable wrapper actually used for PW mode | `vllm/v1/worker/gpu/cudagraph_utils.py:219-224` (`use_breakable_cg = is_breakable ... and mode.has_piecewise_cudagraphs()`), `breakable_cudagraph.py:47-57` |
+
+**The trap (decides whether the arm can measure anything):**
+
+* The shipped flag `-cc.cudagraph_capture_sizes=[1,2,4,8]` is a *legacy* setting.
+  `_split_cudagraph_capture_sizes` (`vllm/config/vllm.py:2892-3075`) resolves the split
+  prefill-token / decode-request capture grids; with legacy sizes and no split defaults
+  it sets **`prefill_sizes = list(shared_sizes)`** (`:2979`), i.e. the prefill token grid
+  becomes `[1,2,4,8]`. Piecewise graphs would then exist only for ≤8-token batches and
+  all 4096-token prefill chunks would still run eager.
+* Mixing the legacy flag with the new split flags raises `ValueError` (`:3059-3070`).
+* **Arm E (sizes-only)** = shipped `mode=none` + `FULL_DECODE_ONLY` + only
+  `-cc.max_decode_cudagraph_capture_requests=8`. The decode request grid becomes
+  `[1,2,3,4,5,6,8]` (`decode_cudagraph_capture_grid`, `vllm/config/compilation.py`), so
+  batches of 3, 5, 6 and 7 requests get FULL graphs where the legacy `[1,2,4,8]` list
+  leaves them **eager today**. Code-free; this is the arm that must be priced *before*
+  attributing anything to piecewise.
+* **Arm B** = arm E plus `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and
+  `-cc.cudagraph_mode=FULL_AND_PIECEWISE` and
+  `-cc.max_prefill_cudagraph_capture_tokens=4096` (fields
+  `vllm/config/compilation.py:814,822`; platform grids
+  `vllm/platforms/interface.py:1580-1610`). It must not pass the legacy capture-sizes
+  flag.
+
+Expected effect: piecewise targets the prefill/mixed step (92 % of M8 wall), whose 2.5 s
+is compute-dominated, so expect single-digit %, not the 3–9 % decode figure quoted for
+gfx942 (our decode is already FULL-graphed). The widened decode coverage of E can be
+worth more in mixed workloads, where batches of 3–7 decoders currently run eager.
+
+---
+
+## 5. Metrics and the driver (`bench/mixed_load.py`)
+
+Headline metrics, in order (lead decision — these are what a scheduler/prefill policy
+actually moves):
+
+1. **TTFT ladder + serial ratio** — sorted TTFTs and `max/min`. 1.0× = all admitted
+   together; ~n = fully serial admission. Directly shows the `Running: 1 Waiting: n`
+   pathology without reading logs.
+2. **Contended-phase ITL p50/p90/p99/max** — intervals whose later token lands in the
+   measurement window (undiluted by the post-contention decode tail).
+3. **Stall fraction / total / `chunk_step_ms`** — share of contended intervals above
+   200 ms, their total seconds, and **their median = the per-prefill-chunk step cost**
+   (today ~2.5 s at a 4096-token chunk). This is the number breakable graphs and the
+   `moerepack` kernel attack; it is the bridge between the two axes.
+4. **window_agg** — output tokens delivered in `[measure_start, t+60 s] / 60`, with
+   `measure_start` = first send (bursts) or the long-request injection time (mixed).
+   Reported, but per §3 it is prefill-work-bound in the long-burst cells.
+5. **pure_decode_agg / decode_step_ms** — `n_ok / median(ITL after the last >200 ms
+   stall)`; the decode-engine guard (61.1 tok/s at 8 streams today).
+
+Arrival patterns (deterministic; prompt token ids from `bench/prompts/generated/` so
+server-side tokenisation is identical to the matrix):
+
+* `chat-burst` — 8 × 512-token prompt, 128 out, arrivals staggered over 1 s (decode-heavy
+  guard).
+* `pure-decode` — 8 × 512, 192 out: steady-state decode guard.
+* `mixed` — 8 × 512 × 256 decode streams staggered over 1 s, plus **2 × 32 768-token
+  prompts × 64 out injected at t = 5 s**; 60 s window starts at the injection. Run twice:
+  `--mixed-long 2` (saturated: interval inert, cap engaged) and `--mixed-long 1`
+  (unsaturated: interval engages).
+* `long-burst` — M8 analog: 8 × 32 768, 128 out, 1 s arrivals (cold cell, compare with the
+  frozen 5.73 tok/s).
+
+JSON with every per-token ITL goes to `results/mixed/<run-id>/results.json`;
+`--self-test` runs against an in-process mock SSE server and checks TTFT, decode step,
+window accounting, chunk-step and mixed-window start (PASS, no GPU).
+
+---
+
+## 6. Experiment plan — 5 mandatory arms + 2 conditional, 1 boot each (~7–11 min/arm)
+
+All arms use the shipped model/config except the stated delta. Boot with
+`bench/server_restart.sh` on port 8100 (writes startup log + KV/all-reduce witness).
+Base env from `logs/ab/server-final-8100.log.meta.txt`:
+
+```bash
+BASE_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400'
+BASE_FLAGS='--tensor-parallel-size 8 -cc.mode=none'
+LEGACY='-cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]'
+LPT='--long-prefill-token-threshold 1024 --long-prefill-token-threshold-adaptive'
+SPLIT='-cc.max_prefill_cudagraph_capture_tokens=4096 -cc.max_decode_cudagraph_capture_requests=8'
+```
+
+### Arm order (fixed; earlier arms are more informative if the slot is short)
+
+| # | label | delta vs shipped | purpose |
+|---|---|---|---|
+| 1 | `m36-A-base` | none | same-boot reference |
+| 2 | `m36-E-sizes` | `-cc.max_decode_cudagraph_capture_requests=8` instead of the legacy capture-sizes flag | isolate decode-graph coverage (3/5/6/7 batches become graphed) |
+| 3 | `m36-B-breakable` | E + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + `FULL_AND_PIECEWISE` + `-cc.max_prefill_cudagraph_capture_tokens=4096` | isolate piecewise prefill-step cost (B vs E) |
+| 4 | `m36-C-lpt` | base + `$LPT` | cap: worst-case ITL / ladder; price prefill-rate cost |
+| 5 | `m36-F-int2` | base + `--prefill-schedule-interval 2` | interval: p50/mean ITL; prove inert on saturated topology |
+| 6 | `m36-D-both` *conditional* | B + `$LPT` | interaction (only if B and C both win) |
+| 7 | `m36-G-capint` *conditional* | C + `--prefill-schedule-interval 2` | complementarity under no backlog (only if C and F both win) |
+
+```bash
+# 1
+./bench/server_restart.sh restart --label m36-A-base --port 8100 \
+  --env "$BASE_ENV" --flags "$BASE_FLAGS $LEGACY"
+# 2
+./bench/server_restart.sh restart --label m36-E-sizes --port 8100 \
+  --env "$BASE_ENV" \
+  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.max_decode_cudagraph_capture_requests=8"
+# 3
+./bench/server_restart.sh restart --label m36-B-breakable --port 8100 \
+  --env "$BASE_ENV;VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
+  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_AND_PIECEWISE $SPLIT"
+# 4
+./bench/server_restart.sh restart --label m36-C-lpt --port 8100 \
+  --env "$BASE_ENV" --flags "$BASE_FLAGS $LEGACY $LPT"
+# 5
+./bench/server_restart.sh restart --label m36-F-int2 --port 8100 \
+  --env "$BASE_ENV" --flags "$BASE_FLAGS $LEGACY --prefill-schedule-interval 2"
+# 6
+./bench/server_restart.sh restart --label m36-D-both --port 8100 \
+  --env "$BASE_ENV;VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
+  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_AND_PIECEWISE $SPLIT $LPT"
+# 7
+./bench/server_restart.sh restart --label m36-G-capint --port 8100 \
+  --env "$BASE_ENV" --flags "$BASE_FLAGS $LEGACY $LPT --prefill-schedule-interval 2"
+```
+
+### Boot witness (abort/relabel the arm if any fails)
+
+```bash
+grep -a "breakable\|Breakable" logs/ab/m36-B-*.log              # wrapper active
+grep -a "Capturing CUDA graphs"  logs/ab/m36-*.log              # B: PIECEWISE pass incl. 4096; E: FULL coverage 1..8
+grep -a "not compatible with compilation mode" logs/ab/m36-*.log # MUST be empty for B/D
+grep -a "GPU KV cache size"      logs/ab/m36-*.log              # expect ~584,612 tokens, unchanged
+grep -a "Using \[\] all-reduce backends" logs/ab/m36-*.log      # unchanged (no RCCL fallback)
+```
+If B/D OOM or die at capture: retry once with an explicit coarse grid
+`-cc.prefill_cudagraph_capture_token_sizes=[1,2,4,8,16,32,64,128,256,512,1024,2048,4096]`;
+if it still fails, record the failure as the arm result (useful negative).
+
+### Per-arm measurement protocol (≈6–7 min after boot)
+
+```bash
+B=http://127.0.0.1:8100
+# headline QoS (saturated topology)
+python bench/mixed_load.py --base-url $B --scenario mixed --reps 2 --tag m36-A-base
+# headline QoS (unsaturated topology: interval engages, cap single-request cost)
+python bench/mixed_load.py --base-url $B --scenario mixed --mixed-long 1 --reps 1 --tag m36-A-base-m1
+# cold-burst cell analog (ladder, chunk step, wall agg vs frozen 5.73)
+python bench/mixed_load.py --base-url $B --scenario long-burst --reps 1 --tag m36-A-base
+# decode guard + pure_decode_agg
+python bench/mixed_load.py --base-url $B --scenario chat-burst --reps 1 --tag m36-A-base
+# prefill-step cost witness (single-stream 32k: TTFT / 8 chunks)
+python bench/l3_e2e.py --cell S3 --arm m36-A-base --reps 1 --warmup 0 --driver raw \
+  --base-url $B --model-name qwen38-flash-next --tp 8 --pp 1 \
+  --max-model-len 262144 --max-num-seqs 8 --max-num-batched-tokens 4096 \
+  --server-log logs/ab/m36-A-base-8100.log --no-server-start --tag m36-A-base
+```
+Optional if time: `l3_e2e.py --cell M8 --reps 1` (3 min) to compare with the frozen cell
+on the same boot.
+
+### Scoring sheet (filled per arm; lead with the first three columns)
+
+| arm | mixed-2 p99 ITL | mixed-2 p50 ITL | chunk step | serial ratio (ladder) | mixed-1 p99/p50 | long-burst ladder ratio | long-burst wall agg | S3 TTFT | pure_decode_agg | window_agg |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| A base | 2504 ms pred | ~131 ms | 2.5 s | 2.0× | 2504/131 | 8.1× | 5.73 | 20.5 s | 61.1 | ~29 (mixed-2) |
+| E sizes | ≈ A (decode coverage helps only batch 3–7 steps) | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A | 61.1 | ≈ A |
+| B breakable | target < A | ≈ A | **target −(3–10 %)** | ≈ A | ≈ A | ≈ A | **target ≥ 5.73** | **target ≤ 20.5 s** | 61.1 guard | target ≥ A |
+| C lpt-1024 | **~1361 ms** | ~700 ms | **~1.36 s** | **1.0×** | **788/700** | 2.0× | 5.78 ±2 % | 20.5 s | 61.1 guard | 27.7 |
+| F int2 | ≈ A (inert, saturated) | **~70 ms** (deferred steps) | ≈ A | ≈ A | **2504/~70** | 8.1× (inert cold) | 5.74 | 20.5 s | 61.1 guard | ≈ A (mixed-1: p50 halves) |
+| D B+C *(cond.)* | C-like | C-like | C-like − B gain | 1.0× | C-like | 2.0× | B gain | B gain | 61.1 guard | C-like |
+| G C+F *(cond.)* | **~1361 ms** | **~700 ms** | ~1.36 s | 1.0× | ~788/~700 | 2.0× | ~5.78 | 20.5 s | 61.1 guard | ~27 |
+
+Decision rules:
+
+* **Headline wins are p99/p50 ITL + ladder ratio + chunk step**, with `window_agg` and
+  `long-burst wall agg` reported and guarded against regressions (> 2 % on 2 reps = fail).
+* Keep **E** iff mixed-2/mixed-1 decode ITL or `pure_decode_agg` improves repeatably
+  (this is the code-free graph-coverage win; also adopt it for B's baseline).
+* Keep **B** iff `chunk_step_ms` or `S3 TTFT` improves ≥ 2 % over **E** (that is the
+  piecewise effect) with no decode regression.
+* Keep **C** iff p99 ITL drops ≥ 1.5× with prefill rate cost ≤ 10 % (measured as
+  `chunk_step_ms` full-step proxies and long-request TTFT in mixed-2).
+* Keep **F** as a config only if the mixed-1 unsaturated topology shows the predicted
+  p50/mean gain and it is inert/no-regression on the cold-burst cells; otherwise it is a
+  documented no-op because of `prefill_capacity_bound` (§2.4).
+* Adopt only combinations that beat the best single arm on the headline metrics.
+
+Estimated slot: 5 boots × ~5 min + 5 × ~7 min measurement ≈ **60 min**; the two
+conditional arms add ~20 min.
+
+---
+
+## 7. The multiplicative axis: `moerepack`'s prefill kernel (re-run after it lands)
+
+The prefill-work bound in §3 says the only way to raise the long-burst wall aggregate is
+to make the 4096-token prefill step cheaper. `moerepack` has found a wide-token-tile MoE
+prefill GEMM that is compiled in `_C` and gated off, with a potential 2×+ on expert
+prefill. That is a separate, multiplicative axis:
+
+```
+long-burst wall ≈ 8·32768 / (prefill_tokens_per_s(kernel)) + decode tail
+```
+With expert GEMM ~60 % of the prefill step and a 2× faster expert path, the step goes
+2.55 s → ~1.8 s (−30 %), M8 wall 178.6 → ~127 s ⇒ **≈ 8.0 tok/s (+40 %)**; M4
+357.8 → ~250 s ⇒ ~4.1 tok/s (+43 %). The policy arms do not change this; they change the
+ITL/ladder around it. The clean experiment after the kernel lands is a 2×2: best policy
+arm × prefill-kernel on/off, measured with the same protocol in §6 (the kernel's effect
+appears in `chunk_step_ms` and `S3 TTFT` exactly like B's). The policy comparison in this
+note is therefore the *first* axis; the final report should carry both numbers together
+and never attribute a kernel gain to a policy or vice versa.
+
+Coordination with `moerepack` (updated 23:25, its answer):
+
+* **Enable mechanism (final, no build):** Python dispatch gate
+  **`VLLM_GFX906_MOE_PREFILL_TOKEN_TILE`**, values `32` or `64`, **default 0 = OFF**
+  (unset/0 reproduces today exactly). The wide-token-tile grouped-MoE kernel
+  (`ggml_moe_prefill_32/64`) is already instantiated for Q8_0 in the shipped
+  `_C.abi3.so`; `_gguf_moe_prefill_token_tile()` currently hard-returns 0 for Q8_0 and
+  its patch (`scratch/wt-moerepack` worktree) forces a tile arm before the generic shape
+  gates. No CLI flag, no recompile, no extra memory. Note for the later 2×2: the engine
+  must run from that patched worktree (or the patch merged), not the current tree.
+* **Conditional prediction (it hinges on the legacy MoE tile's achieved bandwidth):**
+  * *World 1* — legacy tile at its bandwidth roof (~700+ GB/s): expert GEMM is only
+    ~250 ms of the 2455 ms chunk (≈10 %), wide tile cuts ~6–7 % of the chunk ⇒
+    chunk 2.55 → ~2.38 s, M8 wall 178.6 → ~166 s ⇒ **6.16 tok/s (+7.5 %)**.
+  * *World 2* — legacy tile collapses to 150–300 GB/s at TP8 small-N (its LDS/occupancy
+    hypothesis): expert GEMM is 0.7–2.0 s of the chunk, chunk 2.55 → 1.6–1.9 s ⇒ M8 wall
+    → ~116–136 s ⇒ **7.5–8.8 tok/s (+31–54 %)**.
+  It will report measured GB/s + 48-layer extrapolation within ~15 min of getting the
+  board, plus an e2e `prefill_4096_tok_s` from `bench/quick_probe.py --attach`.
+* **Caveat that shapes the boot recipe:** at 512-token prompts the 32-token tile pads each
+  expert's ~10 routes up to 32 (≈3.2× FLOPs) and is expected to **lose** on TTFT@512, so
+  the gate is only for long prefill chunks. For the policy arms in §6 keep the env **OFF**
+  (a kernel change would confound `chunk_step_ms`, the very metric that separates B from
+  E). The later 2×2 runs the winning policy arm with the env ON only on the long-prefill
+  workloads (`long-burst`, `mixed`, S3) and reports the S1/`chat-burst` regression
+  separately as the documented trade-off of a global env gate.
+* **Open question raised by World 1:** if the expert GEMM is only ~10 % of the 2.55 s
+  chunk, then ~80 % of the prefill step is neither dense-projections nor expert GEMM —
+  attention/QSA/indexer, PLE host gather, all-reduce, and the eager step overhead. That
+  contradicts the "prefill is expert-dominated" inference in `notes/29_e2e_matrix.md` and
+  deserves its own decomposition probe (the scheduler-side consequence is only that
+  breakable-graph step overhead is a smaller slice than it looks). `profile-decode` owns
+  the decode decomposition; this is the prefill analogue and is out of scope for this
+  slot.
+
+---
+
+## 8. Open questions / risks
+
+* Does breakable PW capture succeed for this model on gfx906 (QSA indexer + MoE grouped
+  GEMM + PLE host gather)? FULL capture works today, so every op in the forward is
+  capturable at fixed shapes; variable-size prefill capture is the new risk. Capture-grid
+  memory/time at 4096 tokens is the main boot risk (coarse explicit grid is the fallback).
+* `chunk_step_ms` from ITL stalls is a robust prefill-step witness only when the stalls
+  are clean (M8/M4 traces show 2.45–2.63 s, CV ~3 %); S3 TTFT/8 is the independent check.
+* The matrix deliberately runs `--no-enable-prefix-caching` with identical prompts; the
+  long-burst/chat-burst analogues keep that so they stay comparable to the frozen cells.
+  Production prefix caching would make this workload trivially faster but is out of scope.
+* `--prefill-schedule-interval` being gated on `prefill_capacity_bound` may deserve a
+  follow-up code change later (e.g. ignore the waiting backlog when decoding streams are
+  present), gated by an env var and default OFF per project practice. Not in this slot:
+  the five arms are config-only.
+* GPU discipline: this agent is queue #3 (`notes/34_gpu_queue.md`); boot only after
+  `lead` says "board is yours", `docker ps` clean, and release with `docker rm -f` +
+  `rocm-smi` 0 % + message to `lead` and the next in queue.
