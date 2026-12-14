@@ -79,13 +79,19 @@ the old binary (`a7bd9ce491`, `_C.abi3.so 4b3cb104`):
 * **Live proof that the wall is prefill-bound:** the same M8 cell with the faster decode
   path (`reval2mv`, pure step 63.0 → 59.7 ms, +5.4 % pure aggregate) moved the wall
   aggregate only **5.86 → 5.95 tok/s (+1.5 %)** — TTFT and prefill work are identical.
-* **Calibrated current-tree reference** (`bench/quick_probe.py`, 2 reps, spread
-  ≤1.3 %; `results/scoreboard.csv`): c1 **21.97 ms**, c8 **56.87 ms (BAND 55–60 ms,
-  agg 140.7 t/s, band 133–145)**, prefill_4096 **1663 t/s**, TTFT@512 497.1 ms,
-  KV 584,612, capture `[1,2,4,8]`, env MULTIVEC=1, `bin 7d9d98feac9d`, `bin_stale=0`.
-  Predictions below are **TP8-only**: if the adopted layout becomes TP2xPP4, boot A
-  first as the new reference and read every arm relative to it (`M36_LAYOUT=tp2pp4`);
-  the prefill-step arithmetic and the E signature are then re-measured, not assumed.
+* **Calibrated current-tree references** (`bench/quick_probe.py`, 2 reps, spread
+  ≤1.3 %; `results/scoreboard.csv`): on build `7d9d98feac9d` + `Q8_MULTIVEC=1`:
+  c1 **21.97 ms**, c8 **56.87 ms (BAND 55–60, agg 140.7 t/s)**, prefill_4096 1663 t/s,
+  TTFT@512 497.1 ms, KV 584,612. After the 00:28 build (`b4fe2226cb37`) and lead's
+  adoption of the GDN grouped win (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`), the reference
+  row is **`kfusion-gdn`** (row 4, boot 00:51:00): **c1 21.433 ms, c8 55.580 ms, agg
+  143.94 t/s, prefill_4096 1666.5 t/s, TTFT@512 492.6 ms, KV 584,612, capture
+  `[1,2,4,8]`, `Using []`, env_sha `83b30def`**. **Arm A's base env is therefore the
+  adopted block + `Q8_MULTIVEC=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`** and it should
+  reproduce `kfusion-gdn` within noise; E's signature is calibrated against the new
+  plateau (c5/c6/c8 ≈ 54.5–55.6 ms, c1 21.43; ≤4-row band ~21.4/28/33.5–34.4).
+  Predictions below are **TP8-only**; the layout decision is TP8 (`notes/44`), and if
+  TP2xPP4 were ever adopted A would be re-booted first (`M36_LAYOUT=tp2pp4`).
 * **The c5/c6/c8 plateau is the padding signature:** 55.5 / 56.2 / 57.1 ms are within
   3 % of each other because the legacy `[1,2,4,8]` capture grid runs a 5- or 6-request
   batch through the **8-request graph** (8 padded rows; notes/31 §9.7 and its §9.2:
@@ -278,12 +284,12 @@ Reading of the table (this is the experiment's hypothesis):
   5/6/7 to the 8-request graph, paying the wider graph's compute for padded rows (and,
   on the current tree, the >4-row HC/MMVQ path). Arm E captures exact-size graphs for
   3 and 5/6/7, so it is expected to lower the decode step **at batches 3, 5, 6, 7 only**,
-  leaving b8/b4/b2/b1 unchanged. Measured size of the waste (current tree, MULTIVEC on):
-  c5 55.5 / c6 56.2 / c8 57.1 ms are a plateau because 5 and 6 run the 8-row graph; the
-  ≤4-row band is 22.0 (c1) / 28.7 (c2) / 34.4 ms (c4). So the expected E signature is
-  **b3 ≈ −8 %** (34.4 → ~31.5), **b5 ≈ −3 %** (55.5 → ~52–54), b6/b7 ≈ −1–2 %, and
-  b8/b4/b2/b1 unchanged; the A→E rule in §6 is calibrated on that (b3 ≥ 4 % or b5 ≥ 3 %
-  or p99 ≥ 3 %). That is why the driver has a `churn` scenario (§5):
+  leaving b8/b4/b2/b1 unchanged. Measured size of the waste (current tree, MULTIVEC +
+  GDN grouped on): c5/c6/c8 ≈ 54.5–55.6 ms are a plateau because 5 and 6 run the 8-row
+  graph; the ≤4-row band is 21.4 (c1) / ~28 (c2) / ~34 ms (c4). So the expected E
+  signature is **b3 ≈ −8 %** (~34 → ~31), **b5 ≈ −3 %** (55.6 → ~52–54), b6/b7 ≈ −1–2 %,
+  and b8/b4/b2/b1 unchanged; the A→E rule in §6 is calibrated on that (b3 ≥ 4 % or
+  b5 ≥ 3 % or p99 ≥ 3 %). That is why the driver has a `churn` scenario (§5):
   streams with outputs 32,64,…,256 make the active batch sweep 8→1 and report
   `itl_by_batch`. Code-free; the arm that must be priced *before* attributing anything
   to piecewise — and note it **cannot** change `chunk_step_ms` (mixed steps are eager
@@ -374,12 +380,13 @@ QM's GO and `m36_provenance.py` FAILs the arm if `_C.abi3.so` does not match. Ev
 provenance records the three binary hashes + sizes + mtimes, the tree code commit, the 3
 boot lines, TP×PP, and the resolved capture grids; the report FAILs the provenance row if
 they differ from arm A. **Layout: TP8** — `shard-strategy`'s TP2xPP4 boot wedged in GDN
-Triton warmup and was killed; `notes/44` records "TP8 stands" (00:19). **Base env for all
-arms is the adopted shipped env** (`notes/38` line 134; `notes/31` §9.7): `BASE_ENV`
-**plus `VLLM_GFX906_Q8_MULTIVEC=1`**, plus any env that the AR/GDN treatment boots adopt
-before my slot (QM's GO carries the final base env); the only env delta per arm is B/D's
-`VLLM_USE_BREAKABLE_CUDAGRAPH=1`. If the adopted base env changes before GO, all three
-arms use the new base; the comparison is internal to the slot.
+Triton warmup and was killed; `notes/44` records "TP8 stands" (00:19). **Base env for all arms is the adopted shipped env at GO time** (QM confirmed 00:5x):
+`VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`
+(the 23:10 block + `Q8_MULTIVEC=1` + the GDN grouped win adopted 00:5x) — `m36_arm.sh`
+carries it; the only env delta per arm is B/D's `VLLM_USE_BREAKABLE_CUDAGRAPH=1`.
+Provenance normalizes the env/flags delta by removing the arm-specific token(s) and
+requires the rest to equal arm A (`env_base`/`flags_base`), so a silent base-env drift
+between arms FAILs.
 
 All arms use the shipped model/config except the stated delta. Boot with
 `bench/server_restart.sh` on port 8100 (writes startup log + KV/all-reduce witness).
