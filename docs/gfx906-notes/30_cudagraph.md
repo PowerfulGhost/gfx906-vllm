@@ -14,6 +14,20 @@ With the pynccl call path gone (`notes/27` §0.1, `notes/26` §10), TP8 serves:
 The weight floor per rank per token is ~0.5 GB (dense shard + 10/512 of the experts),
 ~0.6 ms at the 800 GB/s roof, so decode is ~150x above its roofline.
 
+### 1.1 Matrix baseline on the fix (measured by `matrix2`, 2026-12-14 08:15-08:50)
+
+| metric | value |
+|---|---|
+| S1 512 ids / 256 out: TTFT | **492.9 ms** |
+| S1 TPOT (median inter-token) | **77.6 ms** |
+| S1 decode | **12.93 tok/s** |
+| S1 prefill | **1039 t/s** (1.21x llama.cpp pp512) |
+| TPOT at 512 / 32k / 131k depth | **77.6 / 82.0 / 81.8 ms** — depth-flat |
+
+The depth-flatness is the key fact: the long-context indexer is not a factor and the whole
+remaining decode gap is the **context-independent per-token path** (~2000 launches +
+96 all-reduces per step). This is exactly what a decode cudagraph targets.
+
 ## 2. Hypothesis: the 90 ms/token is launch overhead, and graphs are the native fix
 
 Two terms can explain it:
