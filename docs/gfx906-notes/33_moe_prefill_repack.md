@@ -783,8 +783,8 @@ the final-matrix numerics).
 | row (fixed binary) | c1 ms | c8 ms | agg c8 t/s | prefill_4096 t/s | TTFT@512 ms |
 |---|---:|---:|---:|---:|---:|
 | **control** `iso-revert` (base + `[1..8]`, no levers) | 21.48 | 56.66 | 141.2 | 1665-1668 | 491-493 |
-| **final** `tp8final` attach (all levers) | **17.867** | **52.195** | **153.271** | **2004.7** | **462.0** |
-| delta | -3.61 ms (-16.8 %) | -4.47 ms (-7.9 %) | +8.6 % | **+20.4 % (-~420 ms TTFT@4k)** | -30 ms |
+| **final** `tp8final` attach (all levers) | **17.867** | **52.195** | **153.271** | **2004.677** | **462.017** |
+| delta vs control attach (21.484 / 56.642 / 141.238 / 1668.265 / 491.314) | **-3.62 ms (-16.8 %)** | **-4.45 ms (-7.9 %)** | **+8.5 %** | **+20.2 % (-427 ms TTFT@4k)** | **-29.3 ms (-6.0 %)** |
 
 My FLA `chunk_h` lever (`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`, commit
 `226718843d`/`7b1e003872`) contributes **-125 ms of the prefill delta**
