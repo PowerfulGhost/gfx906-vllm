@@ -435,7 +435,7 @@ batch-1 PPL are *not* a decode gate; `quick_probe` timing cannot see text corrup
 * A prompt PPL 1.15-1.32 (healthy 1.2319)
 * B batch-1 decode PPL 1.05-1.30 (1.1679)
 * C **every batch-8 decode PPL 1.00-1.35** (healthy control 1.07-1.31; corrupt 2.5-93)
-* D **every batch-8 first-divergence 3-64** (healthy 4-51; corrupt 1-3)
+* D **fail if any batch-8 first-divergence < 3** (corruption signature 1-3); > 64 is a recorded **warning** only (late tie-flip; healthy boots have shown 66 on round-5 `tp8gdn` and 69 on MTP vs the old 64 cap; healthy 4-61) — retuned 2026-12-15 07:3x (`scratch/numerics_gate.py`; notes/33 s17.2)
 * E coherence: 8 streams over 4 prompts - no char run >10, no 6-gram x20, no same word x6,
   unique-word ratio >=0.35, len >=60
 * F optional `bench/ppl.py`: b1 1.30-1.38; every b8 1.25-1.42; max(b8) <= b1 + 0.05
@@ -499,6 +499,14 @@ addendum). For the probe/gate defaults this means:
 * **`--check` bands pinned to `tp8final` still pass on the round-4 rows:** `tp8moe`: c1 17.915 (17.867 ±10 %), c8 51.633 (band 51.0–53.5), agg 154.94 (149.5–156.9), prefill_4096 2137.908 (2004.677 ±10 % → ≤2205.1), TTFT@512 438.727 (462.017 ±10 % → 415.8–508.2). `tp8hc`: c1 17.890, c8 52.476, agg 152.451, prefill 2118.711, TTFT@512 445.603 — all inside the same bands. No band changes needed (`--check` remains a regression gate against `tp8final`; the prefill/TTFT improvements are intended).
 * **KV stays the recorded cost, not silent:** `tp8hc` and `tp8moe` report KV **536,707** (2.05× at 262,144) and `Model loading 20.95 GiB/rank`; `tp8repack` 539,812 (2.06×); `tp8final` 589,491 (2.25×) / 20.31 GiB/rank. A row with `kv_tokens` ≈ 537–540k and `env_delta` containing `VLLM_GFX906_Q8_REPACK_MMQ=1` is the repack-family config, not a KV regression bug.
 * **`.so` changed for round 4:** `66b8fb133cef…` rebuilt from `a1b7c9e9da` on `8ff8970557` (csrc diff vs `d8c175c0f0` = `moe.cuh` only; `_rocm_C ff928eb5…` rehash); `git diff a1b7c9e9da..HEAD -- csrc vllm tests` empty. `tp8hc` was measured on the older `ff25938d` — the `tp8moe` vs `tp8hc` delta mixes the flag with rebuild codegen drift (c8 51.63 vs 52.48 is rebuild noise; see `notes/29` §Q round-4 addendum, `notes/33` §16).
+
+### Round-5 update (2026-12-15 07:3x): canonical label is now `tp8gdn`; `.so 66b8fb13` unchanged
+
+* **FINAL env is now 19 vars** = the 17 above + `VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` + `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` (both Python-only FLA overrides, default OFF; `wy_fast.py` + `gfx906_pin.py`, engine `07f9ce3d1c`; **no rebuild** — `_C` stays `66b8fb13`, no rebuild drift). `tp8gdn` row 20: c1 17.957 / c8 51.532 / agg 155.243 / prefill_4096 2160.066 / TTFT@512 438.257 / TTFT@4096 1896.239 / KV 539,812 / env_sha `17f12669` / gate=GREEN.
+* **Gate GREEN on `tp8gdn`:** dedicated gate run 07:21:07 GREEN (first-div 4–61, 8/8 coherent, batch8 1.072–1.251, prompt 1.231880). The attach's auto-gate attempt-1 flagged **D-only** (one sample 66 vs the 64 cap; min 4; no 1–3; A/B/C/E/G green) → rc=7; retry re-ran the gate GREEN at 07:21:53; row appended `gate=GREEN`; lead waived the D-only flake. **Tooling fix:** `scratch/numerics_gate.py` D criterion is now "fail if any first-div < 3; >64 = recorded warning (late tie-flip)" — the stale `3-64` band above is replaced; corrupt `iso-fix`/`iso-nogdn` still RED (D-low + C/E).
+* **`--check` bands (pinned to `tp8final`) still pass on `tp8gdn`:** c1 17.957 (17.867 ±10 %), c8 51.532 (band 51.0–53.5), agg 155.243 (149.5–156.9), prefill_4096 2160.066 (2004.677 ±10 % → ≤2205.1), TTFT@512 438.257 (462.017 ±10 % → 415.8–508.2). No band changes needed.
+* **KV:** `tp8gdn` 539,812 (2.06×) — same repack-family band as `tp8repack` 539,812 / `tp8hc`/`tp8moe` 536,707 (±0.6 % boot spread), not a regression.
+* **Row count:** scoreboard 20 rows / 37 cols (`tp8gdn` row 20). Parity: attach 2160.07 / 2190 = 0.986×; S2 1895.6 ms = 1.003× the 1902 yardstick (0.987× on the 4096/2190 = 1870.3 ms basis); see `notes/33` §17.1–17.2.
 
 ---
 
