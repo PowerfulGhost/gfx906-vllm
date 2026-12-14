@@ -1055,8 +1055,9 @@ method, `notes/37` §5 for the shape):
 | — peer-arrival / replay skew | 2.40 | 3.65 | trace minus chain |
 | **HBM at roof** for the shipped byte set | **3.60** | **9.22** | 2.766 GB/token (c1); 7.094 GB/step (c8, MULTIVEC) at 769 GB/s |
 | **HIP-graph node floor** (1.26 µs × kernels/step) | **2.51** (1996 kernels) | **3.78** (3003 kernels) | build#2 measured 1.26–1.41 µs/node; smallest real GEMV node 3.74 µs |
-| residual = unprofiled − collective − HBM | 5.95 | 26.24 | |
-| **kernel block** | **5.95** | **26.24** | |
+| residual = unprofiled − collective − HBM | 8.46 | 30.03 | |
+| …of which node floor | 2.51 | 3.78 | |
+| **kernel block** = residual − nodes | **5.95** | **26.24** | |
 | implied effective BW of the kernel block (byte set / kernel block) | 465 GB/s | 270 GB/s | 60 % / 35 % of the 769 GB/s read roof |
 | cross-check: trace noncol = `busy_adj` − AR | 13.20 | 40.50 | |
 | cross-check: trace noncol − HBM − nodes | 7.09 | 27.49 | |
@@ -1131,11 +1132,12 @@ vs HC in `notes/35` §5) is resolved in the coherent trace by the fine-family ru
 (134 calls, 2.69 ms/step at c8) sits in **hc**, and the 5-way bucket "other" contains HC +
 norm_elem.
 
-**One-line diagnosis:** at c1 the step is **31 % collectives + 19 % HBM + 13 % nodes + 31 %
-kernel execution** (hc 17 %, norm_elem 18 %, gemm_dense 14 %, moe 7 %); at c8 it is **22 %
-collectives + 18 % HBM + 7 % nodes + 51 % kernel execution** (hc 22 %, gemm_dense 18 %, norm_elem
-11 %, moe 10 %, gdn 8 %, attention 5 %). The step is **kernel-execution- and collective-bound,
-not launch-bound** (the node floor is 13 % at c1 and 7 % at c8).
+**One-line diagnosis:** at c1 the step is **33 % collectives + 20 % HBM + 14 % nodes + 33 %
+kernel execution** (hc 17.6 % of step, norm_elem 18.8 %, gemm_dense 15.1 %, moe 7.0 %, attention
+4.9 %, gdn 3.8 %); at c8 it is **22 % collectives + 18 % HBM + 8 % nodes + 52 % kernel execution**
+(hc 22.7 %, gemm_dense 18.3 %, norm_elem 11.4 %, moe 10.5 %, gdn 8.4 %, attention 5.3 %). The
+step is **kernel-execution- and collective-bound, not launch-bound** (the node floor is 14 % at c1
+and 8 % at c8).
 
 ### 18.2 Prefill: the 4096-token step, resolved into families
 
@@ -1310,8 +1312,14 @@ concurrency, and "MTP is −26 %" was our harness comparing two different config
 shipped, gate it to **≤2 concurrent requests** (verify = 6 rows, inside the 8-row band); c2/c3/c4
 are unmeasured, c3 (9-row verify) is the likely cliff, and a depth-1 arm would still verify
 16 rows at c8, so it would not rescue throughput. It is not in the canonical throughput config.
-Owner record: `notes/41` §5–§7 (filled 02:20, docs commit `77f688818c`); numbers reconciled with
-`quartermaster`/`lead`.
+**Scope note (`notes/41` §5/§7, commit `08e81e7f0f`):** MTP was measured on the **pre-final
+two-flag+E config** (`_C` `b4fe2226cb37`, control c1 21.433 / c8 55.58, prefill 1666.5, TTFT
+492.6, KV 584,612) — **not on `tp8final`**, and MTP is excluded from the final env. Re-test is
+required before quoting MTP on the final stack; extrapolation only: MTP c1 step 29.7 ms vs
+`tp8final` breakeven 35.4 ms (margin ~1.19×), c8 222 ms vs 94 ms breakeven. The relative
+c1-win / c5–c8-loss verdict is not expected to change (and c5–c8 are c8-void on the corrupt base
+anyway). Owner record: `notes/41` §1–§7 (filled 02:20 → scope note `08e81e7f0f`); numbers
+reconciled with `quartermaster`/`lead`.
 
 ### 19.2 Numbers that were corrected or withdrawn this round
 
@@ -1425,7 +1433,7 @@ in §19.
 | 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
 | 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
 | 8 | **QSA native fused decode** | not a c8 fallback (retracted, §19.1 #11); a real native-fused arm is a separate phase: `QSA_FUSED_PREPARE=1` at TP8 (unproven; the `=0` workaround was a TP4 shape assert), guard `<=8`, capture-safety or eager-only, numeric gate | only after numeric/PPL validation at TP8; not a quick launch-count win | `notes/46` §0.7 |
-| 9 | **MTP as a serving mode** (low-concurrency only) | S1 **66.9 t/s** (+43 %), S2 **79.5 t/s** (+78 %) vs 45.5/44.6 (c1 coherent — valid); **c5–c8 (65.1 t/s aggregate / b5–b6 ~52–58 in the build#2 run) are c8-void** — measured on the corrupt base, likely partly the build bug, **reopen/re-measure on the coherent base**; KV −20–24 % (463 k vs 585 k tokens); a `quick_probe` scoreboard row is not usable (pooled-ITL metric is meaningless under multi-token steps, `notes/41` §3.4) | if a c1-dominated/voice-style workload is ever the target: batch-size-gate MTP (ON only when RUNNING ≤2), verify with the l3 S1/S2 cells + per-position acceptance **on the coherent binary**; `num_spec_tokens=1` at c8 open; not a throughput lever. The p2 acceptance collapse at batch ≥5 was measured on the corrupt base → likely partly the same rows-5–8 bug; not claimed | `notes/41` §3.4–§3.7/§5–§7 |
+| 9 | **MTP as a serving mode** (low-concurrency only) | S1 **66.9 t/s** (+43 %), S2 **79.5 t/s** (+78 %) vs 45.5/44.6 (c1 coherent — valid); **c5–c8 (65.1 t/s aggregate / b5–b6 ~52–58 in the build#2 run) are c8-void** — measured on the corrupt base, likely partly the build bug, **reopen/re-measure on the coherent base**; KV −20–24 % (463 k vs 585 k tokens); a `quick_probe` scoreboard row is not usable (pooled-ITL metric is meaningless under multi-token steps, `notes/41` §3.4) | if a c1-dominated/voice-style workload is ever the target: batch-size-gate MTP (ON only when RUNNING ≤2), verify with the l3 S1/S2 cells + per-position acceptance **on the coherent binary**; `num_spec_tokens=1` at c8 open; not a throughput lever. The p2 acceptance collapse at batch ≥5 was measured on the corrupt base → likely partly the same rows-5–8 bug; not claimed | `notes/41` §3.4–§3.7/§5–§7  **Measurement scope:** on the pre-final two-flag+E config (`.so b4fe2226cb37`, control c1 21.433 / c8 55.58), **not on `tp8final`**; MTP excluded from the final env (`notes/41` §5/§7 `08e81e7f0f`) — re-test before quoting on the final stack (extrapolation: c1 step 29.7 ms vs tp8final breakeven 35.4 ms, ~1.19× margin; c8 222 vs 94 ms). |
 
 ---
 
