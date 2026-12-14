@@ -1142,6 +1142,43 @@ def _iq_mmq_beats_dequant(
     return x.shape[1] > qweight.shape[0]
 
 
+# FP16 GDN out-projection shapes whose small-M path is a row GEMV instead of
+# a rocBLAS GEMM.  The unsharded / TP2 shapes keep the upstream default-on
+# flag; the TP8 shape (value dimension 6144 / 8 = 768 per rank) is behind a
+# separate default-OFF flag until it is measured on the engine.
+_GDN_OUT_PROJ_GEMV_SHAPES = ((2560, 3072), (2048, 4096))
+_GDN_OUT_PROJ_TP8_GEMV_SHAPES = ((2560, 768),)
+
+
+def _gdn_out_proj_skinny_gemv(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether an unquantized GGUF linear is a GDN output projection that the
+    gfx906 row GEMV handles better than a small-M rocBLAS GEMM."""
+    if (
+        not current_platform.is_rocm()
+        or x.ndim != 2
+        or x.dtype != torch.float16
+        or weight.dtype != torch.float16
+        or x.device != weight.device
+        or x.stride(1) != 1
+        or weight.stride(1) != 1
+        or x.shape[1] != weight.shape[1]
+    ):
+        return False
+    shape = (weight.shape[0], weight.shape[1])
+    x_rows = x.shape[0]
+    if (
+        envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
+        and x_rows <= 4
+        and shape in _GDN_OUT_PROJ_GEMV_SHAPES
+    ):
+        return True
+    return (
+        envs.VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV
+        and x_rows <= 8
+        and shape in _GDN_OUT_PROJ_TP8_GEMV_SHAPES
+    )
+
+
 def _fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
@@ -1152,18 +1189,9 @@ def _fused_mul_mat_gguf(
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
-        if (
-            envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
-            and current_platform.is_rocm()
-            and x.ndim == 2
-            and x.shape[0] <= 4
-            and qweight.shape in ((2560, 3072), (2048, 4096))
-            and x.shape[1] == qweight.shape[1]
-            and x.dtype == qweight.dtype == torch.float16
-            and x.device == qweight.device
-            and x.stride(1) == qweight.stride(1) == 1
-            and hasattr(torch.ops.vllm, "qwen4_exp_gemv_gfx906")
-        ):
+        if hasattr(
+            torch.ops.vllm, "qwen4_exp_gemv_gfx906"
+        ) and _gdn_out_proj_skinny_gemv(x, qweight):
             from vllm.platforms.rocm import on_gfx906
 
             if on_gfx906():

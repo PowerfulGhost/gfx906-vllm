@@ -27,6 +27,12 @@ def _hc_gemv_uses_wide(num_m: int) -> bool:
     return num_m not in (1, 2, 4)
 
 
+# Per-shape CTA width.  The 2560x768 GDN out projection is a narrow-K, tall
+# output GEMV: one warp keeps 24 weights per lane and drops the cross-warp
+# reduction from the 5..8-row wide kernel (M=8: 43.5 -> 15.7 us/call).
+_THIN_GEMV_WARPS = {(2560, 768): 1}
+
+
 def _thin_gemv_ladder(rows: int, k: int, wide: bool) -> tuple[int, int]:
     """(BLOCK_K, num_warps) for a CTA-per-output-row GEMV.
 
@@ -42,6 +48,8 @@ def _thin_gemv_ladder(rows: int, k: int, wide: bool) -> tuple[int, int]:
     warps_env = os.getenv("VLLM_QWEN4EXP_THIN_GEMV_WARPS")
     if warps_env:
         num_warps = max(1, int(warps_env))
+    elif (rows, k) in _THIN_GEMV_WARPS:
+        num_warps = _THIN_GEMV_WARPS[(rows, k)]
     elif rows >= 2048:
         num_warps = 4
     elif rows >= 512:
