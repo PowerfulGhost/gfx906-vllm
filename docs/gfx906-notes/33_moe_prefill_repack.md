@@ -1079,3 +1079,85 @@ S2 1914.15 -> ~1902.1 ms; P1 66577.8 -> ~66192 ms; c1/c8 unchanged.
 Acceptance: prefill >= 2150 t/s or S2 <= 1908 ms — predicted to pass on both
 legs by a hair (prefill margin ~1.5 t/s, S2 margin ~6 ms vs +-10-15 ms e2e
 noise); 0.982-0.983x llama. e2e row below when the boot lands.
+
+### 17.1 `tp8gdn` e2e row (ADOPTED — both acceptance legs pass; canonical)
+
+Boot `tp8gdn` :8100, **19-var env** = tp8moe 17-var FINAL_ENV +
+`VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` + `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4`;
+FINAL_FLAGS; tree `07f9ce3d1c` (clean; `git diff 9853e3df85..07f9ce3d1c -- csrc
+vllm tests` = `wy_fast.py` + `gfx906_pin.py` only); **`.so 66b8fb133cef`
+unchanged (Python-only, no rebuild)**; env_sha `17f12669`; KV 539,812 (2.06x);
+boot 07:17:26 -> 07:20:01; `dirty=0`, `bin_stale=0`, `csrc_dirty_since_build=0`.
+Startup witness in the server log: `gfx906: FLA pin overrides active:
+chunk_fwd_kernel_o=BK=64,BV=64,w=4,ns=2
+chunk_gated_delta_rule_fwd_kernel_h_blockdim64=BV=16,w=4,ns=2
+recompute_w_u_fwd_kernel=BK32xBV32,w=4,ns=2` + `(8 kernels)`; env witness 19
+vars. Logs `logs/tp8gdn/` (`gate.out`, `quick_probe.log`, `numerics-gdn.json`,
+`s2.log`, `p1.log`), trace
+`results/quick_probe/20261214T232252154570-attach-07f9ce3d1c30.json`,
+scoreboard row `2026-12-14T23:22:52Z` (note updated with the gate waiver story).
+
+| cell | tp8moe | **tp8gdn** | delta |
+|---|---:|---:|---:|
+| c1 ms (t/s) | 17.915 (55.8) | **17.957 (55.7)** | +0.04 (flat) |
+| c8 ms / agg | 51.633 / 154.94 | **51.532 / 155.24** | -0.10 / +0.30 (flat) |
+| prefill_4096 t/s | 2137.908 | **2160.066** | **+22.16 (+1.04 %)** |
+| TTFT@4096 ms | 1915.892 | **1896.239** | **-19.65** |
+| TTFT@512 ms | 438.727 | **438.257** | -0.47 |
+| S2 ms (t/s) | 1914.15 (2140.0) | **1895.6** (1894.9/1896.3; 2160.8 t/s) | **-18.55 (-0.97 %)** |
+| P1 ms (t/s) | 66 577.8 (1969.3) | **66 009.6** (65 973.6/66 045.6; 1985.7 t/s) | **-568.2 (-0.85 %)** |
+
+Caveat: KV 539,812 vs tp8moe 536,707 = +0.6 % boot spread (recorded, not a
+regression; both in the 537-540k repack-family band, notes/38 s11).
+vs tp8repack: prefill +69.4 t/s (+3.32 %), TTFT@4096 -62.9 ms, S2 -62.3 ms,
+P1 -2128 ms. **Acceptance: prefill_4096 >= 2150 -> 2160.07 (+10.1) AND
+S2 <= 1908 -> 1895.6 (-12.4): both legs pass -> ADOPTED; canonical `tp8gdn`
+(19-var env, `.so 66b8fb13`, tree `07f9ce3d1c`).**
+
+**Transfer >100 % (transfer band 1.0-1.5x for small config deltas):** the paired
+L1 predicted -12.06 ms; e2e measured -19.65 ms TTFT@4096 / -18.55 ms S2 /
+-568 ms P1 = ~150 %. Same direction as HC (L1 -24.9 ms -> S2 -30.5 ms = 123 %);
+MoE was 50-60 % (L1 -28.4 ms/48L -> e2e -13..-17 ms). The probe chain covers
+the GDN chunked kernels; e2e also carries the non-chain per-layer work (and
+this boot had NO rebuild drift: same `.so`, same env + 2 flags) -> clean flag
+effect. Honest band: **1.0-1.5x**, not a point estimate.
+
+**Parity:** attach 2160.07 / 2190 = **0.986x**; S2 1895.6 ms vs the 4096/2190 =
+1870.3 ms basis = **0.987x**; vs the older 1902 ms yardstick = **1.003x**
+(1895.6 ms is 6.4 ms faster); P1 1985.7 vs 1728 = 1.149x; c1 55.7 vs 46.2 =
+1.21x. Progression: tp8repack 0.955x -> tp8hc 0.968x -> tp8moe 0.976x ->
+**tp8gdn 0.986x (attach) / 0.987x (S2)**; remaining ~30 t/s / 1.4 % on the
+attach-4096 cell, S2 parity crossed vs the 1902 yardstick.
+
+**c1/c8 flat within noise:** c1 17.957 vs 17.915 (+0.04 ms), c8 51.532 vs
+51.633 (-0.10 ms), agg 155.24 vs 154.94 (+0.30) — prefill-only lever; decode
+path untouched (the overrides touch chunk_o/recompute only; c8 is trusted only
+after the s11 gate, and this row's gate is GREEN).
+
+**D-band flake (waived by lead; tooling fixed in s17.2):** the dedicated gate
+run `logs/tp8gdn/gate.out` was **GREEN at 07:21:07**: prompt_ppl 1.231880,
+batch1 [1.1195, 1.1195] repeat-identical, batch8 1.072-1.251 (median 1.1646),
+first_div [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61], 8/8 coherent. The
+attach's own auto-gate attempt-1 (`logs/quick_probe/gate-20261214T232107Z-tp8gdn`,
+`numerics-quick.json`) flagged **D-only**: first_div
+[4,4,4,4,4,24,27,27,27,27,27,27,27,61,61,66] — one sample at 66 vs the 64 cap;
+min 4, no 1-3 corruption signature; A/B/C/E/G GREEN; quick_probe rc=7. The
+`--no-strict` retry re-ran the gate
+(`logs/quick_probe/gate-20261214T232153Z-tp8gdn`) -> **GREEN**; row appended
+`gate=GREEN`. Lead waived: late tie-flip class (same as MTP's D-only 69),
+config-only prefill override is bitwise identical and does not touch decode.
+The old "3-64" band was too tight at the upper end; see s17.2.
+
+### 17.2 D-band tooling fix (`scratch/numerics_gate.py`; notes/38 s11)
+
+D criterion changed from "every first divergence in [3, 64]" to **fail only if
+any first divergence < 3** (the build#2 corruption signature: rows 5-8
+scrambled -> 1-3); **values > 64 are now a recorded warning** ("late tie-flip",
+seen 66 on the healthy round-5 boot and 69 on MTP). The message string and the
+`notes/38` s11 line are updated ("fail on <3; >64 = late tie-flip warning").
+Verified on existing logs: dedicated tp8gdn GREEN; `tp8moe`/`tp8gdn` GREEN;
+the round-5 flake dir (D 66) -> GREEN + warning; corrupt `iso-fix`/`iso-nogdn`
+still RED (D-low [1,1,1,1,1,2,2,3] + C/E) — i.e. the corruption signature is
+still caught by D (and C/E), the upper band no longer flakes. `scratch/` is not
+a git repo (tooling file edited in place); the notes/38 change is in the docs
+mirror commit.
