@@ -67,11 +67,20 @@ _NATIVE_HC_MIX_ROWS = 4
 
 
 def _native_hc_mix_max_rows() -> int:
-    """Row cap for the fused HC decode op (env can widen it to 8)."""
+    """Row cap for the fused HC decode op.
+
+    The op is templated for 1..4 rows; above that it used to fall back to a
+    5-kernel Triton chain per mix (~97 mixes/step), which was the decode step
+    cliff between 4 and 5 concurrent streams (34.4 -> 128.8 ms). Every kernel in
+    the op is token-parallel, so 4-row slices are concatenated instead: measured
+    128.4 -> 110.0 ms and 62.4 -> 72.7 tok/s aggregate at 8 streams, bit-exact
+    against the per-row path, no change at <=4 streams. Set
+    VLLM_QWEN4EXP_HC_MIX_MAX_ROWS=4 to restore the old cut-off.
+    """
     try:
         return max(
-            _NATIVE_HC_MIX_ROWS,
-            int(os.getenv("VLLM_QWEN4EXP_HC_MIX_MAX_ROWS", "4")),
+            4,
+            int(os.getenv("VLLM_QWEN4EXP_HC_MIX_MAX_ROWS", "8")),
         )
     except ValueError:
         return _NATIVE_HC_MIX_ROWS
