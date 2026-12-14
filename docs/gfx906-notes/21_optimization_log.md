@@ -256,3 +256,15 @@ Two findings:
    shared across the batch, so this is *not* bandwidth — it is a per-sequence cost inside the step
    (host-side loop or per-sequence ops outside the graph). If the step stayed at ~22-30 ms at batch 8,
    aggregate would be ~360 t/s. **This is now the largest single opportunity left.**
+
+### 12:30 — the four end-to-end A/B arms on the shipped config (arm B)
+| arm | delta (e2e) | verdict | vs kernel-level prediction |
+|---|---|---|---|
+| **repack** (`Q8_REPACK_MMQ` off→on) | S2 prefill **+3.57 %**, P1 prefill **+3.03 %**, S2 TTFT **-3.45 %** | **real win** | kernel predicted +34-55 %; at TP8 the expert GEMMs are only 96 columns wide, so the repacked layout has far less to win |
+| **moe_ladder** (GEMV ladder + top-k rank) | S1 decode **+2.00 %**, TPOT **-1.96 %** | **real win** | predicted +3-4 %; consistent |
+| **mtp** (speculative, 2 tokens) | S1 decode **-26.4 %**, S2 **-32.4 %**, TPOT +36/48 % | **real LOSS** | speculative decode breaks the FULL decode graph (different verify-step shape), giving up the 3.53x graph win |
+| shape (TP8 vs TP2xPP4) | not run | — | TP2xPP4 was 235 s/token before the pynccl fix; no longer relevant |
+
+The MTP negative is a real result: on this stack speculative decoding costs more than it gains because it
+conflicts with decode graphs. Worth recording so nobody retries it without disabling cudagraph for the
+verify step first.
