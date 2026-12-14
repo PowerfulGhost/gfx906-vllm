@@ -380,6 +380,17 @@ prefill additive check).**
   (1870 ms) needs **−173 ms**: dense repack −88 (measured) + ~45 % of the GDN-chunked
   ceiling, or ~91 % of GDN alone; both ceilings → 1765 ms → **~2320 t/s**.
 
+**Rev 5.17 — 2026-12-15 05:05 (close-out symmetry: c1 ceiling on the final AR; note 45 re-based).**
+`ar-fuse` re-based `notes/45`'s ceilings on the final AR line too (`47c3075b9f`, docs-only):
+**433 ideal / 391 shipped-MULTIVEC / ~355–363 dense-floor** (was 427 / 386 / ~350–360 on 11.51;
++1.5 %), plus **c1 1/(3.60 + 5.93) = 105 tok/s on the final line** (was 103 on 6.07). This note
+now states both: the tables keep the conservative build#2-11.51 figures (427 / 386 / ~350–360;
+c1 103) and §5.2/§8 quote the re-based **433 / 391 / ~355–363** and **c1 105**. Nothing else
+moved; `notes/45` final `47c3075b9f` (on `a2d40aa544`), 37 ↔ 45 agree on every number. The only
+trigger for any future change is a diagnosed push-8 host-load interaction + a final-config A/B
+row (never tested on `ff25938d2c7d`; regression was on `b4fe2226cb37`); until then AR stays
+measured/trace-based and 37 is final.
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
@@ -875,7 +886,8 @@ On the attach row with the final-trace AR/nodes, the c8 kernel block is 52.195 �
 re-based on the final AR 11.22:** ideal byte set 8/(7.24+11.22) = **433** (427 with 11.51);
 shipped dense set 8/(9.22+11.22) = **391** (386); dense at measured floor ≈ **355–363**
 (~350–360). The tables keep the build#2 11.51 figures as conservative; the difference is
-+1.5 % and changes no conclusion.
++1.5 % and changes no conclusion. **c1 on the final AR line: 1/(3.60 + 5.93) = 105 tok/s** (the
+tables' 103 uses 6.07; re-based +1.9 %).
 
 ---
 
@@ -1190,7 +1202,7 @@ carried by the **26.2–28.0 ms c8 kernel block** (128-prompt trace 26.24 / 270 
 collective share and the unreachable dense byte-roof term. **Ceilings re-based on the final
 trace's AR 11.22: 433 ideal byte set, 391 shipped dense set, ~355–363 with the dense term at
 its measured floor** (the tables' 427 / 386 / ~350–360 use the build#2 11.51 and remain
-conservative; +1.5 %). Note that even a perfect engine cannot reach the 1948 figure, because
+conservative; +1.5 %; **c1 1/(3.60 + 5.93) = 105** on the final line vs 103 on 6.07). Note that even a perfect engine cannot reach the 1948 figure, because
 top-10 routing makes expert reads per-token; any plan quoting 1948 as "the ceiling" would be
 wrong.
 
@@ -1628,3 +1640,11 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | fixed-control additive check | HC −124 + QSA −141…−149 + FLA −125 = −390…−398 predicted vs **−412.0 ms measured** (TTFT@4096 2455.25 → 2043.22, attach-vs-attach) → **14–22 ms better → no masking**; QSA share unchanged −141…−149 ms; `hc-mmq` (−427.2, 2017.1 t/s) stays the earlier combined row; ~15 ms spread = fixed binary + HC M-gate | `notes/49` §6.2; `notes/33` §14 |
 | prefill re-based + parity | final bundle prefill **2004.68 t/s / TTFT@4096 2043.22 ms** vs control 1668.27 / 2455.25 → **+336.4 t/s (+20.2 %), −412.0 ms**; parity (1870 ms) needs **−173 ms**: dense repack −88 (measured) + ~45 % of the GDN-chunked ceiling, or ~91 % of GDN alone; both ceilings → 1765 ms → **~2320 t/s (1.06×)** | this note §7④ |
 | ceilings re-based | AR 11.22 → **433** ideal byte set / **391** shipped dense / **~355–363** dense-floor (tables keep 427 / 386 / ~350–360 on 11.51 as conservative; +1.5 %) | this note §5.2/§8 |
+
+#### Rev 5.17 (2026-12-15 05:05) — close-out: c1 ceiling on the final AR; note 45 re-based
+
+| item | value | source |
+|---|---|---|
+| note 45 re-based ceilings | **433 ideal / 391 shipped-MULTIVEC / ~355–363 dense-floor** (was 427 / 386 / ~350–360 on 11.51; +1.5 %); **c1 1/(3.60 + 5.93) = 105** (was 103 on 6.07) | `ar-fuse` 05:00; `notes/45` `47c3075b9f` (on `a2d40aa544`) |
+| 37 treatment | tables keep conservative 427 / 386 / ~350–360 / 103 (build#2 AR 11.51 / 6.07); §5.2/§8 quote the re-based 433 / 391 / ~355–363 / 105; 37 ↔ 45 agree on every number | this note |
+| close-out | no open ledger items; only trigger = diagnosed push-8 host-load interaction + final-config A/B row (never tested on `ff25938d2c7d`; regression on `b4fe2226cb37`) | `ar-fuse` 05:00 |

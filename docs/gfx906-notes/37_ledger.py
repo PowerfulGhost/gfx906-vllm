@@ -201,6 +201,7 @@ print("  attach row (512-prompt): c1 17.867 -> 5.83 (474 GB/s); c8 52.195 -> 27.
 print("  final-trace AR/nodes; +1.7 ms vs 128-prompt trace = routing-dependent MoE (moe 5.28 here)")
 print("  ceilings re-based on AR 11.22: 433 ideal byte set / 391 shipped dense / ~355-363 dense-floor")
 print("  (tables keep 427 / 386 / ~350-360 on build#2 11.51 as conservative; +1.5 %)")
+print("  c1 on the final AR line: 1/(3.60 + 5.93) = 105 tok/s (was 103 on 6.07); note 45 47c3075b9f")
 print("  skew: 2.40 / 2.60 / 3.65 (was 2.54 / 2.60 / 3.94); transport-only 2.2 / 5.3 unchanged")
 print("  prefill: final bundle 2004.68 t/s / TTFT@4096 2043.22 ms vs control 1668.27 / 2455.25")
 print("    -> +336.4 t/s (+20.2 %), -412.0 ms; fixed-control additive -390..-398 predicted -> -412.0")
