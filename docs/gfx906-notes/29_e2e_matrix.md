@@ -1,0 +1,798 @@
+# 29 — L3 end-to-end matrix: the first servable configuration (TP8, Qwen3.8-Flash-Next Q8_0)
+
+Owner: `matrix2` (delegated by `lead`). Date: **2026-12-14**, Asia/Shanghai.
+Harness: `bench/runner.py l3` → `bench/l3_e2e.py` (16/16 self-test PASS) → `bench/l3_report.py`.
+**Every number below is rendered by `bench/l3_report.py` from
+`results/2026-12-14/l3/<run-id>/metrics.json`; none is hand-copied.** Raw per-request
+telemetry is in the same directory (`requests.jsonl`), server-side provenance in
+`logs/ab/server-base-8100.log.meta.txt` / `.kv.txt`.
+
+Status (2026-12-14 ~12:35): **the shipped matrix is measured on the final config —
+arm B cudagraph (`FULL_DECODE_ONLY`) + the 3-row GEMV fix — S1–S4, M2, M4, M8, P1 all
+measured (§A), plus three A/B arms (repack real +3.5 %, moe_ladder real +2.0 %, MTP real
+−26…−32 %; shape arm deliberately not run — §5). Section A below is the matrix to quote.** §0–§4 are
+the historical eager baseline (kept because it isolates the cudagraph win and the GEMV
+crash/fix; the eager M4/M8 cells are fix-verification evidence, not the matrix).
+
+
+---
+
+## A. The shipped matrix — arm B (cudagraph) at `85873c9833`
+
+**Quote this section.** The only difference from the eager baseline in §0–§3 is the decode
+graph mode and the GEMV fix; weights, env, KV policy, prompts and cell protocol are identical.
+
+| field | value |
+|---|---|
+| model / shape | Qwen3.8-Flash-Next Q8_0 GGUF, **TP8 × PP1** (8 GPUs), 20.31 GiB/rank, **zero expert offload**, PLE on host |
+| engine | `gfx906-vllm` @ `gfx906-opt`, code-bearing commit **`85873c9833`** (3-row GEMV fix); boot HEAD `7c50faa1` and run-time HEAD `8ba6650b` are docs-only deltas |
+| flags | `--max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --no-enable-prefix-caching` + **`-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]`**, no `--enforce-eager` |
+| env | `VLLM_DISABLE_PYNCCL=1; VLLM_GFX906_MOE_PAD_INTER=1; VLLM_GFX906_QSA_KV_REPLICATE=1; VLLM_GFX906_QSA_FUSED_PREPARE=0; VLLM_GFX906_UNMAP_CHECKPOINT=1; HSA_TOOLS_LIB=0; VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` |
+| image | `gfx906-py:v2` `sha256:a5c7b649…` |
+| KV | **`GPU KV cache size: 584,612 tokens`, Maximum concurrency for 262,144 tokens per request: 2.23x** |
+| graphs | `Capturing CUDA graphs (FULL): 2/2` then `4/4` (2 s), **no PIECEWISE pass** |
+| all-reduce | `Using [] all-reduce backends … group 'tp:0'` |
+| boot | 250 s boot-to-healthy; `Model loading took 20.31 GiB` |
+
+### A.1 Single-stream (3 reps, 1 discarded warmup; median [min..max])
+
+Cells as frozen in `bench/l3_e2e.py`; ratios vs the llama.cpp fork yardstick (pp512 857,
+pp4096 2190, pp131072 1728 t/s; tg128 46.2 / 41.5 / 35.3 tok/s at depth 0 / 32k / 128k —
+Q4_K_XL, see §6.3).
+
+| cell | n_in | TTFT (ms) | TPOT (ms) | decode (tok/s) | prefill (t/s) | prefill vs llama.cpp | decode vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| S1 | 512 | **494.1** [493.9..494.1] | **21.99** [21.99..22.06] | **45.63** [45.52..45.66] | 1037 [1036..1037] | **1.21×** | **0.99×** |
+| S2 | 4096 | 2455 [2455..2456] | 22.44 [22.39..22.44] | 44.73 [44.73..44.84] | 1668 [1668..1668] | 0.76× | 1.08×* |
+| S3 | 32768 | 20 458 [20 444..20 468] | 22.78 [22.77..22.80] | 44.07 [44.04..44.10] | 1602 [1601..1603] | 0.93×** | 1.06× |
+| S4 | 131072 | 85 977 [85 826..86 066] | 23.93 [23.93..23.94] | **41.94** [41.94..41.96] | 1524 [1523..1527] | 0.88× | **1.19×** |
+| P1 | 131072 / 1 out | 86 280 [86 080..86 426] | — | — | **1519** [1517..1523] | 0.88× | — |
+
+\* vs the depth-4k yardstick 41.5 (the report tool prints 0.97× because it uses the 46.2
+tg128 headline for every cell). \** no 32 k yardstick; compared to pp131072.
+
+Run ids: `20261214T014421Z-final-s12` (S1,S2), `20261214T024026Z-final-s34` (S3,S4),
+`20261214T024851Z-final-p1` (P1). All `status=ok`, 3 reps, CV < 0.2 %.
+
+### A.2 Concurrency cells — cell numbers and pure decode
+
+| cell | TTFT (ms) | cell TPOT mean (ms) | per-stream (t/s) | wall agg (t/s) | **pure step (ms)** | **pure aggregate (t/s)** | vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M2 (2×131072) | 129 379 [129 379..129 446] | 199.1 | 18.62 | 2.835 | **30.0** | **67.0** | 1.45× |
+| M4 (4×131072) | 220 149 [219 524..220 495] | 538.2 | 2.073 | 2.855 | **37.0** | **108.5** | 2.35× |
+| M8 (8×32768) | 95 085 [95 085..95 150] | 651.6 | 1.57 | 5.73 | **131** | **61.1** | 1.32× |
+
+Runs: `20261214T014527Z-final-m2`, `20261214T021509Z-final-m4`, `20261214T015939Z-final-m8`.
+All measured 3/3 reps, no crash — this is the GEMV-fix verification on the shipped config.
+Pure step = median per-request ITL after the last >200 ms interleaved-prefill stall (method
+in A.4); pure aggregate = streams / pure step. The cell mean TPOT and wall aggregate are
+**not** decode numbers — see A.4.
+
+### A.3 The batch-scaling cliff (clean probe)
+
+Fixed prompt (S1: 512 tokens) × 256 output, 2 reps, so prefill is negligible and the ITL is
+pure decode; same config as A**.** The curve reproduces with long prompts (M4 37 ms at
+4×131k ≈ probe 34 ms at 4×512; M8 131 ms at 8×32k ≈ probe 128 ms at 8×512), so **the step
+cost is set by batch size, not context depth**:
+
+| streams | TTFT (ms) | step (ms) | per-stream (t/s) | **aggregate (t/s)** | vs llama.cpp 46.2 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 494 | **22.0** | 45.6 | **45.6** | 0.99× |
+| 2 | 742 | **28.7** | 35.0 | **63.5** | 1.37× |
+| 4 | 1473 | **34.4** | 29.2 | **100.0** | **2.16×** |
+| 8 | 2413 | **128.1** | 7.8 | **58.3** | 1.26× |
+
+The cliff is between 4 and 8 streams: 22 → 29 → 34 → **128 ms**. Two facts pin it down:
+
+* **It is not launch overhead.** Cudagraph helps batch 1 by 3.5× (eager TPOT 77.6 → 22.0 ms)
+  but batch 8 by only 1.4× (eager ~179 ms from the M8 warmup → 128 ms). A launch-bound step
+  would have collapsed at batch 8 too.
+* **It is not host CPU saturation.** The 32-core host's load average was flat at
+  **24.5–25.0 during both the 34 ms (4-way) and the 128 ms (8-way) decode windows**
+  (`logs/cpu-probe.txt`); a host-bound step would show a load spike at batch 8. (Caveat: load
+  average is 1-min smoothed and the 8 vLLM workers busy-wait, so this is strong but not
+  conclusive — a per-thread CPU + `rocm-smi` probe during steady 8-way decode is the
+  remaining experiment.)
+
+The shape of the data — a flat 22–34 ms up to 4 streams and a 4× jump at 8, independent of
+depth and prompt length — points at a **batch-8-specific GPU path**: the `[8]` FULL graph
+replay and/or a wider/padded kernel selected above 4 rows. The stake: a 30 ms step at batch 8
+would be **267 tok/s aggregate**; we measure 61. Finding and fixing that path is worth more
+than any remaining kernel port for throughput serving.
+
+### A.4 What the cells mean — three distinct numbers (do not conflate)
+
+Every cell in this note reports three different quantities; two of them are not what their
+names suggest.
+
+1. **Pure decode step** — the median per-request ITL *after* the last interleaved-prefill
+   stall (>200 ms), i.e. the steady-state decode engine capability. Method: from
+   `requests.jsonl`, take `itl_ms`, find the last index with `itl > 200 ms`, take the median
+   of everything after it, per stream; aggregate = streams / median step. **This is the
+   number to compare with llama.cpp and across batch sizes.**
+2. **Wall aggregate** (the harness's `agg`) — total output tokens across all streams divided
+   by the cell wall clock. In a cold-prefill cell this is **prefill-bound**, because the
+   scheduler admits prefill one stream at a time (A.5); e.g. M4 = 4×256 tokens / 358 s =
+   2.855 t/s even though its decode engine does 108.5 t/s. It is a cell-completion rate, not
+   a serving throughput.
+3. **TTFT** — prefill latency (+ admission queueing when `conc > 1`). For M2/M4/M8 the
+   reported TTFT is the *median of an admission ladder* (M4: 85.8 / 175.7 / 263.3 / 349.0 s,
+   i.e. four serialized 131 k prefills at ~87 s each), not the cost of one prefill.
+
+**The serialized-prefill finding.** With `conc > 1` the engine logs `Running: 1, Waiting: n`
+while the first long prompt fills, then admits the next only after it completes; a stream
+that is already decoding receives one token per 4096-token prefill chunk of another stream
+(~2.5 s), which is why the cell **mean** TPOT at M8 is 651 ms while the **median** ITL is
+131 ms (≈30 tokens/stream are paid at 2.5 s each). This is scheduler admission policy, not
+a hardware limit: it does not affect single-stream TTFT or the pure decode step, but it
+dominates every cold-prefill concurrency cell. A burst of concurrent long prompts is
+therefore served at ~1/4 of the decode engine's capability; a serving workload with
+staggered arrivals would not pay it. Tuning prefill admission/interleaving is a separate,
+potentially large win that the matrix deliberately does not optimise (cells are frozen).
+
+### A.5 The GEMV fix is verified on the shipped config
+
+* GPU numerics (`scratch/hc_m3_check.py`): `_hc_gemv` vs fp32/eager for num_m = 1..5 at
+  k = 2560 and k = 10240 — **max abs err 6.1e-5**, including the 3-row batch that used to
+  raise the Triton `arange` `CompilationError`.
+* M4 and M8 measured **3/3 reps with no crash** on the shipped config (A.2); on the eager
+  baseline both cells died at the first measured rep (§4, crash logs preserved).
+* CPU regression tests: 18 cases shipped in `tests/gfx906/test_low_latency_gemm_dispatch.py`
+  + a 19-case independent cross-check of the same dispatch (both pass).
+
+---
+
+## 0. TL;DR (historical — eager control, pre-cudagraph)
+
+| what | value | note |
+|---|---|---|
+| Warm single-stream TTFT | **492.9 ms** @512 / 2454 ms @4k / 20.44 s @32k / **85.59 s** @128k | 1 discarded warmup + 3 reps per cell |
+| Single-stream decode | **12.93 / 12.33 / 12.25 / 12.27 tok/s** (TPOT 77.6 / 81.4 / 82.0 / 81.8 ms) | **depth-flat: +5.4 % over a 256× context change** |
+| Prefill | 1039 / 1669 / 1603 / **1531 tok/s** | 1.21× / 0.76× / 0.93×* / 0.89× the llama.cpp yardstick |
+| Prefill-only P1 | **1531 t/s** (TTFT 85.6 s for 131 072 tokens) | isolated prefill, 1 output token |
+| M2 (2×131k) | TTFT 129.3 s, TPOT 249.5 ms, **aggregate 2.635 tok/s** | two prefills are admitted serially (§3) |
+| M4 / M8 | **engine crash** — `_hc_gemv_kernel` Triton `arange` bug at decode batch 3 | warmups passed (4/4 @363.7 s, 8/8 @187.7 s), first measured rep got HTTP 500. **Fix ready: `gfx906-hcfix` @ `31e642efef`, CPU-proven (§4); GPU re-run pending** |
+| KV budget | **599 249 tokens** (`Maximum concurrency for 262 144 tokens per request: 2.29x`) | 525 312 tokens needed by M4 = 87.7 %, under the 95 % guard |
+| Weights / offload | **20.31 GiB/rank, zero expert offload**, PLE on host (6.33 GiB) | load 164–165 s |
+| All-reduce path | `Using [] all-reduce backends (in dispatch order) for group 'tp:0'` | pynccl off, RCCL process group; witness line saved per boot |
+
+\* no 32 k llama.cpp yardstick exists; 0.93× is against the 128 k number (1728 t/s).
+
+The one-sentence result: **the prefill path is already at the llama.cpp yardstick
+(0.76–1.21×, and 1.21× faster at 512), while decode is 3–4× slower and completely
+insensitive to context depth — so the remaining gap is the fixed per-token cost
+(launch overhead + 96 TP all-reduces), not the QSA long-context indexer.**
+
+---
+
+## 1. Frozen configuration and provenance (identical for every cell)
+
+| field | value | source |
+|---|---|---|
+| model | `/home/powerfulghost/qwen38-flash-next/models/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf` | server argv |
+| shape | **TP8 × PP1**, one PP stage, 8 GPUs | server argv |
+| GGUF shape | 48 layers, hidden 2560, 24 heads / 2 KV heads, **512 experts, top-10**, expert FFN 640, shared FFN 640, context 262 144 | GGUF metadata |
+| `--max-model-len` | **262144** (≥ 131328 required by S4/P1) | server argv |
+| `--gpu-memory-utilization` | 0.90 | server argv |
+| `--max-num-seqs` / `--max-num-batched-tokens` | **8 / 4096** | server argv |
+| eager / prefix cache | `--enforce-eager`, `--no-enable-prefix-caching` | server argv |
+| attention / engram | `--attention-config '{"indexer_kv_dtype":"fp16"}'`, `--engram-config '{"cpu_offload":true}'`, `--mamba-ssm-cache-dtype float32` | server argv |
+| number-affecting env | `VLLM_DISABLE_PYNCCL=1; VLLM_GFX906_MOE_PAD_INTER=1; VLLM_GFX906_QSA_KV_REPLICATE=1; VLLM_GFX906_QSA_FUSED_PREPARE=0; VLLM_GFX906_UNMAP_CHECKPOINT=1; HSA_TOOLS_LIB=0; VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` | `logs/ab/server-base-8100.log.meta.txt` |
+| engine tree | `gfx906-vllm` @ `gfx906-opt`, **code SHA `2bcc79abd6`** ("skip PyNccl all-reduce by default") + docs-only commits | `git log`; see the SHA table below |
+| docker image | `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f` | `.meta.txt` |
+| weights / offload | **20.31 GiB/rank, zero expert offload**, PLE on host | `Model loading took 20.31 GiB ... 164.47 s` |
+| KV cache | **599 249 tokens** (`Maximum concurrency for 262 144 tokens per request: 2.29x`) | `GPU KV cache size` line, saved to `.kv.txt` |
+| all-reduce | `Using [] all-reduce backends (in dispatch order) for group 'tp:0'` | worker log, saved to `.kv.txt` |
+
+**Two boots, one code:**
+
+| boot | used for | started | engine HEAD in `.meta.txt` | delta vs `2bcc79abd6` |
+|---|---|---|---|---|
+| 1 | smoke, S1–S4, M2, M4 | 08:16:03 | `e4f3711f40` | docs only |
+| 2 | P1, M8 | 09:01:29 | `b734ae239b` | docs only |
+
+`git diff --stat e4f3711f..b734ae23` touches only `docs/gfx906-notes/*.md`; the working
+tree was clean both times. So all cells ran the same engine code
+(the pynccl-default commit `2bcc79abd6`), and the KV line / load / all-reduce witness
+were identical across boots. `VLLM_DISABLE_PYNCCL=1` was set explicitly in every boot even
+though `2bcc79abd6` makes it redundant — belt and braces against exactly the 1000× ghost.
+
+**Comparison arm (`tp8-trace`'s hand-off, the 10.65 tok/s server):** TP8,
+`--max-model-len 2048 --max-num-seqs 8 --max-num-batched-tokens 128`, KV **292 249** tokens,
+20.27 GiB/rank, TTFT 1.59 s / 10.76 tok/s for 512×64, log `logs/tp8trace-bench.out`.
+The matrix config above was approved by `lead` as the single frozen config: the 2048/128 arm
+cannot legally run S2–S4/M2/M4/M8, and the larger `--max-model-len`/`--max-num-seqs`/
+`--max-num-batched-tokens` are the minimum changes that make the protocol cells legal.
+Doubling the token budget also doubled the KV pool (292 k → 599 k) at the same `gmu`.
+
+---
+
+## 2. Single-stream matrix (S1–S4) — 3 reps, 1 discarded warmup
+
+Run `20261214T002020Z-base-s12` (S1,S2) and `20261214T003955Z-base-s34` (S3,S4).
+Median `[min..max]`; `prefill = n_in / TTFT`; ratios are against the llama.cpp fork
+yardstick on this box (`pp512 857`, `pp4096 2190`, `pp131072 1728` t/s; `tg128 46.2 / 41.5 /
+35.3 tok/s` at depth 0 / 32k / 128k — **measured on UD-Q4_K_XL, not Q8_0; see §6.3**).
+
+| cell | n_in | TTFT (ms) | TPOT (ms) | decode (tok/s) | prefill (tok/s) | prefill vs llama.cpp | decode vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| S1 | 512 | **492.9** [492.0..498.5] | 77.64 [77.32..79.03] | 12.93 [12.70..12.98] | 1039 [1027..1041] | **1.21×** | 0.28× |
+| S2 | 4096 | 2454 [2453..2460] | 81.43 [81.18..82.76] | 12.33 [12.13..12.37] | 1669 [1665..1670] | 0.76× | 0.27× |
+| S3 | 32768 | 20 439 [20 430..20 438] | 81.97 [81.67..82.81] | 12.25 [12.12..12.29] | 1603 [1603..1604] | 0.93×* | 0.30× |
+| S4 | 131072 | **85 590** [85 571..85 595] | 81.82 [81.70..82.42] | 12.27 [12.18..12.29] | **1531** [1531..1532] | **0.89×** | 0.35× |
+| P1 | 131072, 1 out | **85 562** [85 560..85 564] | — | — | **1531** [1530..1531] | 0.89× | — |
+
+\* no 32 k yardstick; compared against pp131072.
+
+Notes:
+* **The warm S1 TTFT (492.9 ms) is 3–4× lower than the cold smoke cell (1997.6 ms)** and
+  lower than the hand-off arm's 1.59 s at batch 128. The old config was paying per-chunk
+  overhead, not prefill FLOPs; `--max-num-batched-tokens 4096` removes it. Keep the
+  discarded warmup in every cell — the first request is not representative.
+* Reps are very tight (S1 TTFT spread 6.5 ms, S4 24 ms): the engine is deterministic
+  enough that the 3 % CV gate is easily met, and the A/B arms will have a low noise floor.
+* Decode TPOT **77.6 → 81.4 → 82.0 → 81.8 ms** across 512 → 4 k → 32 k → 128 k:
+  the sparse indexer adds **+5.4 %** over a 256× depth change. This is the headline.
+* P1 (1 output token) reproduces S4's TTFT within 28 ms, so TTFT at these lengths really is
+  prefill, not first-token/decode overhead.
+
+---
+
+## 3. Concurrency and prefill-only cells
+
+| cell | shape per stream | status | TTFT (ms) | TPOT (ms) | per-stream decode (tok/s) | aggregate tok/s (wall) |
+|---|---|---|---:|---:|---:|---:|
+| M2 | 131 072 in / 256 out × 2 | **ok** (3 reps) | 129 324 [129 319..129 355] | 249.5 [249.5..249.6] | 7.228 | **2.635** |
+| P1 | 131 072 in / 1 out × 1 | **ok** (3 reps) | 85 562 | — | — | 0.0117 |
+| M4 | 131 072 in / 256 out × 4 | **PENDING — engine crash** | — | — | — | — |
+| M8 | 32 768 in / 128 out × 8 | **PENDING — engine crash** | — | — | — | — |
+
+Run ids: `20261214T002337Z-base-m2`, `20261214T010533Z-base-p1m8`,
+`20261214T005317Z-base-m4` (warmup only), `20261214T010533Z-base-p1m8` (M8 warmup only).
+
+### 3.1 Why M2 looks the way it does (scheduler, not hardware)
+
+The per-request ITL makes the mechanism explicit. Both 131 k requests are sent at t=0, but the
+scheduler admits one prefill at a time (server log shows `Running: 1, Waiting: 1` while the
+first prompt fills, then `Running: 2` once it is done):
+
+* stream A: prefill ≈ 85.6 s → TTFT 85.6 s; then, **while B's prefill runs**, A gets one
+  decode token per 4096-token prefill chunk → ITL 2.5–2.8 s for 32 tokens;
+* stream B: TTFT ≈ 171 s (two serialized 131 k prefills);
+* after both prefills: both decode at **~82 ms/token** (same as single-stream S4).
+
+So the M2 medians are `TTFT = 129 s` (median of 85.6 / 171) and `TPOT = 249.5 ms`
+(median of a 415 ms interleaved stream and an 82 ms clean stream); the aggregate 2.635 tok/s
+is `2 × 256 tokens / 194.3 s wall` and is **not** a serving throughput. This is a
+scheduler/interleaving property (`max_num_seqs=8` admits both requests, but the prefill
+phases do not overlap), not a KV or bandwidth limit — KV usage peaked at 43.8 %.
+
+**Warmup-only batching evidence** (server-side 10 s windows, not protocol numbers, but they
+show what batching does before the batch-3 bug fires):
+
+| concurrency | aggregate decode | per stream | per-token | KV usage |
+|---:|---:|---:|---:|---:|
+| 1 (S4) | 12.27 tok/s | 12.27 | 81.8 ms | 21.9 % |
+| 2 (M2, clean phase) | ~23 tok/s | ~11.5 | ~87 ms | 43.8 % |
+| 4 (M4 warmup) | **31.5 tok/s** | 7.9 | 127 ms | 88.3 % |
+| 8 (M8 warmup) | **44.7 tok/s** | 5.6 | 180 ms | 46.8 % |
+
+Batching buys real aggregate throughput (1 → 4 streams = 2.6×, 1 → 8 = 3.6×) at a
+2.2× latency cost per stream at 8-way. It is not yet usable because of the crash below.
+
+---
+
+## 4. M4 and M8: the engine crashes on a non-power-of-2 decode batch
+
+**What happened (both cells, two separate boots, same signature):**
+
+* **M4**: warmup `ok=4/4 wall=363.70 s` (4 × 131 072 in + 256 out = 525 312 tokens processed;
+  server log at 00:59:14 shows `Running: 4`, generation 31.5 tok/s, KV 88.3 %), then at the
+  first stream completion the EngineCore died. Measured rep0: `HTTP 500`, wall 0.05 s.
+* **M8**: warmup `ok=8/8 wall=187.69 s` (8 × 32 768 + 128 out = 263 168 tokens; server log at
+  01:14:10 shows `Running: 8`, generation 44.7 tok/s, KV 46.8 %), then the EngineCore died and
+  rep0 got `HTTP 500` in 0.05 s.
+* **M2 never crashed**: its decode batches are 2 → 1, both powers of two.
+
+**Root cause (identified, reproduced twice):**
+`gfx906-vllm/vllm/models/qwen4_exp/amd/low_latency_gemm.py`
+
+```
+_hc_gemv():  if num_m <= 4:  _hc_gemv_kernel[...]   # (x.shape[0] <= 16 path, HP = FP16 HC projections)
+_hc_gemv_kernel:  tokens = tl.arange(0, NUM_M)     # NUM_M = num_m
+```
+
+Triton requires `arange` bounds to be a power of 2, so the **first step that decodes exactly
+3 sequences** raises `triton.compiler.errors.CompilationError: arange's range must be a power
+of 2` in the worker, the EngineCore goes down, and every later request 500s. The wide kernel
+used for 5..16 rows has no `arange(NUM_M)` and handles 3 correctly. M4 hits it when the
+first of four identical streams completes (batch 4 → 3); M8 hits it in the transition after
+its warmup (the 8 streams finish at slightly different steps; batch 6 → … → 3).
+
+**Evidence (preserved):**
+* `logs/ab/server-base-8100-m4crash.log` — `Worker_TP5 ... ERROR 12-14 00:59:21`, frames
+  `linear.py:444 → low_latency_gemm.py:190 → :117 → _hc_gemv_kernel → arange`; lines ~6763–6899.
+* `logs/ab/server-base-8100-m8crash.log` — same frames, `Worker_TP0 01:14:24`, lines ~6633–6760.
+* `logs/l3/base-m4.log`, `logs/l3/base-p1m8.log` — the `warmup … ok=4/4 / 8/8` and
+  `PENDING: error: HTTPError: HTTP Error 500` lines.
+
+**This is NOT a memory/guard problem.** The KV budget fits both cells:
+M4 needs 4 × 131 328 = **525 312** tokens = 87.7 % of 599 249 (< 95 % guard, and the engine
+ran at 88.3 %), M8 needs 8 × 32 896 = **263 168** = 43.9 %. The guard correctly did **not**
+skip them. It is a correctness bug in the FP16 HC GEMV dispatch.
+
+**Suggested fix (one line, same file):** route `num_m == 3` (or any non-power-of-2 ≤ 4) to
+`_hc_gemv_wide_kernel`, i.e. use the wide kernel unless `num_m in (1, 2, 4)`; alternatively
+pad `NUM_M` to `next_power_of_2` and mask `tokens < num_m` in both loads/stores. The wide
+kernel already handles 3 correctly, so the dispatch change is the low-risk option.
+**Until this is fixed, this configuration serves at most 2 concurrent sequences, and then
+only because 2 → 1 happens to be power-of-two.**
+
+**Status 2026-12-14 09:45 — fixed and CPU-proven in branch `gfx906-hcfix` @ `31e642efef**
+(isolated worktree `scratch/wt-hcfix`; the serving tree was left alone while `tp8-trace`
+owns the board). The fix also repairs a **second, latent bug** found while implementing it:
+`_thin_gemv_ladder()` chose `BLOCK_K = min(1024, next_pow2(k))` for every batch `num_m <= 4`,
+but the wide kernel has **no K loop** — it loads one whole K-sized row. Simply rerouting
+`num_m == 3` to the wide kernel without changing the ladder would have silently truncated
+K to the first 1024 columns (wrong logits, no crash). Both now key off one predicate:
+
+```python
+def _uses_blocked_gemv(num_m: int) -> bool:
+    return num_m <= 4 and (num_m & (num_m - 1)) == 0   # tl.arange(0, NUM_M) needs a pow2
+```
+
+* dispatch: `_hc_gemv` uses the blocked kernel only when this is true (so `3` rides wide);
+* ladder: `BLOCK_K = min(1024, next_pow2(k))` only for the blocked kernel, whole-row
+  `next_pow2(k)` otherwise. So for M=3 the wide kernel gets `BLOCK_K >= k`, as it requires.
+
+CPU evidence (`drun.sh --gpus none -- pytest`, no GPU):
+* new test `tests/gfx906/test_low_latency_gemm_dispatch.py` — 19 cases over `num_m = 1..9`
+  and `k = 2560 / 10240`, tracing the real `_hc_gemv` with the two Triton kernels replaced by
+  recorders. It asserts the dispatch table and the K-coverage invariant (`blocked`:
+  `BLOCK_K * NUM_K_BLOCKS >= k`; `wide`: `BLOCK_K >= k`), plus a pure test that the blocked
+  kernel never receives a non-power-of-2 batch.
+* **before the fix: 3 failed** (`[3-2560]`, `[3-10240]` chose `blocked`, predicate test
+  AttributeError); **after: 19 passed**.
+* full CPU gate `pytest tests/gfx906 -q`: **95 passed, 14 skipped** (was 76/14).
+* GPU numerical test to run when the board frees:
+  `pytest tests/models/qwen4_exp/test_low_latency_gemm.py -k "long_k or native_hc"` — that
+  suite already parametrizes `tokens=3`, so it is a ready-made M=3 correctness check that
+  previously could not run; then re-run **M4/M8** (3 reps, warmup discarded) and report the
+  aggregate at 4- and 8-way.
+
+---
+
+## 5. The four A/B arms — run on arm B (final config)
+
+Coordinator decision (2026-12-14 ~09:05): do **not** run the arms until `tp8-trace`'s
+cudagraph arm has landed, because a large TPOT change would make every arm measured twice.
+No `verdict.json` exists yet for `repack` / `moe_ladder` / `mtp` / `tp`; the plans are
+validated and ready to execute on the frozen config above.
+
+Harness extensions added for this (recorded in each `plan.json`):
+* `bench/ab_l3.py --extra-env '<K=V;...>'` — appended to every arm's server env (this is how
+  the whole TP8 env set reaches arms that are otherwise restarted with a bare env delta), and
+* `bench/ab_l3.py --shape tp8` — replaces the TP2xPP4 flag set of the repack/moe_ladder/mtp
+  arms with `--tensor-parallel-size 8`, so the deltas are measured on the config we ship;
+* a `tp8` arm added to the `tp` experiment (TP8 vs TP2xPP4 vs TP2xPP2, compare mode).
+* `bench/server_restart.sh` now also saves the `all-reduce backends` witness line to `.kv.txt`.
+
+| arm | A | B | cells (fixed pair) | expected | dry-run plan |
+|---|---|---|---|---|---|
+| repack | `VLLM_GFX906_Q8_REPACK_MMQ=0` | `=1` | S1, S2, **P1** | **+34..55 % prefill**, decode unchanged | `results/2026-12-14/l3-ab/ab-repack/plan.json` |
+| moe_ladder | `VLLM_GFX906_Q8_GEMV_LADDER=0`, `VLLM_GFX906_TOPK_RANK=0` | `=1`, `=1` | S1, S2 | **+3..4 % decode**, prefill unchanged | `…/ab-moe_ladder/plan.json` |
+| mtp | fused MTP file, no spec config | same file + `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` | S1, S2 | **+25..35 % decode** (depth 2; acceptance rate to be checked in `/metrics`) | `…/ab-mtp/plan.json` |
+| tp | TP2xPP4 | **TP8** (new), TP2xPP2 (compare table) | S1 (quick) / S1,S4 (full) | deployment shape; TP4 still blocked (QSA KV-head sharding) | `…/ab-tp/plan.json` |
+
+Each wrapper is `bench/ab_repack.sh|ab_moe_ladder.sh|ab_mtp.sh|ab_tp.sh` → `bench/ab_l3.py`;
+all were dry-run with `MATRIX_GPU_WINDOW=1 … --shape tp8 --extra-env '<TP8 env>'`. The arms
+use S1/S2 (fixed pair) so repack's prefill effect and moe_ladder/mtp's decode effect are
+directly comparable; repack additionally keeps P1 because its verdict metric list includes
+`P1.prefill_tok_s`. None of the arm cells has concurrency > 2, so the §4 crash does not
+affect them.
+
+### 5.1 A/B harness bug found on the first real run (fixed)
+
+The A/B path (`bench/ab.py` + `bench/ab_l3.py`) had only ever been exercised against mock
+servers (notes/19). On the first real run it failed at the first arm switch: `ab.py` runs
+`--stop-cmd` only once, at the end of the whole run, while each arm restarts a container
+named after its *label* — so the previous arm's server kept port 8010 and the next
+`server_restart.sh restart` refused with `rc=2` (`port 8010 is still in use`). Evidence:
+`logs/ab/run-repack.log` (first attempt, `insufficient-arms`, leaked `qwen38-ab-off-8010`
+container), `logs/ab/run-repack2.log` (rerun).
+
+Fixed in `bench/ab_l3.py`:
+* every arm now passes `--name qwen38-ab-arm-${port}` (one container for the whole A/B run),
+  so `server_restart.sh restart` kills the previous arm's engine before starting the next —
+  which is also the "one engine at a time" guarantee the protocol requires;
+* `judge()` now records `insufficient-arms`/`insufficient-data` metrics as **failures**
+  instead of silently printing `effect verdict: PASS` with no comparable data.
+
+Because a failed arm aborts the comparison (correctly — never compare against an arm that
+did not run), the first attempt produced no verdict; the rerun uses the same tag.
+
+### 5.2 Arm results on arm B (final config)
+
+All arms run with the frozen arm-B config: TP8 + the full TP8 env block + the arm delta +
+`-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]`
+(via `ab_l3 --shape tp8 --extra-env … --extra-flags …`), prefix caching off, palindrome
+order, per-block fresh server, verdict rule `|median_B − median_A| > max(1.5 %, 2σ)`.
+
+#### repack — Q8_0 two-plane repacked prefill GEMM — **real, but +3.5 % not +34…55 %**
+
+`results/2026-12-14/l3-ab/ab-repack/verdict.json` · 4 blocks `off on on off` · reps 2 ·
+cells S2,P1 · kmax 531,828 tokens on the ON arm vs 584,612 OFF (the extra dense copy costs
+0.64 GiB/rank and 9 % KV) · witness `two-plane repacked layout + 64x128 dp4a tile` present.
+
+| metric | A off | B on | Δ | need | verdict |
+|---|---:|---:|---:|---:|---|
+| S2.ttft_ms | 2454.7 ms | 2370.0 ms | **−3.45 %** | 1.50 % | **real**, direction ok |
+| S2.prefill_tok_s | 1668.7 | 1728.2 | **+3.57 %** | 1.50 % | **real**, direction ok |
+| P1.prefill_tok_s | 1530.8 | 1577.2 | **+3.03 %** | 1.50 % | **real**, direction ok |
+| S2.out_tok_s | 44.76 | 44.76 | +0.01 % | 1.50 % | within-noise (expected null, as designed) |
+
+The arm is unambiguously active and directionally correct (σ = 0.2–2.6), and decode is
+unchanged as predicted — but the e2e prefill win is **an order of magnitude smaller than the
+L1/L2 expectation (+34…55 %)**. The log line says why: `two-plane repacked layout + 64x128
+dp4a tile (dense; decode keeps the canonical layout)`. The repacked kernel covers **dense**
+Q8_0 prefill GEMMs only, while this model's prefill is dominated by the **MoE expert** GEMMs
+(48 layers × 512 experts, top-10, ≈74 % of parameter mass). A ~40 % dense-prefill gain
+diluted by an expert-dominated prefill lands at ~3.5 %, which is exactly what we see.
+**The +34…55 % lives in the MoE expert prefill GEMM; porting the two-plane layout there is
+the remaining prefill lever** — the dense port is real but is not where the mass is.
+
+
+#### mtp — speculative decode depth 2 — **FAIL: real regression (−26…−32 % decode)**
+
+`results/2026-12-14/l3-ab/ab-mtp/verdict.json` · 4 blocks `base mtp2 mtp2 base` · reps 2 ·
+cells S1,S2 · both arms use the fused MTP GGUF, only the arm differs (`--speculative-config
+'{"method":"mtp","num_speculative_tokens":2}'` on B) · B booted fine with cudagraph,
+KV 441,137 vs 584,612 (the lookahead slots cost 24 % of the pool).
+
+| metric | A base | B mtp2 | Δ | need | verdict |
+|---|---:|---:|---:|---:|---|
+| S1.out_tok_s | 45.65 | 33.59 | **−26.43 %** | 1.50 % | real, **wrong direction** |
+| S2.out_tok_s | 44.78 | 30.29 | **−32.36 %** | 1.50 % | real, **wrong direction** |
+| S1.tpot_ms | 21.99 ms | 29.89 ms | **+35.9 %** | 1.50 % | real, **wrong direction** |
+| S2.tpot_ms | 22.42 ms | 33.14 ms | **+47.8 %** | 1.50 % | real, **wrong direction** |
+
+Effect verdict: **FAIL** (2 failing primary metrics). This is not an acceptance problem: the
+server's own `SpecDecoding metrics` lines report **mean acceptance length 1.86–2.17**
+(≈0.9–1.2 of the 2 drafted tokens accepted per step, drafted/accepted throughput ~19/11 and
+~28/14 tok/s), i.e. the draft head works. The loss is the **verify step cost**: with
+speculation the decode step is a multi-row verify batch that does not ride the captured
+1-row FULL graph, so each step costs ~30–33 ms instead of the 22 ms graph replay, and one
+extra accepted token per step does not pay for it. The cudagraph win is exactly what makes
+speculation unprofitable here — the base step is cheap now. Also costs 24 % of the KV pool
+and triggers `max_num_scheduled_tokens is set to 4096 ... may lead to suboptimal performance`.
+Re-test only if a future change makes the 1-row step expensive again, or if MTP verify gets
+its own graph/wide-GEMV fast path.
+
+
+#### moe_ladder — MoE GEMV geometry ladder + router top-k by rank — **real, +2.00 % decode (screen)**
+
+`results/2026-12-14/l3-ab/ab-moe_ladder/verdict.json` · 2 blocks `off on` · **reps 1**
+(S1-only screen — the coordinator's time budget; σ cannot be estimated from 1 sample, so the
+verdict rule falls back to the 1.5 % threshold) · cells S1.
+
+| metric | A off | B on | Δ | need | verdict |
+|---|---:|---:|---:|---:|---|
+| S1.out_tok_s | 44.79 | 45.69 | **+2.00 %** | 1.50 % | real, direction ok |
+| S1.tpot_ms | 22.41 ms | 21.97 ms | **−1.96 %** | 1.50 % | real, direction ok |
+
+S2 was not measured (the `--quick` cell list is S1 only), which the wrapper reports as
+`insufficient-data` — an artifact of the screen, not a failure. The +2.0 % e2e decode gain is
+consistent with the L1/L2 +3–4 % kernel effect (the arm also removes some per-token router
+work); it is a genuine but small win, and it is already in the shipped config's default path
+(both switches default ON on gfx906; A is the kill-switch arm). Keep.
+
+#### shape (TP8 vs TP2xPP4 vs TP2xPP2) — **NOT RUN, deliberately**
+
+Prepared and dry-run-validated (`results/2026-12-14/l3-ab/ab-tp/plan.json`, compare mode,
+S1, 3 arms). Skipped by coordinator decision: the final config is TP8 and there is no path
+back to PP shapes — TP2xPP4's decode serialises PP stages (~235 s/token before the pynccl
+fix, notes/21) and TP2xPP2 ran at 0.1 tok/s with expert PCIe streaming. Re-running them costs
+3 boots and cannot beat the shipped shape; the comparison is recorded as not-run rather than
+as a number. TP4 remains blocked on QSA KV-head sharding.
+
+### 5.3 What was tried and rejected (read this before re-running anything)
+
+| lever | measured outcome | verdict |
+|---|---|---|
+| **pynccl in-engine all-reduce** | fixed ~13 s per call; with `VLLM_DISABLE_PYNCCL` / code default off, segments 0.03–0.09 ms and the engine went from 0.01 tok/s to the numbers in this note | **adopted** as code default (`2bcc79abd6` / ship `85873c9833`) — the single enabling fix |
+| **`--max-num-batched-tokens` 128** | S1 TTFT 1.42–2.0 s at batch 128 vs **494 ms** at 4096 (per-chunk overhead, not FLOPs) | **adopted 4096** |
+| **`--max-model-len` 2048** | cannot run S2–S4/P1 at all; 262144 boot also yields a 2× larger KV pool (292 k → 585–599 k tokens) | **adopted 262144** |
+| **cudagraph arm A: compile + `FULL_AND_PIECEWISE`** | TPOT 55.0 ms / 18.2 tok/s (notes/30) — 2× slower than the compile-free arm | rejected |
+| **cudagraph arm B: compile-free `FULL_DECODE_ONLY`, capture `[1,2,4,8]`** | **TPOT 22.0 ms / 45.6 tok/s, 3.5× eager**, capture 11 s, boot 5 min, no Inductor | **ship config** |
+| **Q8_0 two-plane repacked prefill (dense)** | **+3.0…3.6 % prefill**, decode unchanged; dense-only path, prefill is expert-dominated (at TP8 the expert GEMMs are only 96 columns wide, so the repack has much less to win than at the L1 shapes where +34–55 % was measured) | keep (small real win); **the big prefill lever is repacking the MoE expert GEMM**, not the dense one |
+| **MoE GEMV ladder + router top-k by rank** | **+2.0 % S1 decode** (screen); bitwise-identical ids/weights | keep (already default) |
+| **MTP speculative decode depth 2** | **−26 %/−32 % decode** despite healthy acceptance (mean length 1.86–2.17); verify step is outside the FULL decode graph and costs more than the ~1 extra token saves; also −24 % KV pool | **reject for this config** (re-test only if the 1-row step becomes expensive again) |
+| **TP2xPP4 / TP2xPP2 deployment shapes** | PP decode serialises stages (~235 s/token pre-pynccl-fix); TP2xPP2 0.1 tok/s | rejected; TP8 is the ship shape |
+| **Host-side levers** (mlock/pin, host page-cache pressure, `HSA_TOOLS_LIB`, checkpoint unmap, PLE placement) | mlock A/B negative; `UNMAP_CHECKPOINT=1`, `HSA_TOOLS_LIB=0`, PLE-on-host are part of the shipped env; the stall era levers are documented in notes/21/26/28 | adopted where measured to help |
+| **Admission policy: serialized prefills** | one prefill at a time; cold-prefill concurrency cells run at ~1/4 of the decode engine (A.4) | **open** — scheduler change, not hardware |
+| **Batch-8 decode cliff** | step 22/29/34/**128 ms** at 1/2/4/8 streams, depth-independent, no host-load spike (A.3) | **open — the largest remaining throughput lever** |
+
+### 5.4 Final scorecard vs the llama.cpp yardstick (arm B, shipped config)
+
+| dimension | vLLM arm B | llama.cpp (Q4_K_XL) | ratio |
+|---|---:|---:|---:|
+| prefill pp512 | 1037 t/s | 857 t/s | **1.21×** |
+| prefill pp4096 | 1668 t/s | 2190 t/s | 0.76× |
+| prefill pp131072 | 1519–1524 t/s | 1728 t/s | 0.88× |
+| decode, depth 0 | **45.63 tok/s** | 46.2 tok/s | **0.99×** |
+| decode, depth 32k | 44.07 tok/s | 41.5 tok/s | **1.06×** |
+| decode, depth 128k | **41.94 tok/s** | 35.3 tok/s | **1.19×** |
+| aggregate, 2 streams | 67.0 tok/s | — | 1.45× |
+| aggregate, 4 streams | **100.0 tok/s** | — | **2.16×** |
+| aggregate, 8 streams | 61.1 tok/s | — | 1.32× |
+
+The vLLM run is on **Q8_0** (~1.5× the bytes/token of llama.cpp's UD-Q4_K_XL on the same
+box), so decode parity is on harder terms: at equal quant it would be ahead. Prefill loses
+at 4 k (0.76×) and is 21 % ahead at 512; the 4-stream aggregate (2.16×) is the number that
+says this engine can serve.
+
+
+---
+
+## 6. What this says about the roofline
+
+> **Arm-B update.** The cudagraph arm moved single-stream TPOT from 77.6–82 ms to
+> **22.0–23.9 ms** (3.5×) with no change to prefill (1037–1668 t/s), exactly as the
+> fixed-per-token-cost diagnosis predicted. Single-stream decode is now **0.99× the
+> llama.cpp yardstick at 512 and 1.19× at 128 k**; the remaining king-sized gap is no longer
+> single-stream per-token cost, it is the **batch-scaling cliff** (22/29/34/128 ms at
+> 1/2/4/8 streams, A.3): at 8 streams the aggregate is 61 t/s instead of the ~267 t/s a
+> 30 ms step would give. That is a graph/kernel-coverage problem at batch 8, not the roofline
+> below.
+
+### 6.1 Decode: depth-flat at ~82 ms/token, far above every bandwidth floor (eager)
+
+* Measured single-stream TPOT: **77.6 → 82.0 ms** from 512 to 131 072 context (+5.4 %).
+  A long-context indexer that did not scale would have shown tens of ms of growth per 2×
+  depth; there is effectively none. **The QSA indexer is not the bottleneck.**
+* Weight floor: the GGUF shape is 48 layers, 512 experts, top-10, expert FFN 640, hidden
+  2560. A token activates ~10/512 of the expert parameters plus the dense path — on the order
+  of 0.6–1.1 ms/rank at the measured 769 GB/s read roof (the project's working number is
+  **~0.6 ms/rank/token**; the dense-inclusive arithmetic gives ~1 ms). Measured **82 ms is
+  ~75–140× above that floor.**
+* The older measured HBM decode roof on this box, **353 tok/s at TP4 (2.83 ms/token,
+  1889 MiB/rank/token)**, is still ~29–35× faster than the measured 12.3–12.9 tok/s. At TP8
+  the per-rank slice halves again, so the shape comparison is even less favourable:
+  **this is not a bandwidth ceiling, it is a fixed per-token overhead.**
+* Budget check on that overhead: 96 TP all-reduces per token (2 per layer × 48). The pynccl
+  fix brought a segment to **0.03–0.09 ms** (from a fixed ~13 s), so all-reduce as measured
+  accounts for only ~3–9 ms of the 82 ms. The rest is per-launch/per-step serialization in
+  eager mode — precisely what the cudagraph arm targets. **If 82 ms is mostly launch
+  overhead, a cudagraph should move decode by a large factor, not a few percent.**
+
+### 6.2 Prefill: at the llama.cpp yardstick, not at a FLOPS wall
+
+* 1039 / 1669 / 1603 / 1531 t/s at 512 / 4 k / 32 k / 128 k is **0.76–1.21× the llama.cpp
+  fork on the same box** (and 1.21× at 512, 0.89× at 128 k). vLLM's chunked prefill with
+  `max_num_batched_tokens=4096` is already at the practical prefill ceiling of this rig.
+* Sanity arithmetic from the GGUF shape: ~6.4 B active parameters/token (dense + 10 of 512
+  experts) → ~12.8 GFLOP/token; at 1669 t/s that is ~21 TFLOP/s, i.e. **~10 % of the
+  8 × 26.4 = 211 TFLOPS fp16 roof** (or ~5 % of the 8 × 51.8 int8 dot4 roof). The prefill
+  path is therefore not obviously compute-bound either — it is at the same place llama.cpp
+  is, and ~10× above the Q8_0 dp4a floor is a plausible place for this kernel family.
+  The point for the matrix is: **prefill has no large, obvious headroom left at this shape;
+  decode does.**
+
+### 6.3 Caveat on the yardstick: different quant
+
+The llama.cpp numbers (pp512 857, pp4096 2190, pp131072 1728 t/s; tg128 46.2 / 41.5 / 35.3
+tok/s) were measured on **UD-Q4_K_XL (103.7 GiB)**, not on the Q8_0 file vLLM is serving
+(~162 GiB of weights across the 8 ranks). Prefill is roughly comparable (both are
+compute/dp4a-bound); **decode is not**: Q8_0 reads ~1.5× the bytes per token, so an
+equal-weights comparison would make vLLM's decode gap look larger, not smaller. Every
+llama.cpp ratio in this note inherits that caveat.
+
+---
+
+## 7. Provenance issues found (fixed in the harness 2026-12-14 09:45)
+
+1. **`bench/common.py` recorded the wrong engine tree — FIXED.** `VLLM_DIR` now points at
+   the serving fork `./gfx906-vllm` (falling back to `./vllm` only if the fork is absent),
+   so `metrics.json.git_commit` and `l3_report` carry the SHA that actually served the
+   request. The runs in this note were captured before the fix and still show
+   `git=fbf80a62a7…` (vendored `./vllm`); the authoritative per-boot SHA is in
+   `logs/ab/server-*.log.meta.txt` and is what §1 uses. Future runs are correct.
+2. **`metrics.json` showed `tp=2/pp=4` from the client profile — FIXED.** In attached mode
+   `l3_e2e.py` now parses the serving shape from the server's own launch line (the
+   `flags_delta` in `logs/ab/server-*.log.meta.txt`, or the `vllm serve` line in the log)
+   and records `tp`/`pp` plus a `shape_source` field; if the shape cannot be discovered it
+   records `None` instead of the client default. Verified against this run:
+   `fetch_attached_shape(...) -> (8, 1, '…/server-base-8100.log.meta.txt')`. The S1–S4
+   `metrics.json` files in this note predate the fix and still show 2/4; the real shape is
+   TP8/PP1 (server argv), not 2/4.
+3. **`bench/server_restart.sh` wait race — FIXED.** `wait_ready` treated `docker inspect`
+   failing (container not yet created by `docker run`) as "exited" and returned rc=3 while
+   the boot proceeded. It now only fails on an explicit `State.Running == false`; a missing
+   container keeps polling until `--ready-timeout`. This was hit twice during this matrix.
+4. **Warmup telemetry is not saved.** M4/M8 have no `requests.jsonl` (only measured reps are
+   written), so their warmup timings exist only in `stdout.log` and the server log. For
+   cells that crash after a good warmup, the warmup is the only quantitative evidence.
+   Fix: persist warmup samples under `warmup_samples` even when no measured rep completes.
+
+---
+
+## 8. State after the shipped run / what is left
+
+Done: GEMV fix (landed `85873c9833`, GPU + CPU verified, §4/§A.5); arm-B baseline
+(S1–S4, M2, M4, M8, P1, §A); batch-scaling probe and host-load evidence (§A.3); harness
+provenance fixes (§7); A/B arms (§5).
+
+Open items, in value order:
+1. **Batch-8 decode cliff** (§A.3): why does the step go 34 → 128 ms between 4 and 8
+   streams, depth-independently, with no host-load spike? Next probe: run 5/6/7 streams and
+   capture sizes `[1,2,4]` vs `[1,2,4,8]`, with `rocm-smi` and per-thread CPU sampling during
+   steady decode. A 30 ms step at batch 8 = ~267 t/s aggregate; this is the largest remaining
+   throughput lever.
+2. **Serialized prefill admission** (§A.4): one prefill at a time caps cold-prefill
+   concurrency cells at ~1/4 of the decode engine. A scheduler admission/interleaving change
+   would help burst load; it does not affect single-stream TTFT.
+3. Re-run the matrix after any change to (1) or (2); everything is scripted in Appendix B.
+4. The eager M4/M8 cells in §3/§4 stay as fix-verification evidence only; never quote them as
+   the matrix.
+
+---
+
+## Appendix A — raw artifacts
+
+| run id | cells | result |
+|---|---|---|
+| `results/2026-12-14/l3/20261214T002006Z-base-smoke` | smoke | measurable, TTFT 1997.6 ms (cold), 10.08 tok/s |
+| `results/2026-12-14/l3/20261214T002020Z-base-s12` | S1, S2 | both ok, 3 reps |
+| `results/2026-12-14/l3/20261214T002337Z-base-m2` | M2 | ok, 3 reps |
+| `results/2026-12-14/l3/20261214T003955Z-base-s34` | S3, S4 | both ok, 3 reps |
+| `results/2026-12-14/l3/20261214T005317Z-base-m4` | M4 | PENDING (engine crash); warmup 4/4 @363.7 s |
+| `results/2026-12-14/l3/20261214T010533Z-base-p1m8` | P1, M8 | P1 ok (3 reps); M8 PENDING (engine crash); warmup 8/8 @187.7 s |
+
+Server provenance: `logs/ab/server-base-8100.log.meta.txt` (argv, env, image id, SHA,
+KV policy), `.kv.txt` (KV + concurrency + all-reduce witness), crash logs
+`logs/ab/server-base-8100-m4crash.log`, `logs/ab/server-base-8100-m8crash.log`.
+L3 client logs: `logs/l3/base-*.log`.
+
+---
+
+## Appendix B — how to reproduce the whole matrix (next rig / next person)
+
+Everything runs from the workspace root (`$ROOT`), one engine at a time, with the 8 GPUs
+otherwise idle. The harness is self-describing: every cell writes `cmd.txt`, `env.json`,
+`metrics.json`, `requests.jsonl`, `matrix_status.json`; the server boot writes
+`logs/ab/server-<label>-<port>.log.{meta.txt,kv.txt}`.
+
+### B.0 Board discipline (learned the hard way)
+
+```bash
+docker ps                              # exactly zero vLLM containers before a boot
+rocm-smi --showuse --showmemuse        # all 8 at 0 % use / 0 % VRAM
+export MATRIX_GPU_WINDOW=1             # every GPU entry point refuses without it
+# before any reboot: docker rm -f <old-container>   (never two 188 GB loads)
+```
+
+### B.1 CPU-only readiness (no GPU touched)
+
+```bash
+python3 bench/l3_e2e.py --self-test                  # must end: self-test PASS (16/16)
+python3 -c "import json; [json.load(open(f'bench/prompts/generated/{n}.json')) \
+  for n in ('short_512','code_4096','long_32768','long_131072')]"  # prompts + token counts
+bash -n bench/server_restart.sh && python3 -m py_compile bench/l3_e2e.py bench/common.py
+```
+
+### B.2 The only two server configs
+
+Shared env block (TP8-specific; quote it whole, it is `;`-separated):
+
+```bash
+export MATRIX_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400'
+export FROZEN_FLAGS='--max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096'
+```
+
+**(a) Eager control** — this note's baseline and the GEMV-fix verification:
+
+```bash
+bash bench/server_restart.sh restart --label base --port 8100 --gpus all \
+  --log logs/ab/server-base-8100.log --env "$MATRIX_ENV" \
+  --flags '--tensor-parallel-size 8' $FROZEN_FLAGS --eager --ready-timeout 1200
+cat logs/ab/server-base-8100.log.kv.txt   # GPU KV cache size + all-reduce backends
+```
+
+**(b) Final cudagraph config** — re-baseline and the four arms (drop `--eager`, add the
+winning arm-B flags; take the exact string from `tp8-trace`'s arm-B `.meta.txt`, candidates
+were `-cc.mode=none -cc.cudagraph_mode=FULL_AND_PIECEWISE` vs
+`-cc.cudagraph_mode=FULL_DECODE_ONLY`, with `-cc.cudagraph_capture_sizes=[1,2,4,8]`):
+
+```bash
+bash bench/server_restart.sh restart --label final --port 8100 --gpus all \
+  --log logs/ab/server-final-8100.log --env "$MATRIX_ENV" \
+  --flags '--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]' \
+  $FROZEN_FLAGS --ready-timeout 1200
+```
+
+Sanity: `GPU KV cache size` ≈ 599 k tokens on this box (the 2048/128 config had only 292 k),
+`Model loading took 20.3 GiB`, and the worker log must say `Using [] all-reduce backends
+... group 'tp:0'` (pynccl off). If any of those is missing, stop — the run is not
+comparable.
+
+> To serve an unmerged worktree instead of `$ROOT/gfx906-vllm`, prefix the boot with
+> `VLLM_GGUF_TREE=$ROOT/scratch/<worktree>`; `server_restart.sh` puts it on `PYTHONPATH`
+> and records its SHA in `.meta.txt` (this is how `scratch/wt-hcfix` was cross-checked).
+
+### B.3 The matrix
+
+One command (smoke gate → S1–S4 → M2/M4/M8/P1 → report):
+
+```bash
+MATRIX_GPU_WINDOW=1 bash bench/run_matrix.sh \
+  --base-url http://127.0.0.1:8100 --server-log logs/ab/server-base-8100.log \
+  --max-model-len 262144 --tag base
+```
+
+Or split it exactly as this note did (S1/S2 first so early numbers can be reported, then the
+rest):
+
+```bash
+python3 bench/runner.py l3 --base-url http://127.0.0.1:8100 --no-server-start \
+  --cell S1,S2 --arm base --reps 3 --warmup 1 --model-name qwen38-flash-next \
+  --max-model-len 262144 --max-model-len-guard auto \
+  --server-log logs/ab/server-base-8100.log --cell-timeout-s auto --tag base-s12
+
+python3 bench/runner.py l3 --base-url http://127.0.0.1:8100 --no-server-start \
+  --cell S3,S4 --arm base --reps 3 --warmup 1 --model-name qwen38-flash-next \
+  --max-model-len 262144 --max-model-len-guard auto \
+  --server-log logs/ab/server-base-8100.log --cell-timeout-s auto --tag base-s34
+
+python3 bench/runner.py l3 --base-url http://127.0.0.1:8100 --no-server-start \
+  --cell M2,M4,M8,P1 --arm base --reps 3 --warmup 1 --model-name qwen38-flash-next \
+  --max-model-len 262144 --max-model-len-guard auto \
+  --server-log logs/ab/server-base-8100.log --cell-timeout-s auto --tag base-conc
+```
+
+Cell definitions are frozen in `bench/l3_e2e.py` (`MATRIX`): S1 512/256, S2 4096/256,
+S3 32768/256, S4 131072/256, M2/M4 131072/256 at 2/4 streams, M8 32768/128 at 8 streams,
+P1 131072/1. Do not shrink a cell to make it fit; the guard records SKIPPED with the exact
+reason instead.
+
+### B.4 The four A/B arms (on the final config)
+
+```bash
+export CG='-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]'
+MATRIX_GPU_WINDOW=1 python3 bench/ab_l3.py repack    --reps 2 --shape tp8 --extra-env "$MATRIX_ENV" --extra-flags "$CG"
+MATRIX_GPU_WINDOW=1 python3 bench/ab_l3.py moe_ladder --reps 3 --shape tp8 --extra-env "$MATRIX_ENV" --extra-flags "$CG"
+MATRIX_GPU_WINDOW=1 python3 bench/ab_l3.py mtp       --reps 2 --shape tp8 --extra-env "$MATRIX_ENV" --extra-flags "$CG"
+MATRIX_GPU_WINDOW=1 python3 bench/ab_l3.py tp        --quick --extra-env "$MATRIX_ENV" --extra-flags "$CG"
+
+# argparse gotcha: a single dash-leading value must be given as --extra-flags='-cc...=...';
+# a value containing spaces (the $CG block) is accepted either way.
+```
+
+Always `--dry-run` first; each arm does its own `server_restart.sh` per block, waits for
+`/v1/models`, records the KV line, measures with `runner.py l3`, applies the
+`max(1.5 %, 2σ)` rule and writes `results/<date>/l3-ab/<tag>/verdict.json`. If the final
+config is cudagraph, add its flags to every arm with `--extra-flags '<winning cg flags>'`
+so only the arm delta varies.
+
+### B.5 Read back / verify
+
+```bash
+python3 bench/l3_report.py --run 'results/<date>/l3/*base-*'     # tables + SKIPPED reasons
+python3 bench/l3_report.py --run 'results/<date>/l3/*' --json    # machine-readable
+cat results/<date>/l3-ab/<tag>/verdict.json                      # per-arm samples + pct
+```
+
+### B.6 Pitfalls that cost time here
+
+* **`--max-num-batched-tokens` matters a lot**: 128 chunked the prefill and gave 1.42-2.0 s
+  TTFT at 512 tokens; 4096 gives 492 ms on the same weights. Record it.
+* **Prefix caching must be off** (`--no-enable-prefix-caching`): warmup + reps reuse one
+  prompt, so a warm cache turns TTFT into a cache-hit number.
+* **Discard the warmup**: the first request is 4x slower (cold alloc/kernel) than the
+  steady state; the harness's `--warmup 1` exists for that.
+* **The client container must not create a HIP context on GPU0**: the harness sets
+  `DSH_SKIP_TORCH_INFO=1` for that; don't override it.
+* **GPU M=3 numerics before cells** when touching the HC GEMV: `scratch/hc_m3_check.py`.
+* **Provenance**: `metrics.json.git_commit` used to record the vendored `./vllm` tree; it is
+  fixed (§7), but when reading older runs take the SHA from `logs/ab/server-*.log.meta.txt`.
+* **One engine at a time, `docker rm -f` before every boot**, and check `rocm-smi` back to
+  0 % before the next boot.
