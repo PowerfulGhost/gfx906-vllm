@@ -135,3 +135,10 @@ c1 wins stand (GDN out_proj −3.48 ms); prefill wins stand (hc-mmq 2017.1 t/s).
   kernel block 26.24 ms / 270 GB/s); MTP re-measured coherent (c1 S1 74.93 t/s +33.6 %, S2 78.23 +43.5 %,
   c2 +9.7 %, c3–c8 −47…−58 %; p2 collapse VOID = build#2 bug; gate RED D-only range artifact, lead-waived;
   c1/c2-only serving mode, not adopted; KV 466,957).
+
+---
+**Last update: 2026-12-15 07:02 (lead)** — round 4 closed at 06:47; canonical row `tp8moe`
+(17-var env, `.so 66b8fb13`, KV 536,707, gate GREEN; c1 17.915 / c8 51.633 / agg 154.94 /
+prefill 2137.908 / TTFT@512 438.727 / TTFT@4096 1915.892 / S2 1914.15 / P1 66 577.8). Board:
+0 containers / 0 live leases (1 dead lead-baseline), rocm 0 % ×8; all agents stood down.
+Final report `notes/99` (2092 lines) + `notes/40_retro_2.md` (overnight retro + 3 rules).

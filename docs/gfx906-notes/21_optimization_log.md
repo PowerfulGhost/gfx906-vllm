@@ -480,3 +480,13 @@ Provenance: arm2 KV 586,829; arm3 KV 584,612; capture FULL 2/2 -> 4/4; `Using []
 - **HC prefill (moerepack, M=4096) — stays fp16**: down+inject `[4096,10240]×[10240,336]` 2115.7 µs @ 13.3 TF (50 % fp16 roof); up `[4096,320]×[320,10240]` 1383.2 µs @ 19.4 TF (74 % roof); ×96 = **335.9 ms = 13.7 %** of the 2455 ms prefill step. Latent Q8 reroute through `ggml_mul_mat_a8` = 6200 µs/mix → 595 ms = 24.2 % (**1.77× slower**) → no prefill Q8; hc-opt's Q8 work is decode-only unless a fresh dp4a kernel beats 13.3/19.4 TF.
 - **Launch-count / occupancy (kernel-fusion)**: hipOccupancy generic 16 blocks/CU (fill 960), row_tile<4> 16, multivec<1,8> 28 (fill 1680). In-graph M=1: GDN group 2060 rows 12.47 µs/449 GB/s (1030 blk, 1.07 waves); QSA qkv 2048 10.92 µs/510; gdn_qkv 8.64 µs/403. M=8 multivec: GDN group 37.18 µs/151; QSA qkv 35.23/158. **Grouped GDN in-proj qkv+z+b+a vs separate**: M=1 24.71→10.48 µs/layer (×36 = **−0.51 ms/step**), M=8 88.20→34.52 µs/layer (×36 = **−1.93 ms/step**) — the next launch-count lever.
 - Wide MoE tile (32/64-token) **NO-GO** (1.11–1.43× slower than shipped 8-token, bitwise identical; expert chain 601 ms = 24.5 % of prefill at 45–48 % HBM roof; ~65 % of prefill is GDN/PLE/HC/QSA/collectives). Wide Q8 GEMV **NO-GO** (best 324 GB/s < 400; dense read-once @c8: shipped 9.38 → multivec 5.07 → V4 4.78 vs fork 4.60 ms; ≤0.5 ms e2e). Both stay committed default-OFF.
+
+---
+
+**Last update: 2026-12-15 07:02** — this log was last edited at 00:01; the round-2 → round-4
+record (final canonical row `tp8moe`: c1 17.915 / c8 51.633 / agg 154.94 / prefill_4096
+2137.908 / TTFT@512 438.727 / TTFT@4096 1915.892 / S2 1914.15 / P1 66 577.8 / KV 536,707 /
+`.so 66b8fb13` / env 17 vars) is in **`notes/99_FINAL_REPORT.md` §17–§22** + `notes/29` §Q +
+`notes/37` rev 5.24 + `notes/33` §16 + `notes/42` §12; the overnight retrospective (boot
+count 26, velocity, the L1-baseline lesson, 3 executed rule changes) is `notes/40_retro_2.md`.
+Entry-doc rule: every round close-out appends a `Last update` line here (`notes/34` patch 6).
