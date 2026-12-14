@@ -1,12 +1,11 @@
 # 36 — Serving-throughput collapse at concurrency > 1: prefill admission diagnosis & experiment plan
 
-Status: **CPU-side diagnosis complete 2026-12-14 23:10; tooling/provenance frozen 00:05;
-GPU slot pending GO** — 3-boot slot **A → E → B → stop** on the **TP8** layout
-(`notes/44`: TP2xPP4 wedged, TP8 stands; ENGINE chain in `notes/queue_status.md`, boot
-contract + lease in `notes/34_gpu_queue.md`; current build 00:28, `_C.abi3.so
-b4fe2226cb37…`, code `a154805d8d` — QM's GO carries the hash/expiry). Owner: `sched-throughput`. Parent
-goal: the second-largest remaining opportunity after the decode-step cost
-(`notes/29_e2e_matrix.md` §A.2/§A.4).
+Status: **SLOT COMPLETE 2026-12-15 01:52** — 3 boots on TP8, build `b4fe2226cb37…`
+(engine `a154805d8d`): **A base + E sizes-only measured; E WINS and is adopted into the
+canonical config; B (breakable + FULL_AND_PIECEWISE) BOOT-FAILED in graph capture and is
+blocked, not null (FLA GDN host sync)**. Board released 01:53. Owner: `sched-throughput`.
+Parent goal: the second-largest remaining opportunity after the decode-step cost
+(`notes/29_e2e_matrix.md` §A.2/§A.4). Results in §6.5.
 
 Everything below was read from the fork `gfx906-vllm` @ `gfx906-opt` and the frozen
 2026-12-14 measurements; no GPU was used. The mixed-workload driver is
@@ -57,6 +56,22 @@ aggregate), and the whole comparison is re-run after `moerepack`'s prefill kerne
      `[1,2,3,4,5,6,8]` request counts — today decode batches of 3/5/6/7 requests are
      **eager** in any mixed workload. That is an independent, code-free change: **arm E
      isolates it before we attribute anything to piecewise**.
+
+6. **Slot result (2026-12-15, §6.5):** **E wins** — the split decode grid `[1,2,3,4,5,6,8]`
+   (7 exact-size FULL graphs) takes the decode step at churn batch 3 from 34.0→30.6 ms
+   (−9.7 %), b5 54.5→43.4 (−20 %), b6 54.8→45.3 (−17 %), b7 55.2→53.7 (−2.5 %), with
+   b8/b4/b2/b1 unchanged; mixed-2 short ITL p50 54.9→45.7 ms, pure-decode aggregate
+   145.8→174.9 tok/s, run wall 60.4→58.3 s. `chunk_step_ms` and long-burst are unchanged
+   (2579 vs 2587 ms; 171.5 s / 5.97 tok/s) as predicted. **E is adopted into the canonical
+   config**; one line on the missing `7`: add it (`[1..8]`) — b7 only −2.5 % because it
+   still pads to the 8-graph, one extra graph costs ~0.003–0.005 GiB ≈ 0.1 % KV.
+7. **B is blocked, not a null:** breakable PIECEWISE capture dies at 0/13 prefill graphs
+   because `prepare_chunk_indices` in the FLA GDN chunked-prefill path does a host sync
+   (`.tolist()` on `cu_seqlens`, `fla/ops/index.py:29`) — `RuntimeError: Cannot copy
+   between CPU and CUDA tensors during CUDA graph capture...`. Deterministic, independent
+   of the capture grid, not OOM. The prefill-step lever has no config-level option left;
+   `chunk_step_ms` stays ~2.58 s and M8 wall stays 171.5 s / 5.97 tok/s until the FLA host
+   sync is hoisted or prefill kernels in the ~65 % non-GEMM slice get faster.
 
 ---
 
@@ -617,7 +632,120 @@ Decision rules:
 
 ---
 
-## 7. The multiplicative axis: `moerepack`'s prefill kernel (re-run after it lands)
+## 6.5 Slot results — 2026-12-15 01:11–01:52 (A → E → B, TP8, build `b4fe2226cb37…`)
+
+Board: lease `20261215-011123-…-81ca3941`; no other containers. **Provenance (A and E
+identical where required):** `_C.abi3.so` `b4fe2226cb378aaf` (131 199 128 B, 00:27:57),
+`_rocm_C.abi3.so` `3907faadd49c1e41`, `_C_stable_libtorch.abi3.so` `8abb566cf6c367cb`;
+engine code `a154805d8d`; env_delta = two-flag adopted base; flags = shipped TP8; resolved
+`mode=NONE / FULL_AND_PIECEWISE` not reachable (B), A/E `FULL_DECODE_ONLY`; `Model loading
+20.31 GiB`, no offload, AR `[]`; A `FULL:2/2 + 4/4`, E `FULL:2/2 + 7/7`; CUDAGraph memory
+0.06 → 0.07 GiB; **KV 587,273 (A) / 585,499 (E)**, −0.30 % explained by the 3 extra
+graphs (KV is boot-to-boot unstable: 584,612 / 586,829 / 587,273 observed on the same
+base; recorded, not a failure). Loads: A warm 54.4 s (prewarm 18 s), E warm ~50 s (prewarm
+131 s after A's clean shutdown dropped the 6-shard cache).
+
+### 6.5.1 Arm A vs arm E (headline metrics; `bench/m36_report.py`)
+
+| metric | A base | E sizes-only | E vs A |
+|---|---:|---:|---:|
+| **`chunk_step_ms`** mixed-2 (rep0/rep1) | 2459.8 / 2457.4 | 2578.0 / 2579.7 | ≈ 0 (noise, expected: prefill steps are eager) |
+| `chunk_step_ms` long-burst | 2575.2 | 2578.3 | ≈ 0 |
+| `chunk_step_ms` mixed-1 | 2455.5 | 2588.7 | ≈ 0 |
+| S3 TTFT (32 k single-stream prefill) | 20 452.8 ms | 20 524.4 ms | ≈ 0 |
+| **churn b3** | 33.9–34.0 ms | **30.6 ms** | **−9.7 %** |
+| **churn b5** | 54.4–54.5 ms | **43.1–43.6 ms** | **−20 %** |
+| **churn b6** | 54.5–54.8 ms | **45.1–45.5 ms** | **−17 %** |
+| churn b7 | 55.2–55.5 ms | 53.6–53.9 ms | −2.5 % (still padded to the 8-graph) |
+| churn b8 / b4 / b2 / b1 | 55.5–55.6 / 34.4–34.5 / 27.9–28.1 / 21.5–21.8 | 55.7–55.9 / 34.0 / 27.6–27.8 / 21.2 | unchanged |
+| mixed-2 short contended ITL p50 / p99 / max | 54.8–54.9 / 2620–2623 / 2622–3213 ms | **45.7–45.8** / 2618–2620 / 2621–2639 ms | p50 **−17 %**, p99 unchanged (chunk) |
+| mixed-2 slow (>200 ms) fraction / total | 6.3–6.4 % / 249–253 s | 6.5–6.6 % / 249 s | same chunk-cadence stalls |
+| mixed-2 long TTFT | 23.8 / 42.2 s | 23.1 / 41.5 s | serialized prefills unchanged |
+| mixed-2 pure-decode aggregate / run_agg | 145.8 tok/s / 33.5–33.9 | **174.9 tok/s** / 35.0–35.1 | pure **+20 %**, run **+4–5 %** |
+| mixed-2 window_agg | 28.9 | 28.1–28.4 | **artefact** (see below) |
+| mixed-1 short p50 / pure | 55.1 / 127.2 | 45.7 / 153.1 | −17 % / +20 % |
+| long-burst wall / wall agg | 171.51 s / 5.97 | 171.51 s / 5.97 | identical (prefill-bound) |
+| long-burst pure decode / ladder | 58.4 ms / 137.1 t/s; 8.02× | 58.4 ms / 137.0 t/s; 8.03× | unchanged (batch 8) |
+| chat-burst pure decode | 55.6 ms / 143.8 t/s | 55.9 ms / 143.2 t/s | unchanged (batch 8) |
+
+**Verdict E WIN** (`bench/m36_report.py`: "A→E churn b3 10.0 % b5 20.4 % b6 17.0 % |
+p99 0.0 % → E WIN"). Mechanism exactly as predicted in §4: only batches 3 and 5/6/7 sat on
+a padded graph; 5/6 paid the 8-row graph and dropped ~10 ms with exact graphs. Lead adopted
+the split decode grid into the canonical config 01:44.
+
+**window_agg artefact (read this before comparing mixed cells):** with the corrected
+topology the window opens at +5 s; E's faster pre-burst decode delivers ~130 more short
+tokens *before* +5 s, so fewer fall inside the window even though E finishes sooner
+(run wall 58.3–58.5 s vs 60.4–61.1 s). For the mixed wall comparison use **run_agg**
+(35.0 vs 33.5) or run wall; `window_agg` remains meaningful only when A and E finish the
+same number of pre-window tokens.
+
+**Corrected mixed topology (arm-A finding; old cells superseded):** the first A mixed run
+used 8 short + 2 long = 10 requests > `max_num_seqs=8`, so the long requests queued behind
+a full RUNNING batch (long TTFT 35–54 s = ~16 s slot wait + serialized prefill) and the
+shorts mostly finished before the long prefills began — they saw only 0.6 % stalled
+intervals. Corrected cells: **6 short × 320 out + N long** = 8 = `max_num_seqs`; longs
+admitted at t = 5 s and the 6 shorts are still decoding through the ~40 s serialized
+prefill (6.3–6.5 % of their intervals stall at ~2.58 s, 249 s total). The 10-stream
+`results/mixed/m36-A/*` records are excluded by `m36_report.py` (`MIXED_DECODE = 6`).
+
+### 6.5.2 Arm B — BOOT FAILED in capture; blocked by FLA GDN host sync
+
+B reached `Model loading` → `Breakable CUDA graph enabled` (`breakable_cudagraph.py:302`)
+→ `Capturing CUDA graphs (PIECEWISE): 0/13` and died 2 min 13 s in (01:44:13; container
+exited 1, engine core init failed). Worker traceback: `breakable_cudagraph.py:398 _capture`
+→ `qwen4_exp/amd/model.py:331 linear_attn` → `gdn_linear_attn.py:1128
+_forward_chunk_prefill_gfx906` → `fla/ops/chunk.py:212 chunk_gated_delta_rule_fwd` →
+`fla/ops/cumsum.py:210 chunk_local_cumsum_scalar` → **`fla/ops/index.py:29
+prepare_chunk_indices`: `triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()`** →
+`RuntimeError: Cannot copy between CPU and CUDA tensors during CUDA graph capture unless
+the CPU tensor is pinned.` A `.tolist()` of a GPU tensor is a host sync of a dynamic
+per-batch quantity; the GDN chunked-prefill path is the gfx906 default
+(`models/qwen4_exp/amd/model.py:233`, `envs.VLLM_QWEN4EXP_GDN_CHUNK_PREFILL`, default
+True, `envs.py:183`), so **every** prefill-bearing batch hits it regardless of token count
+or capture grid. Not OOM (only 0.07 GiB captured), deterministic, no retry — a coarser
+grid cannot help. Details/evidence: `logs/m36/B/failure.md`, `logs/ab/m36-B-breakable-8100.log`.
+The only config escape is `VLLM_QWEN4EXP_GDN_CHUNK_PREFILL=0` (recurrent GDN prefill) —
+that changes the prefill algorithm/perf and is not a fair test of piecewise. **B is a
+documented dead end until the FLA chunk-index host sync is hoisted out of the captured
+region (code change).** `chunk_step_ms` stays ~2.58 s; M8-analogue wall stays 171.5 s /
+5.97 tok/s.
+
+### 6.5.3 The missing `7` in the decode grid — answer recorded
+
+`decode_cudagraph_capture_grid(8)` (`vllm/config/compilation.py`) is "every count up to 6,
+then a step of the largest power of two not above 0.65·n^(2/3) (2 from 8…)": for
+max_requests=8 that is `[1,2,3,4,5,6,8]`. **7 is skipped by the grid heuristic, not by
+memory or capture budget.** Adding it is trivial and free within noise:
+`-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]` (explicit list, never mixed
+with the legacy `cudagraph_capture_sizes`). Cost: E's 7 graphs cost 0.07 GiB vs A's 4 at
+0.06 GiB → ~+3.4 MB per graph, so one 7-request graph ≈ **+0.003–0.005 GiB (~0.1 % KV,
+~600–1000 tokens of 585 k)**. Expected gain: E measured b6 45.1–45.5 ms and b5 43.1–43.6 ms
+with exact graphs, while b7 is still 53.6–53.9 ms on the 8-graph → a 7-graph should land
+at **~46–48 ms, −11 to −14 % at b7**. Recommended for the final matrix (`[1..8]`) with a
+`churn` re-check to confirm b7; no extra boot was spent in this slot.
+
+### 6.5.4 What the slot closes and what it leaves open
+
+* **Closed:** decode-batch padding was real and is fixed by config (E, adopted, code-free);
+  graph **coverage** was a genuine serving win on any workload whose RUNNING batch is
+  3/5/6/7 (mixed-6, churn, finishing cohorts). The `chunk_step_ms` prefill-step lever has
+  no config-level option: piecewise capture is blocked by the FLA host sync (B), and the
+  MoE wide-tile prefill kernel is NO-GO (moerepack, §7). M8 wall remains 95–97 % prefill
+  work: 171.5 s / 5.97 tok/s, with 163.2 s of that the 64 chunk steps.
+* **Not run (no GO; B was the gate):** policy arms C (`lpt1024`) and F (`interval2`) and
+  their interactions D/G. Their predictions stand (§3); E is orthogonal to them (E touches
+  decode graphs, C/F touch admission cadence). If a policy follow-up slot ever runs, its
+  baseline is the E-adopted config, and its headline is mixed-2 short p99/p90 + ladder with
+  `chunk_step_ms` as the unchanged control.
+* **Open for a code change:** hoist/eliminate the `prepare_chunk_indices` host sync in the
+  GDN chunked-prefill path (static chunk indices per captured token shape, or register a
+  break point at the GDN op like attention ops), then re-run arm B on the same protocol.
+  Prefill work decomposition (`notes/33`): expert chain 601 ms = 24.5 % of the 2455 ms
+  step at 45–48 % HBM roof, dense ~10 %, ~65 % GDN/PLE/HC/QSA/collectives — the 65 % is
+  where any future prefill-step reduction has to come from.
+
+## 7. The prefill-kernel axis: `moerepack` wide-tile NO-GO and the 65 % non-GEMM remainder
 
 The prefill-work bound in §3 says the only way to raise the long-burst wall aggregate is
 to make the 4096-token prefill step cheaper. The planned multiplicative axis (a wide
