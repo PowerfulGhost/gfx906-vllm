@@ -1,8 +1,11 @@
 # 36 — Serving-throughput collapse at concurrency > 1: prefill admission diagnosis & experiment plan
 
-Status: **CPU-side diagnosis complete 2026-12-14 23:10**, GPU arms pending (ENGINE
-slot #6, `notes/queue_status.md`; boot contract + lease in `notes/34_gpu_queue.md`). Owner: `sched-throughput`. Parent goal: the second-largest
-remaining opportunity after the decode-step cost (`notes/29_e2e_matrix.md` §A.2/§A.4).
+Status: **CPU-side diagnosis complete 2026-12-14 23:10; tooling/provenance frozen 00:05;
+GPU slot pending GO** — 3-boot slot **A → E → B → stop** (ENGINE chain in
+`notes/queue_status.md`, boot contract + lease in `notes/34_gpu_queue.md`; build frozen
+23:41:22, `c81c19213c`, `_C.abi3.so 7d9d98feac9d…`). Owner: `sched-throughput`. Parent
+goal: the second-largest remaining opportunity after the decode-step cost
+(`notes/29_e2e_matrix.md` §A.2/§A.4).
 
 Everything below was read from the fork `gfx906-vllm` @ `gfx906-opt` and the frozen
 2026-12-14 measurements; no GPU was used. The mixed-workload driver is
@@ -62,13 +65,28 @@ Source: `results/2026-12-14/l3/<run>/requests.jsonl` rep 0 (`final` arm, shipped
 TP8×PP1, chunk 4096, max_num_seqs 8, cudagraph FULL_DECODE_ONLY, prefix cache off).
 
 **These cells are pre-decode-fix history.** The current tree carries `15199cfa` ("widen
-the small-row MMVQ band to the decode graph width": 8-stream step 128 → **57 ms**,
-`notes/52970c9e70`), `2e7b285`/`7931337` (HC >4-row decode), plus opt-in default-OFF
-`d45376ad` (wide GEMV) and `4a2a5b8f`/`da501167` (HC Q8). So the decode engine is now
-faster than the 131 ms / 61.1 tok/s in the table, and `reval2` is re-measuring M2/M4/M8 on
-the current tree. **Arm A's own numbers on the current tree are the reference for every
-comparison**; the frozen values here are only the historical evidence for the admission
-mechanism (ladder, 2.5 s stalls, stall counts), which is independent of decode speed.
+the small-row MMVQ band to the decode graph width"), `2e7b285`/`7931337` (HC >4-row
+decode), and the adopted `VLLM_GFX906_Q8_MULTIVEC=1` (notes/31 §9.7), so the decode
+engine is now faster than the 131 ms / 61.1 tok/s in the table. `reval2` re-measured on
+the old binary (`a7bd9ce491`, `_C.abi3.so 4b3cb104`):
+
+* **M8: wall 172.18 s, wall agg 5.95 tok/s**, TPOT mean 600.6 ms; **M4: 356.55 s, 2.87
+  tok/s**; M2 180.73 s, 2.83 tok/s; P1 TTFT 85.75 s; S1 492.8 ms; S2 2456.6 ms; S3
+  20 461 ms; S4 85 616 ms.
+* **Decode ladder (S1, concurrency probe):** c1 22.0 ms; `Q8_MULTIVEC=1` gives c5 55.5,
+  c6 56.2, **c8 57.1 ms → 140.1 tok/s** (pre-multivec: c5 57.8, c6 58.4, c8 60.0).
+* **Live proof that the wall is prefill-bound:** the same M8 cell with the faster decode
+  path (`reval2mv`, pure step 63.0 → 59.7 ms, +5.4 % pure aggregate) moved the wall
+  aggregate only **5.86 → 5.95 tok/s (+1.5 %)** — TTFT and prefill work are identical.
+* **The c5/c6/c8 plateau is the padding signature:** 55.5 / 56.2 / 57.1 ms are within
+  3 % of each other because the legacy `[1,2,4,8]` capture grid runs a 5- or 6-request
+  batch through the **8-request graph** (8 padded rows; notes/31 §9.7 and its §9.2:
+  "8 padded rows even for 5 real requests … that is why 5, 6, 7 all equal 8"). That is
+  the inefficiency arm E removes.
+
+**Arm A's own numbers on the booted tree are the reference for every comparison**; the
+frozen values here are only the historical evidence for the admission mechanism (ladder,
+2.5 s stalls, stall counts), which is independent of decode speed.
 
 | run | wall | per-stream TTFT ladder (s) | stalls >200 ms per stream | steady ITL | pure agg |
 |---|---:|---|---:|---:|---:|
@@ -176,15 +194,16 @@ S2 single-stream 4096-token TTFT 2455 ms gives 1668 t/s, S1 512 tokens 494 ms gi
 1037 t/s ⇒ fixed per-step cost ≈ 0.21 s + tokens/1830 t/s — which is why *smaller* chunks
 lose prefill throughput and why `threshold=512` is a bad choice on M4).
 
-| cell | prefill work | frozen wall (pre-decode-fix) | floor if decode fully overlaps | scheduler headroom |
+| cell | prefill work | wall (reval2, old binary) | floor if decode fully overlaps | scheduler headroom |
 |---|---:|---:|---:|---:|
-| M8 (8×32 768, 128 out) | 262 144 tok / 1606 t/s = **163.2 s** | 178.6 s | ≈ 163.2 + ~7 s tail (128 × 57 ms, current decode) | frozen 5.73 → **≤ 6.0 tok/s**; on current tree the wall is ~170–175 s ⇒ **2–4 %** |
-| M4 (4×131 072, 256 out) | 524 288 / 1524 t/s = **344.0 s** (depth-limited: 131 k prefill is 1524 t/s) | 357.8 s | ≈ 344 + ~10 s tail | frozen 2.855 → **≤ 2.90 tok/s (+1.2 %)** |
+| M8 (8×32 768, 128 out) | 262 144 tok / 1606 t/s = **163.2 s** | 172.18 s (5.95 tok/s) | ≈ 163.2 + ~7 s tail (128 × 57 ms) = 170.5 s | 1024/170.5 = 6.00 → **+0.9 %**; even 5 % faster prefill steps buy ~+4.7 % wall |
+| M4 (4×131 072, 256 out) | 524 288 / 1524 t/s = **344.0 s** (depth-limited: 131 k prefill is 1524 t/s) | 356.55 s (2.87 tok/s) | ≈ 344 + ~10 s tail = 354 s | 1024/354 = 2.89 → **+0.8 %** |
 
-**Wall aggregate in the long-burst cells is ~96–98 % unavoidable prefill work**, and with
-the current faster decode the prefill share only rises (the decode tail shrinks toward
-7–10 s while the prefill work is unchanged). No scheduler policy can move it much. Only
-cheaper prefill can (§4, §7).
+**Wall aggregate in the long-burst cells is ~95–97 % unavoidable prefill work**, and the
+current faster decode pushes the share higher (measured: the +5.4 % pure-decode gain of
+`Q8_MULTIVEC=1` moved M8 wall only +1.5 %, 5.86 → 5.95 tok/s). No scheduler policy can
+move it; only cheaper prefill steps can — 5 % off the chunk step gives ~+4.7 % M8 wall,
+10 % gives ~+9.5 %.
 
 Model predictions for the arms (event-driven step model calibrated on the numbers above:
 `t_step(T) = 0.21 + T/1786` s, pure-decode step 0.131 s; no depth-dependence, no graph
@@ -251,7 +270,12 @@ Reading of the table (this is the experiment's hypothesis):
   5/6/7 to the 8-request graph, paying the wider graph's compute for padded rows (and,
   on the current tree, the >4-row HC/MMVQ path). Arm E captures exact-size graphs for
   3 and 5/6/7, so it is expected to lower the decode step **at batches 3, 5, 6, 7 only**,
-  leaving b8/b4/b2/b1 unchanged. That is why the driver has a `churn` scenario (§5):
+  leaving b8/b4/b2/b1 unchanged. Measured size of the waste (current tree, MULTIVEC on):
+  c5 55.5 / c6 56.2 / c8 57.1 ms are a plateau because 5 and 6 run the 8-row graph; the
+  ≤4-row band is 22.0 (c1) / 28.7 (c2) / 34.4 ms (c4). So the expected E signature is
+  **b3 ≈ −8 %** (34.4 → ~31.5), **b5 ≈ −3 %** (55.5 → ~52–54), b6/b7 ≈ −1–2 %, and
+  b8/b4/b2/b1 unchanged; the A→E rule in §6 is calibrated on that (b3 ≥ 4 % or b5 ≥ 3 %
+  or p99 ≥ 3 %). That is why the driver has a `churn` scenario (§5):
   streams with outputs 32,64,…,256 make the active batch sweep 8→1 and report
   `itl_by_batch`. Code-free; the arm that must be priced *before* attributing anything
   to piecewise — and note it **cannot** change `chunk_step_ms` (mixed steps are eager
@@ -331,11 +355,17 @@ follow-up slot is worth it for **D = B+C** (then C, F); if B is null too, the wh
 scheduler line is closed with 3 boots. C, F, G remain pre-registered below so the
 follow-up slot needs no re-design.
 
-**The `.so` is rebuilt in the upcoming burst** (combined HC + wide-GEMV build): all arms
-must run *after* that build and share its binary hash. `quartermaster` announces the build
-SHA/mtime before my first boot; `m36_provenance.py` records `_C.abi3.so` sha256/size/mtime
-and code commit for every arm and the report FAILs the provenance row if they differ from
-arm A. If the rebuilt hash is not the announced one, the arm is relabelled, not compared.
+**Build frozen for this slot** (23:41:22, `c81c19213c`, combined HC + wide-GEMV build;
+`notes/queue_status.md`): `_C.abi3.so` sha256 `7d9d98feac9d…`, 131 129 968 B, mtime
+23:41:22; `_rocm_C.abi3.so` `e56579e814b8…`; `_C_stable_libtorch.abi3.so` `4d59d2182498…`.
+All arms must run on this build and share its hash; `m36_arm.sh boot` accepts
+`M36_EXPECT_SO_SHA=7d9d98feac9d` and `m36_provenance.py` FAILs the arm if `_C.abi3.so`
+does not match. Every arm's provenance records the three binary hashes + sizes + mtimes,
+the tree code commit, the 3 boot lines and the resolved capture grids; the report FAILs
+the provenance row if they differ from arm A. **Base env for all arms is the adopted
+shipped env** (`notes/38` line 134; `notes/31` §9.7): the 23:10 `BASE_ENV` **plus
+`VLLM_GFX906_Q8_MULTIVEC=1`** — `m36_arm.sh` now carries it; the only env delta per arm
+is B/D's `VLLM_USE_BREAKABLE_CUDAGRAPH=1`.
 
 All arms use the shipped model/config except the stated delta. Boot with
 `bench/server_restart.sh` on port 8100 (writes startup log + KV/all-reduce witness).
@@ -402,10 +432,12 @@ fix and the prefill-share re-ranking):**
 * **A → E (`churn` coverage rule):** arm E only touches FULL *decode* capture grids, so by
   construction it **cannot** change `chunk_step_ms` (mixed/prefill steps are eager under
   FULL_DECODE_ONLY). Its real signal is `churn` `itl_by_batch` at the padded sizes
-  **b5/b6/b7/b3** plus the decode ITL p90/p99. If churn b6, b5 and mixed-2 p99 are each
-  within 3 % of A, E is null — exact-size decode graphs buy nothing. **E null does not
-  stop the slot**: B still runs, because piecewise attacks the prefill/mixed step and is
-  the one arm with real upside.
+  **b3/b5/b6/b7** plus the decode ITL p90/p99. Calibrated expectation from the measured
+  plateau (c5 55.5 / c6 56.2 / c8 57.1 ms; ≤4-row band c1 22.0 / c2 28.7 / c4 34.4 ms):
+  b3 ≈ −8 %, b5 ≈ −3 %, b6/b7 ≈ −1–2 %, b8/b4/b2/b1 unchanged. **E WIN** iff b3 ≥ 4 % or
+  b5 ≥ 3 % or mixed-2 p99 ≥ 3 %; otherwise E is null — exact-size decode graphs buy
+  little. **E null does not stop the slot**: B still runs, because piecewise attacks the
+  prefill/mixed step and is the one arm with real upside.
 * **A → B (piecewise rule / the whole scheduler line):** if B's `chunk_step_ms` (mixed-2
   and long-burst), S3 TTFT and long-burst wall aggregate are all within 3 % of A, then
   neither graph coverage (E) nor piecewise (B) buys anything → **the scheduler line is
@@ -562,35 +594,34 @@ Decision rules:
 ## 7. The multiplicative axis: `moerepack`'s prefill kernel (re-run after it lands)
 
 The prefill-work bound in §3 says the only way to raise the long-burst wall aggregate is
-to make the 4096-token prefill step cheaper. `moerepack` has found a wide-token-tile MoE
-prefill GEMM that is compiled in `_C` and gated off, with a potential 2×+ on expert
-prefill. That is a separate, multiplicative axis:
+to make the 4096-token prefill step cheaper. The planned multiplicative axis (a wide
+MoE prefill tile, `VLLM_GFX906_MOE_PREFILL_TOKEN_TILE`) was **measured and is NO-GO**
+(engine-free burst 23:34–23:46, `notes/33`, `notes/queue_status.md` §4): the 32/64-token
+tile is **1.11–1.43× slower** than the shipped 8-token tile at every M (bitwise identical
+outputs), so its e2e boot was cancelled and the planned 2×2 will not run.
 
-```
-long-burst wall ≈ 8·32768 / (prefill_tokens_per_s(kernel)) + decode tail
-```
-With expert GEMM ~60 % of the prefill step and a 2× faster expert path, the step goes
-2.55 s → ~1.8 s (−30 %), M8 wall 178.6 → ~127 s ⇒ **≈ 8.0 tok/s (+40 %)**; M4
-357.8 → ~250 s ⇒ ~4.1 tok/s (+43 %). The policy arms do not change this; they change the
-ITL/ladder around it. The clean experiment after the kernel lands is a 2×2: best policy
-arm × prefill-kernel on/off, measured with the same protocol in §6 (the kernel's effect
-appears in `chunk_step_ms` and `S3 TTFT` exactly like B's). The policy comparison in this
-note is therefore the *first* axis; the final report should carry both numbers together
-and never attribute a kernel gain to a policy or vice versa.
+What the probe *did* give us is the prefill-step decomposition at M=4096/TP8:
+**expert chain 601 ms = 24.5 % of the 2455 ms step (at 45–48 % of HBM roof), dense GEMM
+~10 %, fills 0.6 %, and ~65 % is GDN / PLE / HC / QSA / collectives.** That is an
+important negative for the scheduler line: the 2.5 s chunk step is **not** expert-GEMM
+bound, so "make prefill 2× faster with a better expert kernel" was never available; the
+large remaining share is a mixed bag of non-GEMM work (attention/QSA, GDN, PLE, HC,
+all-reduce) plus per-step host/launch overhead, and a prefill-speed win would need a
+component-level attack on the 65 %, not on MoE. B (breakable PIECEWISE graphs) is now the
+only remaining candidate in this slot that can reduce the chunk step at all, because it
+targets the host-launch slice inside that 65 % (profile-decode graphbench: graph launch
+8.9–11.0 µs, host submit ~6.7 µs, replay linear 1 node → 11.8 µs, 4096 nodes → 5.18 ms).
+If B is null, the prefill-step lever moves to kernel work in GDN/PLE/HC/QSA/collectives —
+not to scheduling, and not to MoE tiles.
 
-**2×2 record structure (prepared before the GPU slot so it is cheap later):** the
-policy axis is `results/mixed/m36-<arm>/…` + `logs/m36/<arm>/provenance.json`; the kernel
-axis re-uses the same two scripts with (a) the engine booted from moerepack's patched
-worktree (`scratch/wt-moerepack`) — provenance records `code_commit`/`code_tree_sha` so
-the two trees cannot be confused — and (b) the env delta
-`VLLM_GFX906_MOE_PREFILL_TOKEN_TILE=32` added to `BASE_ENV`, results under
-`results/mixed/m36-<arm>-tile32/`, tag `m36-<arm>-tile32`. Only long-prefill workloads
-(`long-burst`, `mixed`, S3) are run in the kernel-on half (its 32-token tile pads 512-token
-prompts and may lose TTFT@512); the S1/`chat-burst` cell is recorded as the documented
-trade-off. The expected interaction is multiplicative on `chunk_step_ms`:
-`new_chunk = old_chunk / kernel_gain`, and every ITL/wall number follows from it.
+Record structure if a prefill-kernel win lands later: the policy axis is
+`results/mixed/m36-<arm>/…` + `logs/m36/<arm>/provenance.json`; a kernel-axis boot reuses
+the same scripts with the env delta added and results under
+`results/mixed/m36-<arm>-<kerneltag>/`, with provenance's code commit + `_C.abi3.so` hash
+distinguishing the builds (so the two axes can never be confused). The expected interaction
+is multiplicative on `chunk_step_ms`: `new_chunk = old_chunk / kernel_gain`.
 
-Coordination with `moerepack` (updated 23:25, its answer):
+Coordination with `moerepack` (23:25; its probe verdict 23:46 is NO-GO, see above):
 
 * **Enable mechanism (final, no build):** Python dispatch gate
   **`VLLM_GFX906_MOE_PREFILL_TOKEN_TILE`**, values `32` or `64`, **default 0 = OFF**
