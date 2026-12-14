@@ -21,10 +21,13 @@ Evidence base:
 * notes/26 (§10), notes/30, notes/34, notes/38, notes/99 §14 (the PyNccl history: it is
   disabled by default for a measured reason and is **not** revived here).
 
-**Status of the lever:** the 96→48 concat is dead (§3); the ledger correction (§4)
-stands; the push-8 change is built, default-OFF, and its **L1 timing and e2e were not
-obtained tonight** (§7/§8: invalid harness and a cold-cache boot abort). No AR kernel
-was launched in-engine; the change must not be read as validated *or* as refuted.
+**Status of the lever:** the 96→48 concat is dead (§3); the ledger correction (§4,
+trace-adjusted) stands; the push-8 change is built, default-OFF, and its **L1 timing and
+e2e were not obtained tonight** (§7/§8: invalid harness; two env-ON boots, neither
+reached a forward pass). No AR kernel was launched in-engine; the change must not be
+read as validated *or* as refuted — but the e2e is **not viable as-is**: enabling the
+flag slows the host weight-load phase ~6× even on a warm page cache (§8), and that
+interaction is unexplained.
 
 ---
 
@@ -79,7 +82,7 @@ was launched in-engine; the change must not be read as validated *or* as refuted
    rank's tmp slot, rank-order fp32-accumulate + one fp16 rounding, no peer data reads,
    no graph-buffer IPC. **§5 is the design; §6 the numeric bound.**
 6. **Outcome of the measurement attempts: neither the push-8 per-call timing nor the
-   e2e was obtained; the change stays default-OFF.**
+   e2e was obtained; the change stays default-OFF and the e2e is not viable as-is.**
    * **L1 timing is INVALID** (§7): in a standalone spawned process `import vllm…`
      degrades the RCCL group 10–10,000× (5 KB AR: 87.5 µs before → 1.48 s after;
      push-8 242–247 ms), independent of the flag and of import order. The 23:55 RCCL
@@ -88,14 +91,21 @@ was launched in-engine; the change must not be read as validated *or* as refuted
      fp32-accumulate reference (`torch.equal`), all 8 ranks are bit-identical, and it
      differs from RCCL by ≤1 fp16 ULP (1322/2560 elems @5 KB; `max|push−ref|` 3.39e-3,
      `max|push−RCCL|` 7.81e-3).
-   * **E2E is NOT MEASURED** (§8): the env-ON boot engaged the custom path at init
-     (`push-based one-shot on 8 PCIe ranks` 00:54:30, `Using ['CUSTOM']` for `tp:0`)
-     but never reached the forward pass: weight loading was **disk-bound on a cold
-     page cache** (PLE host phase 173 s vs 31 s warm; 30 % of weights in 7 min vs
-     119 s warm) and was aborted at 01:03. `VLLM_GFX906_UNMAP_CHECKPOINT=1` drops the
-     175 GB checkpoint from page cache at the end of every clean boot, and the
-     preceding `kfusion-gdn` boot had just done so. **No AR kernel ran in-engine; this
-     is not evidence of an AR defect.** A retry needs a pre-warmed checkpoint (§8.4).
+   * **E2E is NOT MEASURED** (§8): two env-ON boots, neither reached a forward pass —
+     **no AR kernel ran in-engine; this is not evidence about the AR kernel itself.**
+     The first (00:53–01:03) was aborted in a cold-cache load. The second (02:16–02:21)
+     ran on a **verified warm page cache** (`Cached` 196–197 GB throughout; prewarm
+     131 s immediately before) and still did not load: the first load phase took
+     178–185 s vs **30–31 s** in the three warm flag-OFF boots in the same window
+     (`kfusion-gdn`, `pdprof`, and `hc-mmq` on the same HEAD/split grid, whose full
+     load took 54–78 s); at the 5-min health cut 1812/6224 warnings, 0/8
+     `Model loading took`, no capture, no KV. **The earlier "cold cache, not the AR
+     flag" attribution is retracted**: cold cache and the flag both slow the load, and
+     the flag's slowdown persists on a warm cache. The mechanism is unidentified
+     (the only in-engine delta before load is `CustomAllreduce.__init__`: 8/16 MB
+     buffers + 8 IPC opens, no threads, no kernels); the e2e needs that interaction
+     diagnosed before another boot is worth a slot. No retry tonight; AR is the lowest
+     priority lever (notes/37 §7).
 
 ---
 
@@ -113,8 +123,10 @@ GPU use was coordinated through `quartermaster` and the `notes/34` lanes: one 8-
 PROBE window for the in-graph RCCL L1 (23:54–23:56, after `profile-decode`'s sweep —
 **valid**, §4), one engine-free build window (combined with `hc-opt`'s dp4a build and
 `kernel-fusion`'s GDN grouped kernels), two 8-GPU PROBE attempts at the push-8 L1
-(00:32–00:46 — **invalid harness**, §7), and one env-ON ENGINE boot attempt
-(00:53–01:03 — **aborted on a cold-cache load**, §8). No PyNccl work of any kind.
+(00:32–00:46 — **invalid harness**, §7), and two env-ON ENGINE boot attempts
+(00:53–01:03 aborted in a cold-cache load; 02:16–02:21 aborted on a **warm** cache
+because the flag itself slows the host weight load — both **NOT MEASURED**, §8). No
+PyNccl work of any kind.
 
 ---
 
@@ -481,68 +493,120 @@ go/no-go was in-graph c1 per-AR ≤ 25 µs with no rank divergence; **not measur
 
 ---
 
-## 8. E2E — `VLLM_GFX906_CUSTOM_AR_PUSH=1` boot: NOT MEASURED (aborted; cold cache)
+## 8. E2E — two env-ON boots: NOT MEASURED; the flag slows the host weight load
 
-### 8.1 What was run
+**Verdict: e2e NOT MEASURED; the boot is not viable inside the 5-min health budget; AR
+stays default-OFF; no retry tonight.** Two env-ON boots were attempted (00:52–01:03,
+02:16–02:21). Neither reached a forward pass, so **no AR kernel ever ran in-engine**.
+The second boot — on a verified warm page cache — **retracted the earlier
+"cold cache, not the AR flag" attribution**: with `VLLM_GFX906_CUSTOM_AR_PUSH=1` the
+host weight-load phase runs ~6× slower even when the 175 GiB checkpoint is in page
+cache. Cold cache and the flag both slow the load. The mechanism is unidentified.
 
-One env-ON boot: label `arfuse-push`, port 8100, shipped env + `Q8_MULTIVEC=1` +
-`VLLM_GFX906_CUSTOM_AR_PUSH=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (the adopted
-two-flag base). A first attempt at 00:52:13 without the GDN flag was killed at 00:53:20
-and relaunched at 00:53:41 with both flags; same binary `b4fe2226cb37…`, HEAD
-`a154805d8d`, so the intended delta vs the `kfusion-gdn` row is exactly the push flag.
-No row was produced.
+### 8.1 Retry #2 — warm cache (02:16–02:21), the decisive boot
 
-### 8.2 What the log shows
+Setup (verified in the boot witness + log):
+* prewarm `cat` of the six shards 02:13:45–02:15:56 (131 s; `Cached` 21.3 → **196.3 GB**);
+  `Cached` stayed **196–197 GB** through the load (02:18:32: 197.0; 02:22:46: 196.3) —
+  the checkpoint was in page cache, not read from disk;
+* tree clean at HEAD **`9cad80af02`** = prefill-attn `qsa.py`+test (default-OFF) →
+  hc-opt `319ea3b612` `hyperconnection.py` (default-OFF) → FLA `226718843d` (restored) →
+  docs; `git diff a154805d8d..HEAD -- csrc` = **empty**; `_C.abi3.so` `b4fe2226cb37`
+  (unchanged); flags = canonical split grid
+  `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`, so the req-1 and
+  req-8 graphs are the same as `kfusion-gdn`'s (the split grid only adds graphs 3–7);
+* env = the two-flag shipped base (`VLLM_GFX906_Q8_MULTIVEC=1;`
+  `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`) + `VLLM_GFX906_CUSTOM_AR_PUSH=1`; label
+  `arfuse-push`, :8100, TP8; lease `20261215-021606-…-a6c19ab3` (released by QM at cut);
+* custom path **engaged at init**: `push-based one-shot on 8 PCIe ranks` 02:17:02 and
+  `Using ['CUSTOM'] all-reduce backends … 'tp:0'` 02:17:03 — before load starts at
+  02:17:06.
 
-* **custom path engaged at init**, 00:54:30–31:
-  `Custom allreduce: push-based one-shot on 8 PCIe ranks (VLLM_GFX906_CUSTOM_AR_PUSH=1).`
-  and `Using ['CUSTOM'] all-reduce backends (in dispatch order) for group 'tp:0' …`.
-* then **weight loading ran disk-bound**: `Loading model from scratch` 00:54:32; PLE
-  host-table lock deferred at **00:57:25** (173 s later; 31 s in both `kfusion-gdn` and
-  `pdprof`); "Attempted to load weight" rate **4.4/s** (1,866 in ~7 min) vs **52/s** in
-  `kfusion-gdn` (6,224 in 119 s); all 8 workers ~200 % CPU; no `Model loading took`,
-  no capture, no KV line, no request. QM aborted at 01:03 with the lease expiring.
-* **No push kernel was launched in-engine** (the first forward pass never ran). The
-  next boot (`pdprof`, flag OFF) was warm again — PLE 31 s, TP7 load 51.6 s — because
-  the aborted boot was killed **before** `release_gguf_checkpoint_mappings()`.
+Log timeline (local time; "first/last `Model loading took`" = first/last of the 8
+workers; the PLE deferral is the end of the first weight pass):
 
-### 8.3 Why: `UNMAP_CHECKPOINT` drops the checkpoint at the end of every clean boot
+| boot | flag | cache | load start → PLE deferral (`deferring 6.33 GiB`) | first `Model loading took` | last `Model loading took` |
+|---|---|---:|---:|---:|---:|
+| `kfusion-gdn` | OFF | partly warm | 00:47:36 → 00:48:07 = **31 s** | 75 s | 164 s |
+| `pdprof` | OFF | warm | 01:03:11 → 01:03:41 = **31 s** | 51 s | 130 s |
+| `hc-mmq` (same HEAD, same split grid, same window) | OFF | warm | 02:23:18 → 02:23:48 = **30 s** | **54 s** | **78 s** |
+| **`arfuse-push`** | **ON** | **warm (`Cached` 196–197 GB)** | **02:17:06 → 02:20:04 = 178 s** (last worker 185 s) | — | — |
 
-The shipped env sets `VLLM_GFX906_UNMAP_CHECKPOINT=1`; after all weights are copied out,
-`gguf_loader.py:330 release_gguf_checkpoint_mappings()` `munmap`s the GGUF and runs
-`posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` on the shards (`weight_utils.py:2130-2180`).
-`kfusion-gdn` logged `released 6 checkpoint mappings, VmSize 416.7 GB -> 240.7 GB` at
-16:50:20 — the 175 GB checkpoint was evicted from page cache right before the AR boot
-started. Evidence the slow load is cache, not the flag:
+At the 5-min health cut (02:21:28): 1812/6224 weight warnings (29 %); the PLE deferral
+had completed at 02:20:04–11, but the weight pass after it ran at ~0.2 warnings/s vs
+~33/s in `kfusion-gdn`; **0/8** `Model loading took`, no capture, no KV line, no
+request; all 8 workers ~200 % CPU (the same as a normal load). Killed by QM; lease
+released; `Cached` still 196 GB (no worker had completed, so no checkpoint release —
+§8.3).
 
-| observation | `kfusion-gdn` (flag OFF) | AR boot (flag ON) | `pdprof` (flag OFF, right after) |
-|---|---:|---:|---:|
-| PLE host-table phase | 31 s | **173 s** | 31 s |
-| per-worker weight-assign rate | 52/s | **4.4/s** | — |
-| load → `Model loading took` | 165 s | not reached in >9 min | TP7 51.6 s |
-| `Cached` vs 175 GB checkpoint | — | 127 → 80 GB (`MemFree` 225–310 GB) | 177 GB after |
+So the first load phase took **178–185 s with the flag ON vs 30–31 s with it OFF**,
+with the checkpoint demonstrably cached — **~6×, not a cold-cache effect**. (QM's cut
+note quoted "PLE 74 s vs 31 s"; 74 s was a different anchor — `Loading model from
+scratch` → first `deferring 6.33 GiB` is 178 s. Whichever anchor, the first phase is
+several× slower and the boot is not loaded at 5 min.) The phase after the deferral was
+slow too: +12 warnings in the next 2 min vs ~4,400 in 2 min in the flag-OFF boots.
 
-`MemFree` was 225–310 GB throughout — no memory pressure, the file simply was not
-cached; throughput ~200–300 MB/s aggregate (disk) vs ~1.6 GB/s warm. The only in-engine
-delta before the forward pass is `CustomAllreduce.__init__` (two 8/16 MB buffer
-allocations + 8 IPC opens, immediate; no threads, no kernels; CPU-only import check:
-1 thread, 0.00 s CPU idle). **Verdict: e2e NOT MEASURED; no evidence of an AR defect.**
-Per-AR timing and the step delta both remain open; AR stays default-OFF.
+### 8.2 Boot #1 (00:52–01:03) — cold cache, same profile
 
-### 8.4 Retry protocol (one slot, ~8 min, if the schedule allows)
+Label `arfuse-push` (first attempt 00:52:13 without the GDN flag, killed and relaunched
+00:53:41 with both flags; `.so` `b4fe2226cb37`, HEAD `a154805d8d`). Custom engaged
+00:54:30–31. No `Model loading took`; PLE phase 173 s; 1,866/6,224 warnings in ~7 min
+(4.4/s); `Cached` 127 → 80 GB and `MemFree` 225–310 GB during the load. `kfusion-gdn`
+had completed its load at 00:50:20, releasing the checkpoint mappings then (§8.3), so
+this boot's first phase read from disk. It looked like a pure cold-cache effect — the
+warm-cache retry shows it was not: the same profile appears with the flag ON and the
+checkpoint fully cached.
 
-1. **Pre-warm** the six shards into page cache (`cat Qwen3.8-…-0000{1..6}-of-00006.gguf
-   > /dev/null`, ~1–2 min on the NVMe, or `dd … of=/dev/null bs=4M`), then verify
-   `Cached` in `/proc/meminfo` ≥ ~170 GB. Equivalent: boot right after a
-   killed-before-release boot (the state `pdprof` enjoyed).
-2. **Flag-OFF control boot** on the warm cache (or a warm flag-OFF row) → record
-   `Model loading took`, c1/c8/agg/prefill/TTFT.
-3. **Flag-ON boot** on the same warm cache → expect load ≈ 50–165 s. If it is slow
-   again **on a warm cache**, the flag is implicated and AR stays default-OFF; if it is
-   fast, the cache explanation is confirmed and `--attach` + numerics follow.
-4. Gate for adoption: same binary, same warm cache, only the flag differs. The win, if
-   any, is bounded by the RCCL in-graph chain — 3.53 ms @c1, 7.57 ms @c8 — and must
-   come from the push-8 per-AR delta × 96; neutral or worse → default-OFF stays.
+### 8.3 Why the cache drops — and why "prewarm" does not fix the flag
+
+`load_model` calls `release_gguf_checkpoint_mappings()` (`gguf_loader.py:330`) **at the
+end of each worker's weight load** — not at shutdown. Each worker `munmap`s the six
+shards and `posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`s them
+(`weight_utils.py:2130-2183`; log: `gfx906: released 6 checkpoint mappings, VmSize
+416.7 GB -> 240.7 GB`); the last worker to finish drops the pages, so **the next boot
+is cold** unless the previous boot was killed before any worker finished (my aborted
+00:53 boot → `pdprof` warm; my aborted 02:16 boot → `hc-mmq` warm) or the shards are
+re-warmed. A warm boot's first worker finishes in ~51–75 s and releases; stragglers
+still finish (the pages are mapped by them, and the next boot's read is the one that
+pays). Confirmed by `Cached`: 196–197 GB during the flag-ON load (no worker finished →
+no release), 74.6 GB right after `hc-mmq` finished.
+
+### 8.4 What is and is not known about the slowdown
+
+* **Not** the page cache: `Cached` was 196–197 GB throughout the flag-ON load; the
+  flag-OFF control (`hc-mmq`) in the same window, same HEAD, same split grid, same
+  warm cache, loaded in 54–78 s.
+* **Not** `CustomAllreduce.__init__` time: init logged at 02:17:02–03 and load started
+  02:17:06; the slowdown is inside the load. The init itself is two 8/16 MB buffer
+  allocations + 8 IPC-handle opens, no threads, no kernels (CPU-only probe: 1 thread,
+  0.00 s CPU over 4 s idle).
+* **Not** the Python commits: hc-opt and prefill-attn changes are default-OFF and not
+  executed during load; `csrc` diff is empty; the `.so` hash is the same as
+  `kfusion-gdn`. The FLA `226718843d` commit was present in `hc-mmq` too.
+* **Not** an AR call: no all-reduce runs during weight loading (the only runtime
+  `all_reduce` in the GGUF path is the QSA out-proj, `gguf.py:2187`), so the push
+  kernel was never launched.
+* **Mechanism: open.** The flag is read only in `custom_all_reduce.py` and only changes
+  `CustomAllreduce.__init__`/`should_custom_ar`; how that makes the *host* weight-load
+  phase ~6× slower is not understood. Candidate experiments for a future slot:
+  (a) flag ON + `--disable-custom-all-reduce` (if the tree has it) — is the slowdown in
+  CA init/presence or in the env read? (b) flag ON with the push gate disabled after
+  construction; (c) per-worker H2D throughput vs CPU profile during load; (d) compare
+  with TP2 push (which was not exercised in an 8-rank boot). None of this was run
+  tonight: the 5-min health budget was spent on the boot itself, and AR is the lowest
+  priority lever (notes/37 §7).
+* **Verdict unchanged on the kernel**: the operator is order-exact and 8-rank
+  identical (§7.2); its per-call timing and its e2e delta are both **unmeasured**.
+  No claim for or against the speedup is made.
+
+### 8.5 Retry protocol — only after the load interaction is diagnosed
+
+The §8.4 prewarm-only protocol is **not sufficient** and must not be repeated as-is:
+`prewarm → flag-ON boot` was run at 02:13–02:21 and failed with the cache verified
+warm. A future retry needs (1) a diagnosis of the load-path slowdown (or a way to make
+the load fast with the flag ON), (2) prewarm + `Cached` check, (3) a same-cache
+flag-OFF control on the same HEAD, (4) the 5-min from-load-done watchdog, and (5) the
+adoption gate: c1 ≤ 20.0 / c8 ≤ 52.0 (two-flag base; `kfusion-gdn` 21.433 / 55.580).
 
 ---
 
@@ -562,9 +626,12 @@ Per-AR timing and the step delta both remain open; AR stays default-OFF.
   ~2.2/5.3 ms split above, or ~3.1/6.5–7.7 ms if a one-shot push also shortens the
   early-node flag propagation (`profile-decode`'s optimistic ceiling).
 * **Push-8 is built, default-OFF, and unmeasured in-engine**: L1 timing invalid (§7),
-  e2e aborted on a cold-cache load (§8). Correctness is good at the operator level
+  e2e not reached in two env-ON boots (§8). Correctness is good at the operator level
   (order-exact, 8-rank identical, ≤1 ULP from RCCL). It has **not** been shown to be
-  faster or slower in the engine.
+  faster or slower in the engine. **The blocker is the host load slowdown**: with the
+  flag ON the first weight-load phase is ~6× slower even on a warm page cache
+  (178–185 s vs 30–31 s; the flag-OFF `hc-mmq` control loaded in 54–78 s); the
+  mechanism is unidentified and is the thing to fix before another slot is spent.
 * **c8 is where a faster collective would pay most**: 40 KB RCCL is 78.9 µs vs 36.8 µs
   at 5 KB, while a push kernel's link time is 8 × 40 KB ≈ 10 µs at 27 GB/s — so the c8
   delta should exceed the c1 delta and land on the aggregate-throughput line. Unproven.
@@ -574,11 +641,13 @@ Per-AR timing and the step delta both remain open; AR stays default-OFF.
 * **L1 harness poison** (standalone `import vllm` → RCCL 10–10,000× slower) is
   unresolved and harness-specific; the engine is unaffected. A valid L1 should avoid
   importing vllm in the worker (§7.3) or read the engine's graph trace.
-* **Operational finding for the whole team**: `UNMAP_CHECKPOINT=1` makes every *clean*
-  boot cold for the next one (`posix_fadvise DONTNEED`), so the "75 s hot / 250 s cold"
-  rule in notes/34/38 really means "hot only if a previous boot was killed before
-  release or the shards were re-read". Any timing-sensitive boot should pre-warm the
-  shards and check `Cached` first.
+* **Operational finding for the whole team**: `UNMAP_CHECKPOINT=1` makes the next boot
+  cold: `release_gguf_checkpoint_mappings()` runs at the **end of each worker's weight
+  load** (not at shutdown), and the last worker's `posix_fadvise(DONTNEED)` drops the
+  shards. So "hot" only happens if the previous boot was killed before any worker
+  finished loading, or the shards are re-read (`cat` ~131 s for 188 GB). Pre-warm and
+  check `Cached` before any timing-sensitive boot — but note that warm cache alone did
+  **not** make the flag-ON boot load (§8.1).
 * **PyNccl is not touched** (notes/26 §10, notes/99 §14): it stays off by default on
   gfx906 for a measured 13.3 s/call engine-side pathology; nothing here re-enables it.
 * **`VLLM_GFX906_CUSTOM_AR_PUSH` is boot-time** (module import), so an attached client
@@ -610,13 +679,22 @@ git -C gfx906-vllm worktree add -b gfx906-arfuse ../scratch/wt-arfuse gfx906-opt
 #    scratch/ar_push_l1b.py is the import-at-top variant and was still poisoned.
 #    A valid harness must load _C_custom_ar directly or read the engine graph trace.
 
-# 4) env-ON boot (aborted 01:03 on a cold-cache load; do the pre-warm first, §8.4)
-grep Cached /proc/meminfo     # pre-warm shards until this is ~170+ GB
-./infra/gpu_alloc.sh acquire 8 ar-env-on 14
-MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --label arfuse-push --port 8100 \
-    --extra-env 'VLLM_GFX906_CUSTOM_AR_PUSH=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1' \
-    --ready-timeout 260 --note 'push-8 custom AR on the two-flag base; control=kfusion-gdn warm'
-MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100
+# 4) env-ON boot — two attempts, both aborted in load (00:53 cold; 02:16 warm, §8).
+#    Do NOT repeat as-is: warm cache is not sufficient while the flag is on (§8.4/8.5).
+#    Boot used server_restart directly (quick_probe's boot path hard-codes the legacy
+#    grid, and mixing legacy+split knobs is a ValueError):
+cat /home/powerfulghost/qwen38-flash-next/models/Q8_0/Qwen3.8-Flash-Next-Q8_0-*-of-00006.gguf > /dev/null   # 131 s
+grep Cached /proc/meminfo     # 196.3 GB
+./infra/gpu_alloc.sh acquire 8 ar-env-on 20
+bash bench/server_restart.sh start --label arfuse-push --port 8100 --gpus all \
+  --log logs/ab/server-arfuse-push-8100.log \
+  --env 'VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_GFX906_CUSTOM_AR_PUSH=1' \
+  --flags '--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]' \
+  --max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --ready-timeout 240
+# --- at 02:21:28 the 5-min health budget expired with 0/8 Model loading took; killed. ---
+MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100        # never reached
+python3 scratch/reval2_numerics.py --base-url http://127.0.0.1:8100 --tag arfuse-push --skip-ppl --reps 1   # never reached
+python3 scratch/ar_canary_compare.py logs/reval2/numerics-arfuse-push.json  # never reached
 bash bench/server_restart.sh stop --label arfuse-push --port 8100
 ./infra/gpu_alloc.sh release <lease>
 ```
@@ -625,9 +703,13 @@ Artefacts:
 * `results/2026-12-14/decode_profile/ar_fuse_l1.json` — the valid in-graph RCCL L1
   (23:55); `ar_push_l1b.json` / `ar_push_l1.log` — the poisoned push run (timings
   invalid, correctness rows valid);
-* `logs/ab/server-arfuse-push-8100.log` — env-ON boot; `logs/ab/server-kfusion-gdn-8100.log`
-  and `logs/ab/pdprof-8100.log` — the warm vs cold comparison (PLE phase, `released 6
-  checkpoint mappings`);
+* `logs/ab/server-arfuse-push-8100.log` — the 00:53 attempt, **overwritten by the
+  02:16 warm retry** (both aborted in load; custom engaged at 02:17:02–03, PLE
+  deferral 02:20:04–11, no `Model loading took`); `logs/ab/server-kfusion-gdn-8100.log`,
+  `logs/ab/pdprof-8100.log`, `logs/ab/server-hc-mmq-8100.log` — the flag-OFF controls
+  (PLE 30–31 s; full load 54–164 s; `released 6 checkpoint mappings` at the end of
+  each worker's load); the `Cached` values were sampled from `/proc/meminfo` (not
+  logged);
 * backends: `vllm/distributed/device_communicators/custom_all_reduce.py`,
   `csrc/custom_all_reduce.{cuh,cu}`; commit `87b5262313` (worktree `4b10d6b79e`);
 * committed copies of the harnesses: `docs/gfx906-notes/45_ar_fuse_l1.py` (valid 23:55
