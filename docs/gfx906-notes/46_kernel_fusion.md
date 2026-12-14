@@ -391,3 +391,43 @@ Artifacts:
   `q8_bench` (TP8 shard shapes, `--shapes tp8_gdn_qkv,tp8_768,qk_1536,shexp_up,shexp_down --m 1`).
 * `results/kernel/wide8-2335/l1_q8_0.csv` — `wide-gemv` M=8 arms used for the multivec cross-check.
 * `notes/37_roofline_ledger.md` §2/§7④, `43_wide_gemv.md` §9, `42_hc_opt.md` §1, `38_cheap_validation.md`.
+
+---
+
+## 8. Post-adoption addendum — batch-8 corruption, root cause, fix, and the missing gate
+
+**Symptom (2026-12-15 02:20–02:50).** Every build#2 boot (`_C.abi3.so` `b4fe2226cb37…`, adopted two-flag
+env) produced **garbage batch-8 decode** (batch8 PPL 1.7–92 and degenerate texts) while batch-1 and
+prompt PPL stayed bit-clean; the pre-build#2 `.so` (`7d9d98fe…`) was coherent at c8. A legacy
+`[1,2,4,8]`-grid boot reproduced it, exonerating the capture-grid/flags changes. The only default-on,
+rows-5–8-only code in build#2 was the GDN in-proj grouped path added by this note's implementation.
+
+**Root cause.** The output-layout handling in `try_grouped_gguf_linear_mmvq` (`gguf.py`) added in
+`f81b1bc04b`: the commit assumed the grouped Q8_0 launch wrote **matrix-major** output segments and
+split it with `flat[off:off+vecs*size].view(vecs,size)`; in the engine path that split scrambles the
+four GDN in-projections at rows 5–8. The kernel arithmetic itself was fine (isolated 1-GPU check:
+grouped vs separate launches bit-identical at M=8 against the same-math reference, `6.6e-4`), which
+is exactly why the isolated gate missed it — **the defect was only in the Python view/split applied
+to the op output in the model path**. Fix: restore `return list(torch.split(out, split_sizes, dim=-1))`
+and restrict the rows>4 grouped call to the verified M=1 case until the output layout is re-verified
+end-to-end.
+
+**Fix (Python-only, no rebuild).** `95bee55420` on `gfx906-opt`: `gguf.py` reverts the special-case
+split; `gdn_linear_attn.py` keeps the grouped 4→1 launch at **M=1 only** (`num_tokens == 1`) and uses
+the pre-adoption separate launches for M=2..8. `.so` unchanged (`b4fe2226cb37…`); `git diff
+a154805d8d..HEAD -- csrc/` empty. Expected: batch-8 numerics restored; c1 keeps the measured
+−0.54 ms (grouped M=1, bit-identical); c8 falls back to guard-only ≈56.2–56.4 ms (the grouped path's
+c8 −0.4…−0.9 ms is **not** claimed until it passes the gate below).
+
+**Gate added to the plan (mandatory from now on).** Any new rows>4 kernel/fusion path must pass, in
+the same boot as the timing row: (1) batch-8 coherence/PPL vs the batch-1 reference (numerics check,
+not only `quick_probe` timing), (2) an engine-path layout test that exercises the op through
+`try_grouped_gguf_linear_mmvq` with real modules (not only a direct `torch.ops._C` comparison), and
+(3) `quick_probe --attach` numerics canary. The isolated L1 correctness gate (grouped vs separate)
+was necessary but **not sufficient**; `quick_probe` alone cannot catch decode-text corruption.
+
+**Lesson for the launch-count lever.** The timing A/B in §7 (rows `kfusion-gdn`/`pdprof`) remains
+valid as timing, but the adopted c8 number for the grouped path is withdrawn pending the gate; the
+`row>=128` guard's c8 share (L1 −0.42 ms) is unaffected. Credit: `profile-decode`/`reval2` isolated
+the symptom (numerics JSONs), `gdn-outproj`/QM ran the legacy-grid isolation, `lead` halted the
+report; fix authored by `kernel-fusion`.
