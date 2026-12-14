@@ -99,28 +99,37 @@ print("\n-- batch 4 / batch 1 --")
 show('c4 (rows<=4: weights read once)', b4, 4)
 show('c1 ledger', total, 1)
 
-# In-graph 96-AR chains measured by ar-fuse 2026-12-14 23:55 (notes/45_ar_fuse.md, note 37 §A.4):
+# ---- rev 4: canonical shipped base + collective line --------------------------------
+# In-graph 96-AR chains measured by ar-fuse 2026-12-14 23:55 (notes/45, note 37 §A.4):
 #   96 x 5 KB = 3.53 ms (c1), 96 x 20 KB = 4.63 ms (c4), 96 x 40 KB = 7.57 ms (c8).
-# notes/30's 96 x 68 us = 6.5 ms is the eager/standalone number (overstates c1, understates c8).
-AR = {1: 3.53, 4: 4.63, 8: 7.57}
-# HIP graph node cost on MI50 = 1.26 us/node (fill_) / 1.41 (add_) -> ~2000 nodes (rev 3).
+# rev 4 adds the 97th AR (PLE, layer 0; 5 KB @c1 / 40 KB @c8) and the logits all-gather:
+#   PLE AR  +0.04 / +0.05 / +0.08 ms ; logits AG ~0.06 / 0.10 / 0.15 ms
+#   -> budget line 3.6 / 4.8 / 7.8 ms (notes/45 §0.1: 97 ARs + 1 AG)
+AR96 = {1: 3.53, 4: 4.63, 8: 7.57}
+PLE = {1: 0.04, 4: 0.05, 8: 0.08}
+AG = {1: 0.06, 4: 0.10, 8: 0.15}
+AR = {k: AR96[k] + PLE[k] + AG[k] for k in AR96}
+# HIP graph node cost on MI50 = 1.26 us/node (fill_) / 1.41 (add_); inventory ~1.2-1.5 k c1,
+# 1.5-1.8 k c8 (notes/46); smallest real GEMV node 3.74 us -> node floor ~2.5-2.8 ms.
 NODE = {1: 2.6, 4: 2.6, 8: 2.8}
-print("\npractical ceilings with the in-graph 96-AR chain (ar-fuse L1):")
+print("\npractical ceilings with the in-graph collective chain (96 AR + PLE + logits AG):")
 for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
                    ('c8-multivec', b8_mv, 8)):
     print(f"  {lab:12s}{ms(b):5.2f}+{AR[s_]:.2f} = {ms(b)+AR[s_]:5.2f} ms -> "
           f"{s_/(ms(b)+AR[s_])*1e3:6.1f} tok/s")
 
-# ---- measured vs roofline (rev 3: MULTIVEC is shipped, so c8 uses the multivec byte set) ----
-MEAS = {'c1': 21.95, 'c4': 34.53, 'c8': 57.1}   # reval2 + notes/36 §1 (pre-multivec 59.72)
+# ---- measured vs roofline (rev 4: canonical kfusion-gdn: c1 21.433 / c8 55.58 / 143.94) ----
+# c4 is not in the canonical row; last measured on reval2 at 34.53 (pre-GDN-grouped).
+MEAS = {'c1': 21.433, 'c4': 34.53, 'c8': 55.58}
 BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}
-print("\nmeasured vs roofline (shipped, MULTIVEC on):")
+print("\nmeasured vs roofline (canonical kfusion-gdn; c4 = reval2):")
 for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     m, b = MEAS[lab], BYTES[lab]
     resid = m - AR[s_] - ms(b) - NODE[s_]
-    print(f"  {lab}: measured {m:5.2f} ms | bytes {b/GB:5.3f} GB | roof {ms(b):5.2f} | "
-          f"AR {AR[s_]:.2f} ({AR[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
+    print(f"  {lab}: measured {m:6.3f} ms | bytes {b/GB:5.3f} GB | roof {ms(b):5.2f} | "
+          f"collectives {AR[s_]:.2f} ({AR[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
           f"kernel residual {resid:5.2f} ms ({b/(resid/1e3)/1e9:.0f} GB/s effective)")
+print(f"  canonical aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s")
 
 # ---- measured L1 anchors folded in rev 3 (notes/43 §9, notes/42 §5, hc-opt) ----
 print("\nL1 anchors at c8 (rev 3):")
@@ -129,7 +138,8 @@ DENSE_COMP = sum(B[k] for k in ('shexp', 'gdn', 'gdn_extra', 'qsa', 'lm_head', '
 print(f"  dense component ({DENSE_COMP/GB:.3f} GB/token): shipped 9.38 -> MULTIVEC 5.07 ms; "
       f"byte roof {ms(DENSE_COMP):.2f} ms; measured read-once floor 4.60-5.10 ms (occupancy-bound)")
 print(f"  HC fp16, 2x4-row chunks: 11.837 ms (byte roof {ms(B['hc']*2):.2f} ms, 29 %)")
-print(f"  HC Q8 first kernel c1 5.678->5.252, c8 11.837->9.933; dp4a expected -2.5/-4.5 ms")
+print("  hc-opt final (notes/42): down 1.98x; chain -0.10 ms M=4 / -1.91 ms c8 -> below gate, default-OFF")
+print("  fills: real path ~15 ms = 0.6 % prefill (notes/33 §3.4/§8.4); /tmp/p8d '220 fills' trace retracted")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
