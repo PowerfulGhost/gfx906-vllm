@@ -67,13 +67,22 @@ launch-config / register-allocation problem recoverable without a new kernel?
    T=512 prefill = exactly 512); the combined `hc-mmq` boot's c1 +1.78 ms /
    TTFT@512 +36 ms anomalies were resolved on the fixed binary (the build#2 `.so`
    batch-8 defect, notes/33 §13 / notes/99 §19), not the prefill flags (§6.1, §6.2).
-6. **Closed lead — the remaining headroom is a denser multi-row masked attention
-   kernel.** Per-row top-k indices are independent, so the current kernel loads a K/V
-   tile for only 3 Q heads. Rows 0–2046 are dense causal; rows 2047–4095 select 50 %
-   of the ≤1024 compressed groups in 4-token blocks. A `BLOCK_M=16/32` kernel sharing
-   one K/V tile across 16/32 rows × 3 heads computes 1.33× the FLOPs (8.39M vs 6.30M
-   pairs) at 16–32× less K/V traffic per FLOP; it needs a group-bitmask interface and
-   a new flash-attention-style kernel (not attempted tonight).
+6. **Closed lead — a denser multi-row masked attention kernel; measured negative in
+   round 3 (§7.1).** Per-row top-k indices are independent, so the current kernel
+   loads a K/V tile for only 3 Q heads. Rows 0–2046 are dense causal; rows 2047–4095
+   select 50 % of the ≤1024 compressed groups in 4-token blocks. A `BLOCK_M=16/32`
+   kernel sharing one K/V tile across 16/32 rows × 3 heads computes 1.33× the FLOPs
+   (8.39M vs 6.30M pairs) at 16–32× less K/V traffic per FLOP; it needs a
+   group-bitmask interface and a new flash-attention-style kernel. **Round 3
+   implemented and measured it (05:00–06:10, L1 only, exact TP8 shape): 30+ shapes,
+   best `rows=10, BN=32, 4 warps, ilp` = 11.16 ms attention + 0.50 ms mask build =
+   11.67 ms/layer = 1.02× vs the 11.92 ms narrow baseline — not ≥1.25×, not adopted;
+   numerics are within bound and BN=16 is bit-identical to narrow.** The dense kernel
+   has 2.2× fewer instructions per query-token but runs at 17 % issue efficiency vs
+   the narrow kernel's 36 %, so the CU cost per query-token is identical; the blocker
+   is the FMA-dot operand layout (q replicated ~128 VGPR/lane → 1 program/CU at
+   4 warps; 7 barriers + 14 full LDS waits per tile), not memory, not the mask build
+   and not the gather math. See §7.1 for the full table and the DIAG experiments.
 
 ---
 
@@ -513,6 +522,111 @@ limit**, not a dispatch limit:
   `num_stages=2/3` (spills from loop unrolling), `TRANSPOSE_PV` (no change at gs=3,
   worse at gs=6/12), `llvm_fn_attrs` without narrowing (1052 B spill), and
   `block_n=64` at any warp count.
+* **Round 3 (2026-12-15 05:00–06:10) built and measured this multi-row kernel at the
+  exact TP8 shape: it does not reach the 1.25× bar — best 1.02×; the direction is
+  closed for Triton/gfx906.** Full table, numerics and the mechanism experiments are
+  in §7.1.
+
+### 7.1 Round 3 measurement — dense multi-row masked kernel (negative, not adopted)
+
+**Design built** (`scratch/qsa_prefill_multirow.py`, ~330 lines + `scratch/qsa_multirow_compile.py`):
+token order is dense, so K/V is the raw causal prefix, not a gather: a 64-token tile
+divides `PAGE_SIZE=448` (64 | 448) so each tile is one page → one scalar
+`block_table` lookup + one vector add for the whole `[256, BN]` K tile. Interface =
+`mask[32, T]` int32 `[T,4096]` group bits; `indices[p, 4*i] // 4` (stride-4 reads,
+512 per row) gives the selected complete groups, plus the open tail group;
+`rows 0–2046` therefore get `mask == (t <= p)`. Rows are `ROWS ∈ {1,2,4,5,8,10,21}`
+× 3 Q heads flattened to `M = next_pow2(3·ROWS)` (M=4/8/16/32/64; M=16/32/64 with
+ROWS=5/10/21 give 6.7 %/6.7 %/1.6 % query padding); kernel mask =
+`bit(row, t//4) & (t <= p)`; online softmax identical to the narrow kernel (fp16 PV,
+fp32 acc, 64-token `scores *= D^-0.5·log2e`); `iterative-ilp`, `num_stages`, and
+diagnostic variants measured below. All runs at the exact TP8 shape
+(`q=[4096,3,256]`, 1 KV head, group_size=3, top_k 2048, compress 4, width 2051,
+page 448, 3 GB K/V pool so K/V get 64-bit addresses), baseline arms re-measured in
+every run: old kernel 23.2–24.0 ms/layer, narrow `bn16_w1_ilp` 11.92–11.95 ms/layer.
+
+**L1 results** (ms/layer; `total` = mask build + attention; speedup = 11.92 / total):
+
+| rows × 3 = M | BN | warps | variant | attn ms | total ms | × vs 11.92 |
+|---|---|---:|---|---:|---:|---:|
+| 10×3→32 | 32 | 4 | + ilp | **11.16** | **11.67** | **1.02×** |
+| 10×3→32 | 32 | 4 | — | 11.53 | 11.78 | 1.01× |
+| 5×3→16 | 64 | 4 | — | 12.10 | 12.39 | 0.96× |
+| 5×3→16 | 16 | 4 | — | 12.22 | 12.38 | 0.96× |
+| 21×3→64 | 16 | 4 | — / + ilp | 12.51 | 12.72 | 0.94× |
+| 5×3→16 | 16 | 4 | + ilp | 12.52 | 12.63 | 0.94× |
+| 10×3→32 | 16 | 2 | — | 12.76 | 13.00 | 0.92× |
+| 1×3→4 | 16 | 1 | + ilp (dense single-row) | 13.32 | 13.56 | 0.88× |
+| 5×3→16 | 32 | 4 | — | 13.76 | 14.02 | 0.85× |
+| 2×3→8 | 16 | 2 | — | 14.17 | 14.43 | 0.83× |
+| 1×3→4 | 16 | 1 | — (dense single-row) | 14.32 | 14.52 | 0.82× |
+| 10×3→32 | 16 | 4 | — | 14.29 | 14.55 | 0.82× |
+| 5×3→16 | 16 | 2 | — | 15.65 | 15.88 | 0.75× |
+| 10×3→32 | 16 | 4 | + ilp | 15.93 | 16.15 | 0.74× |
+| 8×3→32 | 16 | 4 | — | 16.70 | 16.91 | 0.71× |
+| 10×3→32 | 64 | 4 | — | 18.12 | 18.34 | 0.65× |
+| 4×3→16 | 16 | 2 | — | 18.88 | 19.01 | 0.63× |
+| 10×3→32 | 64 | 8 | — | 20.18 | 20.35 | 0.59× |
+| 10×3→32 | 32 | 8 | — | 20.19 | 20.35 | 0.59× |
+| 21×3→64 | 64 | 8 | — | 20.38 | 20.61 | 0.58× |
+| 2×3→8 | 64 | 2 | — | 20.17 | 20.49 | 0.58× |
+| 5×3→16 | 32 | 8 | — | 20.68 | 20.91 | 0.57× |
+| 2×3→8 | 32 | 2 | — | 21.08 | 21.33 | 0.56× |
+| 2×3→8 | 16 | 1 | — | 22.42 | 22.90 | 0.52× |
+| 5×3→16 | 16 | 8 | — | 31.76 | 31.97 | 0.37× |
+
+Also measured negative: `num_stages=2/3` (5,16,4: 12.79/13.16 ms attn; 10,32,4:
+18.76/16.79; 5,32,4 s2 21.53; 10,16,4 s2 19.09). Mask build alone: **0.23–0.27
+ms/layer** (3.3 ms/12 layers), `[32,4096]` int32 = 512 KB transient; popcount check
+`bad=0`, total bits 1,575,424 = expected.
+
+**Numerics: all arms within the note-49 bound — not a correctness risk.**
+BN=16 arms (5,16,4 / 10,16,4 / 21,16,4 / 1,16,1 / 2,16,2 / 8,16,4) are **bit-identical
+to the narrow kernel** (max abs vs narrow **0.00e+00**; the bitmask dense scan visits
+the selected tokens in the same order and groups them in the same 16-token tiles as
+the sparse kernel) and max abs 2.44e-4 vs the old kernel, fp32-ref 3.77e-4. BN=32
+arms: max abs 1.22e-4 vs old, 2.44e-4 vs narrow, fp32-ref 3.77e-4. BN=64:
+6.10e-5 vs old. This also validates the bitmask semantics end-to-end.
+
+**Why it loses — measured, not the 1.33× FLOP overhead alone:**
+* **Instruction count vs issue efficiency.** Per M-token (query row × token, heads
+  flattened): narrow 1117/4 = **279** wave-instr; (5,16,4) 2080/16 = **130**
+  (2.15× fewer) and (10,32,4) 7868/32 = **246**. But per-tile CU cost: narrow
+  3120 CU-cycles for 1117 wave-instr = 2.79 cycles/wave-instr (**36 % issue**);
+  (5,16,4) 11,900 CU-cycles for 2080 = 5.72 cycles/wave-instr (**17 % issue**).
+  CU-cycles per M-token: narrow **48.8**, multirow **46.5** — identical. The 2.2×
+  instruction saving is exactly cancelled by 2× worse issue.
+* **Mechanism: the gfx906 FMA-dot layout.** In a 4-warp program, `tl.dot` holds the
+  A operand (q) replicated per lane (~128 VGPR/lane for 1 output/lane) → 235–256
+  VGPR → **1 program/CU at 4 warps** (no phase diversity), and the 4 warps run in
+  lockstep through **7 `s_barrier` + 14 `s_waitcnt lgkmcnt(0)` per tile** (QK B
+  staging via LDS, P→dot-operand conversion via LDS for PV, softmax reductions),
+  plus a 128-deep serial `v_dot2` chain for QK (1 output/lane). The narrow kernel is
+  1 warp/program, **0 barriers**, 239 VGPR → **4 independent programs/CU**, so the
+  easy address/gather instructions fill the dot/softmax latency of other programs.
+* **DIAG experiments rule out memory, the mask word, the block-table load and the
+  gather:** DIAG=1 (K/V always page 0, i.e. L2-hot, no `block_table` load) and DIAG=2
+  (+ constant mask word, no mask load) on (5,16,4): 12.07 / 12.08 ms vs 12.18 ms
+  normal — no change (on 10,16,4: 14.02 vs 14.29; on single-row dense: 13.29 vs
+  13.32). Single-row **dense** (1,16,1, 1 warp, 697 instr/tile, 0 barriers) = 13.3 ms
+  while narrow (1117 instr/tile) = 11.92 ms: removing **420 instructions/tile** of
+  gather/address math saves only ~500 cycles/tile, so the per-tile critical path
+  (~2580 cycles: QK chain + PV + softmax reductions) is the floor, not address math.
+  Single-row dense also does 1.33× more tiles (526k vs 395k), hence 0.88×.
+* **The 1.33× FLOP overhead is inherent to the dense scan** (rows 2047–4095 select
+  50 % of groups; a 16-token = 4-group tile is selected by at least one of 5 rows
+  with probability 1−0.5²⁰ ≈ 1, so per-tile skipping cannot recover it; avoiding it
+  means a per-row list = the narrow kernel). To clear 1.25× (≤9.54 ms) the dense
+  kernel needs ≥30 % issue efficiency at ~220M wave-instr — measured 17 % — i.e. it
+  would have to beat the narrow kernel's issue efficiency while doing 1.33× the
+  FLOPs, and Triton's FMA-dot lowering exposes no lever over the operand layouts or
+  the barrier/LDS staging. A **hand-written HIP/asm flash-attention kernel** that
+  streams q and K/V through warp-private LDS (or otherwise avoids the cross-warp
+  barriers) is the only remaining route: at 4–8 TF on the dense 25.8 GFLOP that is
+  3.2–6.5 ms/layer = 39–78 ms/12 layers, still the +100–190 ms headroom on the base.
+* **Verdict:** closed as a measured negative; **no engine flag added, no e2e boot,
+  tree untouched**. The report stands at `fb8b75fff2` with `tp8repack` canonical;
+  the QSA prefill lever remains the adopted narrow tile (11.92 ms/layer, §5–§6).
 
 ---
 
@@ -536,6 +650,10 @@ limit**, not a dispatch limit:
   — a `-u` script file run in this bare container segfaults in `torch._dynamo`'s
   `import torchvision → triton` chain, while `-c` / `import vllm` first does not;
   `qsa_prefill_l1.py` first imports vllm before any CUDA tensor), `scratch/qsa_diag.py`.
+  **Round 3**: `scratch/qsa_prefill_multirow.py` (bitmask build + dense multi-row
+  kernel + probe; same `-c` invocation; `--configs "rows,bn,warps,stages,diag,ilp"`
+  with `--dev N`), `scratch/qsa_multirow_compile.py` (CPU-only compile + VGPR/spill/
+  loop analysis; same `_BigStorage`/fake-driver specialization).
 * **Data**: `results/kernel/qsa/prefill-compile-20261215.json`,
   `prefill-l1-20261215-0151.csv` (+ log), `prefill-l1-20261215-0154-2.csv` (+ log),
   `prefill-l1-20261215-0156-3.csv` (+ log),
@@ -543,6 +661,17 @@ limit**, not a dispatch limit:
   (`kfusion-gdn`, `hc-mmq` → final `iso-revert`, `tp8final`) and
   `logs/ab/server-hc-mmq-8100.log*`, `logs/ab/server-tp8final-8100.log*`,
   `logs/tp8final/`, `logs/reval2/numerics-final.json`.
+  **Round 3** (all in `results/kernel/qsa/`): `prefill-multirow-20261215-0514.csv`
+  (+log; rows 5/10/21 × BN 32/64 × w4/8), `-0520` (BN=16 sweep),
+  `prefill-multirow-diag-20261215-0525.csv` (+log; DIAG + 2-warp),
+  `prefill-multirow-20261215-0527.csv` (+log; rows 2/4/8),
+  `prefill-multirow-ilp-20261215-0531.csv` (+log; single-row dense + ilp),
+  `prefill-multirow-compile-c1/c4/c8/c10.json` (CPU-only compile stats),
+  `prefill-multirow-bm5_bn16_w4.amdgcn` (loop: 7 `s_barrier`, 14 `lgkmcnt(0)`,
+  41 `ds_read_b128`, 256 `v_dot2`), `prefill-multirow-bm10_bn32_w4.amdgcn`.
+  Round-3 probe lane: 1 GPU (dev 0/1), 5 runs 05:14–05:31+08, each ~40–90 s;
+  `infra/gpu_alloc.sh acquire 1 prefill-attn-r3 10` → release → `rocm-smi` 0 %;
+  board free (no engine containers); no engine boot, no tree edits (scratch only).
 * **Code**: commit **`9cad80af02`** on `gfx906-opt` (parent `319ea3b612`): 4 files —
   `vllm/models/qwen4_exp/amd/ops/qsa.py` (`_qsa_prefill_narrow_tile` + env-gated
   branch + ilp; also `not is_int8 and not is_int4` so only fp16 caches take it),
@@ -562,6 +691,9 @@ limit**, not a dispatch limit:
   launch-config ceiling, ~1.99× achieved on the kernel; QSA-alone e2e not separately
   booted; combined-boot prefill −427 ms with additive attribution".
 * **Commits**: `9cad80af02` (code+test+gitignore+note, parent `319ea3b612`),
-  `bb56248d27` + `e49d5de655` (docs-only: note 49 §5 dispatch check + §6.1 e2e) and
-  the final docs-only note-49 commit that adds §6.2 (`tp8final`; parent `4557b46617`)
-  on `gfx906-opt`. QSA flag in FINAL_ENV: `VLLM_GFX906_QSA_PREFILL_NARROW=1`.
+  `bb56248d27` + `e49d5de655` (docs-only: note 49 §5 dispatch check + §6.1 e2e),
+  `bca89f2361` + `5914530fad` (docs-only: §6.2 `tp8final` final bundle row) and the
+  round-3 docs-only commit that adds §7.1 (measured multi-row negative; docs only —
+  no engine flag, `git diff` touches `docs/gfx906-notes/49` only) on `gfx906-opt`.
+  QSA flag in FINAL_ENV: `VLLM_GFX906_QSA_PREFILL_NARROW=1`; the round-3 multi-row
+  kernel was **not** added to the engine.
