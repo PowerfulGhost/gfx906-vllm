@@ -52,12 +52,15 @@ was launched in-engine; the change must not be read as validated *or* as refuted
    6.07 ms @c1 (26.6 %), 7.23 @c4 (20.3 %), 11.51 @c8 (19.6 %)** — the real step pays
    ~10–19 µs/call of peer-arrival/compute skew on top of the transfer floor, plus an
    inflated first ~25–30 nodes. So the original "6.5 ms" was close at c1 and
-   *understated* c8; the chain L1 is the floor. Budget with trace AR: residual =
-   c1 21.95−6.07−3.60 = **12.28**, c4 34.53−7.23−5.28 = **22.02**, c8
-   55.58−11.51−16.31 = **27.76**; AR-constrained ceilings 103 tok/s @c1, 427 tok/s
-   aggregate @c8. The collective line splits into transport (2.2 ms @c1 / 5.3 @c8;
-   what a faster kernel can remove) and peer-arrival/skew (2.5 / 3.9 ms; a separate
-   lever — stream ordering / replay alignment — not transport).
+   *understated* c8; the chain L1 is the floor. Budget with trace AR and the
+   **shipped MULTIVEC dense set at c8** (7.094 GB → 9.22 ms, not the pre-MULTIVEC
+   12.545 GB → 16.31 ms): c1 21.43 = 6.07 AR + 3.60 HBM + 2.6 node + **9.17** kernel;
+   c4 34.53 = 7.23 + 5.28 + 2.6 + **19.42**; c8 55.58 = 11.51 + 9.22 + 2.8 + **32.05**
+   (residual after AR+HBM: 11.76 / 22.02 / **34.85**). AR-constrained ceilings: c1
+   **103 tok/s**; c8 **427 tok/s** aggregate on the ideal byte set (386 on the shipped
+   MULTIVEC dense set). The collective line splits into transport (2.2 ms @c1 / 5.3
+   @c8; what a faster kernel can remove) and peer-arrival/skew (2.5 / 3.9 ms; a
+   separate lever — stream ordering / replay alignment — not transport).
 4. **NCCL env-only is a dead end**: `NCCL_ALGO=Tree` is neutral at 5 KB (83.5 vs
    83.8 µs eager) and worse ≥10 KB; `NCCL_PROTO=Simple` is 137 µs at 5 KB; Tree+Simple
    120 µs. Matches `profile-decode`'s sweep.
@@ -241,17 +244,26 @@ So the two measurements answer different questions:
 * **chain L1 = pure-transfer floor**: no compute between ARs, so no peer-arrival wait;
   36.8 / 48.2 / 78.9 µs per AR. This is what a faster transfer can save.
 * **trace = what the real step pays on rank 0**: transfer + ~10–19 µs/call of
-  peer-arrival/compute skew + the early-node inflation. `profile-decode`'s 99 nodes are
-  the 96 ARs + PLE AR + 2 post-model collectives (the last, grid `[2,1,1]`, scales with
-  payload 87.8 → 159.5 → 273.6 µs @c1/c4/c8 — the logits all-gather; exact 99-node
-  naming to be confirmed by `profile-decode`).
+  peer-arrival/compute skew + the early-node inflation. `profile-decode`'s 99 nodes:
+  98 untagged + 1 grid `[2,1,1]`; the last node scales with payload
+  (87.8 → 159.5 → 273.6 µs @c1/c4/c8) and is the logits all-gather, so the count is
+  96 ARs + PLE AR + the logits all-gather + one more post-model collective
+  (`profile-decode` to name the last; `roofline-model`'s notes/37 rev 5 reads it the
+  same way).
 * **Use the trace for the step budget** (profiled busy_adj 22.83 vs unprofiled 21.56 at
-  c1 ⇒ a few % of profiler overhead; read 6.07/11.51 as ±5–6 %):
-  residual = c1 21.95 − 6.07 − 3.60 = **12.28**; c4 34.53 − 7.23 − 5.28 = **22.02**;
-  c8 55.58 − 11.51 − 16.31 = **27.76**. AR-constrained ceilings: c1 1/(3.60+6.07) =
-  **103 tok/s**; c8 8/(7.24+11.51) = **427 tok/s** aggregate. The original "6.5 ms for
-  every batch" was close at c1 and understated c8; the chain-based 540 tok/s @c8 was
-  too optimistic.
+  c1 ⇒ a few % of profiler overhead; read 6.07/11.51 as ±5–6 %). With the two-flag
+  shipped base and the **shipped MULTIVEC dense set at c8** (7.094 GB → 9.22 ms;
+  the pre-MULTIVEC set was 12.545 GB → 16.31 ms):
+  c1 21.43 = 6.07 AR + 3.60 HBM + 2.6 node floor + **9.17** kernel;
+  c4 34.53 = 7.23 + 5.28 + 2.6 + **19.42**;
+  c8 55.58 = 11.51 + 9.22 + 2.8 + **32.05**;
+  residual after AR+HBM = **11.76 / 22.02 / 34.85**. (On the pre-MULTIVEC byte set the
+  c8 residual would be 27.76; the shipped config is MULTIVEC, so quote 34.85.)
+  AR-constrained ceilings: c1 1/(3.60+6.07) = **103 tok/s**; c8 8/(7.24+11.51) = **427
+  tok/s** aggregate on the ideal byte set (386 on the shipped MULTIVEC dense set). The
+  original "6.5 ms for every batch" was close at c1 and understated c8; the chain-based
+  540 tok/s @c8 was too optimistic. This matches `roofline-model`'s notes/37 rev 5
+  (`b2baee5755` + `3b1abbba68`, 01:20).
 * **Lever split — transport vs skew.** The difference between the trace and the floor
   is peer-arrival wait, not transfer: **at c1 6.07 − 3.53 = ~2.5 ms of waiting; at c8
   11.51 − 7.57 = ~3.9 ms** (each includes the 2 extra post-model collectives, ~0.18 ms
@@ -522,7 +534,8 @@ Per-AR timing and the step delta both remain open; AR stays default-OFF.
   changing the model maths.
 * **The AR baseline: transfer floor 36.8 µs @5 KB / 78.9 µs @40 KB (chain L1);
   real-step collective 6.07 ms @c1 / 7.23 @c4 / 11.51 ms @c8 across 99 nccl nodes
-  (trace, §4).** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
+  (trace, §4); budget residual after AR+HBM: 11.76 / 22.02 / 34.85 on the shipped
+  MULTIVEC byte set.** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
   @c8** (what a faster kernel can remove) and **peer-arrival/skew ~2.5 ms @c1 / ~3.9 ms
   @c8** (what it cannot). The skew is a separate lever (stream ordering / replay
   alignment; early-node inflation after the 17–19 ms graph-launch skew; prefill tail
