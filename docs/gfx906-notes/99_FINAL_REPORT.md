@@ -789,7 +789,7 @@ fill, and "pending" where it had not. `expected` numbers are never merged into t
 
 | lever | L1 / offline measurement | expected e2e | e2e status (fill from scoreboard) | note |
 |---|---|---|---|---|
-| GDN `out_proj` fp16→`_hc_gemv` (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`) | rocBLAS 36-call chain 3.571 ms → `_hc_gemv` 1-warp **0.325** ms @M=1; 3.573 → **0.565** ms @M=8; `_hc_gemv` ≡ rocBLAS (relL2 7e-6…1.6e-5, cos 1.00000000) | c1 **~17.98 ms**, c8 **~52.18 ms** (gate c1 ≤18.5, c8 ≤52.5; −3.45/−3.40 ms) | **measured PASS**: boot `gdn-outproj` (env = two-flag + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, flags `[1..8]`, tree `08cccc14e9`, env_sha `935ef39f`) **c1 17.952 / c8 52.314 / agg 152.92 / prefill 1664.6 / TTFT 493.5**; attach replicate **c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2** → **c1 −3.48 ms, c8 −3.27 ms, agg +6.2 %**, prefill/TTFT unchanged; numerics in `notes/47` §6 | `notes/47` §5/§6, scoreboard rows 9–10 |
+| GDN `out_proj` fp16→`_hc_gemv` (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`) | rocBLAS 36-call chain 3.571 ms → `_hc_gemv` 1-warp **0.325** ms @M=1; 3.573 → **0.565** ms @M=8; `_hc_gemv` ≡ rocBLAS (relL2 7e-6…1.6e-5, cos 1.00000000) | c1 **~17.98 ms**, c8 **~52.18 ms** (gate c1 ≤18.5, c8 ≤52.5; −3.45/−3.40 ms) | **measured PASS**: boot `gdn-outproj` (env = two-flag + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, flags `[1..8]`, tree `08cccc14e9`, env_sha `935ef39f`) **c1 17.952 / c8 52.314 / agg 152.92 / prefill 1664.6 / TTFT 493.5**; attach replicate **c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2** → **c1 −3.48 ms, c8 −3.27 ms, agg +6.2 %**, prefill/TTFT unchanged. Numerics (`logs/44_shard/compare.json`, using the frozen reference): **prompt PPL identical** (1.23188 vs 1.23188, rel diff 0.0) and **forced NLL identical** (0.16044, rel 0.0); c1 PPL 1.1679 → 1.1195; greedy canary first divergence token 49 (39.8 % match) and c8 intra-run differs — the row is **not bitwise** (reduction order in the row GEMV), PPL/NLL gates pass, canary/c8-intra flags are false pending the owner's adjudication in `notes/47` §6. e2e gate c1 ≤18.5 / c8 ≤52.5 **PASS**. | `notes/47` §5/§6, scoreboard rows 9–10 |
 | QSA indexer 8-row skinny path (`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`) | n=8 `_small_m_gemv` **17.9 µs** vs `triton_matmul` **106.5 µs** (trace 112.3); numerics max_rel 6.6e-5, ≤7 ULP on 0.3 % of elements | c8 **−1.06…−1.13 ms** → **54.45–54.52 ms**; c1/c4/prefill unchanged by construction | `<<QSA_INDEXER_E2E>>` | `notes/48` |
 | HC prefill down+inject layout (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`) | down+inject 3.768 → **2.477 ms/mix** (engine picks a slow Tensile tile for the non-contiguous B operand; 7.5 → 11.4 TFLOPS; A/B −124 ms = 0.84× of the P4/L1 −147 ms ceiling); up untouched | **−120…−124 ms** prefill (accept `prefill_4096 ≥ 1700`); `notes/37` rev 5.5 folds the **−124 ms** A/B | `<<HC_LAYOUT_E2E>>` | `docs/gfx906-notes/42_hc_opt.md` §11, `notes/33` §11, `notes/37` rev 5.5 |
 | QSA prefill narrow tile (`VLLM_GFX906_QSA_PREFILL_NARROW=1`) | 23.94 → **11.92 ms/layer** on the exact TP8 shape (**1.99×**); spill reloads 474 → 0, issue efficiency 20 → 37 %; second run 23.43 → 11.93 = 1.96× | **−141…−149 ms** prefill → **~1765–1775 t/s** alone; c1/c8/TTFT@512 unchanged | `<<QSA_NARROW_E2E>>` | `notes/49` §4/§5, `notes/37` rev 5.5 |
@@ -831,14 +831,25 @@ fill, and "pending" where it had not. `expected` numbers are never merged into t
   (1.1898 vs 1.1679); this is likely the c8 MMQ→vec path switch (drop `MMQ_MIN_TOKENS=64`)
   and/or the layout leak at 8 rows, so **the arm's numerics must not be presented as clean**
   until the `iso-base` boot (two-flag + `[1..8]`, no levers) and a no-MMQ boot separate HEAD/graph
-  effects from flags. This must be isolated before the final canonical config includes all four
-  flags; otherwise the final c1/TTFT inherits the cost (`notes/37` rev 5.6).
+  effects from flags.
+
+**Cause confirmed and fixed after the measurement** (`e0098e0562`, note 42 §11.6): under
+`cudagraph_mode=FULL_DECODE_ONLY` the native fused HC mix is **not selected**
+(`_use_native_decode_mix` requires runtime mode `FULL`), so the decode width takes
+`_hc_project_down` too and pays the per-mix weight transpose (~0.36–0.53 ms × 96 mixes ≈ 34.8 ms
+fixed): at M=4096 the GEMM tile win dwarfs the copy, at T=512 it flips sign (+36 ms ≈ measured
+TTFT), at decode rows it costs +1.77 ms. The gate is now `rows >= 2048` (break-even ~1300
+tokens); decode/TTFT@512 are expected back to baseline and prefill_4096 keeps the ~−124 ms HC
+share. QSA's flag is inert at ≤512 tokens, so the regression belongs to the HC layout flag
+alone. The shipped base remains `kfusion-gdn` until a boot validates the gated combination;
+the combined row above is the measured arm. `<<COMBINED_PREFILL_E2E_ISOLATION>>`
 
 The two owning notes had written the pre-boot prediction and disagreed on whether FLA rides in the
 same boot: `notes/37` rev 5.5 said **HC + QSA + MMQ** → ≈2185 ms → ~1870 t/s (1830–1880),
-`notes/49` §6 said **HC + QSA + FLA + MMQ** → 2060–2185 ms → ~1870–1990 t/s. The measured 2033 ms
-is inside the second range; the first range is superseded by the FLA-included boot.
-`<<COMBINED_PREFILL_E2E_ISOLATION>>`
+`notes/49` §6 said **HC + QSA + FLA + MMQ** → 2060–2185 ms → ~1870–1990 t/s. The measured
+2030.6 ms is inside the second range; the first range is superseded by the FLA-included boot.
+The measured −427 ms beats the additive L1 sum (−390…−398) by 29–37 ms; `notes/49` §6.1 confirms
+that excess is **not** the MMQ arm (no-gain for prefill) but HC/FLA/QSA conservatism/interaction.
 
 ### 17.4 Final configuration and provenance (the reproducible row)
 
