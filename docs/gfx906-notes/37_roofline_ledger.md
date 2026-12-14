@@ -95,6 +95,19 @@ ledger's open items:
   row-GEMV behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`, expected **−3.4…−3.5 ms at c1 and c8**
   (→ c1 ~18.0 ms, c8 ~52.1 ms); L1/e2e pending. Folded into §5.1/§7②/§9.
 
+**Rev 5.4 — 2026-12-15 02:25 (`gdn-outproj` L1 row; e2e still pending).** Kernel-level L1, real
+weights, 36-call chain of distinct `ssm_out` tensors, CUDA-graph replay: rocBLAS fp16 (current)
+**3.571 / 3.572 / 3.571 / 3.573 ms/step** at M=1/2/4/8 (99.2 µs/call — matches the trace's
+3.78/3.97 ms; the L1 36-chain is 0.94×@c1 / 0.90×@c8 of in-engine), **`_hc_gemv` 1-warp (chosen)
+0.325 / 0.343 / 0.418 / 0.565 ms/step** (9.0/9.5/11.6/15.7 µs/call); the default 4-warp ladder
+is 0.390/0.398/0.496/**1.566** (its M=8 wide kernel is 2.8× slower → shape-keyed 1-warp override
+for `(2560,768)`); Q8 block-permuted MMVQ **rejected** (0.291/0.405/0.471/**1.052**; only wins
+M=1 by 0.3 µs/call, loses M=8 29.2 vs 15.7 µs/call, and relL2 5.3–5.5e-3 vs 2.1e-4 = 26×
+worse). Numerics: `_hc_gemv` ≡ rocBLAS (hc-vs-rocblas relL2 7e-6…1.6e-5, cos 1.00000000).
+**Ledger model: out_proj 3.78 → 0.33 ms @c1 and 3.97 → 0.57 ms @c8 → −3.45 ms c1 / −3.40 ms c8
+→ expected c1 17.98 ms (55.6 t/s), c8 52.18 ms (153.3 t/s aggregate)**; ±0.15 ms until the
+env-ON boot (gate c1 ≤18.5, c8 ≤52.5). §5.1/§7②/§8/§9/A.5 updated.
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
@@ -169,10 +182,11 @@ Evidence base:
    exhausted (GDN grouped adopted; MoE dropped; only one dense group exists), so the remaining
    work is kernel geometry. The trace names the targets: **GDN `out_proj` 3.78–3.97 ms fixed
    across batch** (attributed by `gdn-outproj`, `notes/47`: 36 fp16 rocBLAS calls kept off the
-   row-GEMV by a stale shape allowlist; fix expected **−3.4…−3.5 ms c1/c8** → c1 ~18.0, c8
-   ~52.1, L1/e2e pending), **norm_elem 3.42 ms** (811 latency-floor nodes), **hc 3.18 ms** (1.9×
-   its roof), plus the unshipped `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` (MoE at ≥5 rows = 7.95 ms
-   @c8) and the QSA native path (own phase); the out_proj fix alone is **16 % of c1**
+   row-GEMV by a stale shape allowlist; **L1 measured 3.571 → 0.325 ms @c1 and 3.573 → 0.565 ms
+   @c8 with `_hc_gemv` 1-warp**, model **−3.45/−3.40 ms → c1 ~17.98, c8 ~52.18, e2e pending**),
+   **norm_elem 3.42 ms** (811 latency-floor nodes), **hc 3.18 ms** (1.9× its roof), plus the
+   unshipped `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` (MoE at ≥5 rows = 7.95 ms @c8) and the QSA
+   native path (own phase); the out_proj fix alone is **16 % of c1**
    ③ **collectives** **6.07 ms @c1 / 7.23 @c4 / 11.51 @c8** (trace; chain floor 3.53/4.63/7.57)
    — concat dead, Tree closed, a faster collective removes only the transfer part (~2.2 ms @c1 /
    ~5.3 ms @c8 ceiling); the **push-8 custom AR is pending** (L1 invalid, env-ON boot is the
@@ -410,9 +424,15 @@ What the family map changes vs the eager wedge trace (§2):
   (`notes/47`, draft): it is the GDN `out_proj`** — the adapter dequantises the Q8_0 `ssm_out`
   to fp16 for the value-head permutation, and the row-GEMV hook (`gguf.py:1155`) only accepts the
   TP2/unsharded shapes `(2560,3072)/(2048,4096)`, so at TP8 (`(2560,768)`) the layer stays on
-  `x @ w.T` at **37 GB/s**. Fix = extend the allowlist behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`,
-  expected **−3.4…−3.5 ms at c1 and c8** (→ c1 ~18.0 ms, c8 ~52.1 ms); L1/e2e pending. It is
-  the top lever-② item and ~16 % of the c1 step.
+  `x @ w.T` at **37 GB/s**. **L1 measured** (`gdn-outproj`, 36-call chain, real weights, graph
+  replay): rocBLAS **3.571 / 3.572 / 3.571 / 3.573 ms/step** at M=1/2/4/8 (99.2 µs/call) →
+  `_hc_gemv` 1-warp **0.325 / 0.343 / 0.418 / 0.565 ms/step**; the default 4-warp ladder is
+  worse at M=8 (1.566 ms, 2.8× slower wide kernel) → shape-keyed 1-warp override for
+  `(2560,768)`. Q8 block-permuted MMVQ is **rejected** (wins only M=1 by 0.3 µs/call, loses M=8
+  29.2 vs 15.7 µs/call, 26× worse relL2). Numerics: `_hc_gemv` ≡ rocBLAS (relL2 7e-6…1.6e-5,
+  cos 1.00000000). **Model: out_proj 3.78 → 0.33 @c1, 3.97 → 0.57 @c8 → −3.45 / −3.40 ms →
+  c1 ~17.98 ms, c8 ~52.18 ms**; e2e pending (±0.15 ms; gate c1 ≤18.5, c8 ≤52.5). It is the top
+  lever-② item and ~16 % of the c1 step.
 * `norm_elem` (3.42 ms over 811 calls at 4.2 µs) is the clearest *count* target left: 811
   latency-floor nodes, no weight traffic.
 * The c8 step is **not** dominated by an unknown MoE block: MoE is 7.95 ms, HC 11.50, gemm_dense
@@ -485,9 +505,13 @@ collectives, HBM roof and node floor). What the 00:00 phase settled and what the
     (1.35 ms). **Attributed (`notes/47`, draft): the 36-call GEMM is the GDN `out_proj`**,
     stuck on `x @ w.T` (37 GB/s) by the stale TP2-shaped allowlist in `gguf.py:1155`; the
     adapter dequantises `ssm_out` to fp16 for the value-head permutation. Fix = fp16 row-GEMV
-    behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`: **expected −3.4…−3.5 ms at c1 and c8** (→ c1
-    ~18.0, c8 ~52.1 ms), L1/e2e pending. This is the single largest remaining single-stream
-    lever and the first >1.5 ms candidate left.
+    behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`: **L1 measured** rocBLAS 3.571 → `_hc_gemv` 1-warp
+    0.325 ms @c1 (M=1) and 3.573 → 0.565 ms @c8 (M=8); default 4-warp ladder is 1.566 ms at M=8
+    (2.8× slower wide kernel) → **shape-keyed 1-warp override**; Q8 block-permuted MMVQ is
+    rejected (M=8 29.2 vs 15.7 µs/call, 26× worse relL2). **Model: −3.45 ms c1 / −3.40 ms c8 →
+    c1 ~17.98 ms (55.6 t/s), c8 ~52.18 ms (153.3 t/s aggregate)**; e2e pending (gate c1 ≤18.5,
+    c8 ≤52.5; prefill GDN out_proj stays rocBLAS fp16, 40.8 ms = 1.7 % of prefill). This is the
+    single largest remaining single-stream lever and the first >1.5 ms candidate left.
   * **hc 3.18 → 11.50 ms** — 1.9× its c1 byte roof (1.694 ms), 3.4× at c8 (fp16 2-pass); the Q8
     fix measured below gate (lever ①), so this is geometry (down 176–385 GB/s; up-gate
     2560 CTAs × 1 output column).
@@ -646,10 +670,11 @@ engine (env-ON boot pending).
 For reference, the same ledger at **batch 1** says 278 tok/s HBM-only, **103 tok/s** with the
 trace collective (3.60 + 6.07 = 9.67 ms; the 96-chain floor would say 140), **45.6 tok/s**
 measured — a 2.3× gap. With the trace families the c1 step is 6.07 collective + 3.60 HBM +
-2.6 nodes + 9.17 kernels. The **GDN `out_proj` fix** (`notes/47`) is expected at **−3.4…−3.5 ms**
-→ **c1 ~18.0 ms (55.5 tok/s), c8 ~52.1 ms (153 t/s)** — the largest single-stream lever left,
-L1/e2e pending. Removing that stale-allowlist GEMM plus halving `norm_elem` would approach
-**~−5 ms → 16.5 ms (61 tok/s)**. At **batch 4** the arithmetic gives 4.06 GB → 5.28 ms + 7.23 ms trace collective =
+2.6 nodes + 9.17 kernels. The **GDN `out_proj` fix** (`notes/47`) is **L1-measured at
+3.571 → 0.325 ms c1 / 3.573 → 0.565 ms c8** → model **−3.45 / −3.40 ms → c1 ~17.98 ms
+(55.6 tok/s), c8 ~52.18 ms (153.3 t/s aggregate)**; e2e pending (gate c1 ≤18.5, c8 ≤52.5).
+Removing that stale-allowlist GEMM plus halving `norm_elem` would approach **~−5 ms → 16.5 ms
+(61 tok/s)**. At **batch 4** the arithmetic gives 4.06 GB → 5.28 ms + 7.23 ms trace collective =
 12.5 ms → **~320 tok/s** roof vs 116 measured.
 
 ---
@@ -668,7 +693,7 @@ L1/e2e pending. Removing that stale-allowlist GEMM plus halving `norm_elem` woul
 | MoE bandwidth recovery ≤ +14 % prefill | **medium** — 601 ms at 45–48 % of roof; the wide tile was negative, a two-phase load is untested | the PR #21698 pattern may not transfer to the MoE kernel | L1 probe of `load_tiles_q8_0` on `w1`/`w2` |
 | collective line = **trace 6.07 / 7.23 / 11.51 ms**; **99 nodes = 98 ARs + 1 AG** (96 layer ARs + embedding AR idx 0 + PLE AR `model.layers.1.ple` + logits AG idx 98); steady idx 31–97 = 46.2/56.8/97.2 µs, early 1–30 = 75.0/90.9/125.2 µs, idx 0 = 13.3/17.6/13.5 ms raw; 96-chain L1 3.53/4.63/7.57 = transfer floor, skew 2.54/2.60/3.94 | **high** (census fixed by `profile-decode` 01:23 + `ar-fuse` `notes/45` `007aec0b48`); **medium** on the skew split (depends on the `skew` estimator; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step) | the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends; the skew/transport boundary is a modelling choice | confirm the last-node census with the raw trace; env-ON push-8 boot (retry after mtp) |
 | trace family map (c1: gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03) | **medium-high** — sums to busy_adj; HC 11.50 @c8 matches the HC L1 11.837; routed experts 1.27 vs 0.489 roof; **provisional** classification | family boundaries are heuristic (`_hc_gemv` lands in gemm_dense, `hc` includes hc_norm; `Cijk` could be another projection set) | `profile-decode` confirms family mapping; kernel-name gate list |
-| **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8** (+ 12-call `triton_matmul` 1.35 ms @c8) **= GDN `out_proj`** | **high** (attribution, `notes/47` draft + trace TIDs): stale shape allowlist `gguf.py:1155` accepts only TP2/unsharded `(2560,3072)/(2048,4096)`, so the TP8 `(2560,768)` fp16 weight stays on `x @ w.T` at 37 GB/s | the expected **−3.4…−3.5 ms** is L1-modelled, not yet measured; numerics gate (fp16 row-GEMV = 2.9e-4 rel-L2 vs gold) and prefill impact unknown | `gdn-outproj`'s L1 + env-ON boot (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`, default-OFF) |
+| **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8** (+ 12-call `triton_matmul` 1.35 ms @c8) **= GDN `out_proj`** | **high** (attribution `notes/47` + trace TIDs); **L1 measured** (`gdn-outproj` 02:25): rocBLAS 3.571 → `_hc_gemv` 1-warp 0.325 ms @c1 / 3.573 → 0.565 ms @c8; 4-warp 1.566 @M=8 (2.8× slower) → 1-warp override; Q8 rejected (26× worse relL2, loses M=8); `_hc_gemv` ≡ rocBLAS numerics | **e2e pending**: model −3.45/−3.40 ms → c1 ~17.98, c8 ~52.18; the L1 36-chain runs 0.94×@c1 / 0.90×@c8 of in-engine rocBLAS, so ±0.15 ms is noise; gate c1 ≤18.5, c8 ≤52.5 | `gdn-outproj` env-ON boot (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV`, default-OFF) + PPL/NLL + `--check` |
 | the c8 step outside dense+HC (~32 ms kernel block) | **medium** — trace families: gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83 | **MoE at 8 rows is 7.95 ms, not 20–30 ms** — so `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is worth ≤~2 ms at c8, not a top lever; the real weight is gemm_dense/HC/norm_elem | one boot with `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` to price it; `Cijk` attribution |
 | fills closed | **high** — real-path **15 (L1) / 19.1 ms (P4) = 0.6–0.8 % prefill**; P4 sees `FillFunctor<half>` 470×39 µs and no big `FillFunc<int>`; decode trace fill = 0.24 / 0.23 / 0.62 ms (57→152 calls) | a future kernel might add a large fill | P4 trace counts fill bytes |
 
@@ -870,5 +895,29 @@ the measured constants at the top of this note. No GPU needed.
 | P4 prefill family table | honest 2444 ms (control 2452.8): expert MoE **630 = 25.8 %**, rocBLAS fp16 **610 = 25.0 %** (HC down+inject 354.7 + up 145.1 = 499.8; router 46.3; GDN out_proj 40.8; shexp fp16 23.1), QSA **313 = 12.8 %**, Q8 dense **313 = 12.8 %**, all-reduce **222 = 9.1 % honest** (raw 560.6 skew), GDN chunked **213 = 8.7 %**, HC elementwise 94 = 3.8 %, fills 19 = 0.8 % | `profile-decode` P4, `notes/33` §9, `notes/35`; workspace synced to the fork |
 | QSA sparse attention corrected | 19.34 GFLOP/rank/layer useful (25.8 all-pairs), 232/310 GFLOP/rank/prefill; **0.78 TF useful / 1.08 TF padded = 3–4 % of the 26.4 TF fp16 roof** (785/1080 GF/s), issue efficiency ~17 %, spill-bound; **295.8 ms = 12.1 %** of prefill; 2× win = **148 ms = 6.0 %** → 1666 → ~1780 t/s | `prefill-attn` 02:00; `notes/49` (in progress); old `notes/33` §9.3 (0.52 TF / 1–2 %) was wrong — dropped the PV dot, used the 8-rank upper bound |
 | HC down+inject call form | engine 3.66 ms/mix (rocBLAS `MT128x64x16`) vs L1 2.12 ms/mix (13.3 TF, 50 % roof) → **−147 ms = 6.0 % prefill reclaimable with no new kernel**; `up` 1.51 vs 1.38 | `notes/33` §9.4; P4 trace |
-| `Cijk` 36-call GEMM attributed | **GDN `out_proj`**; cause = stale shape allowlist in `gguf.py:1155` (TP2/unsharded shapes only) so TP8 `(2560,768)` stays on `x @ w.T` at 37 GB/s; fix = fp16 row-GEMV behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV` (default-OFF), expected **−3.4…−3.5 ms c1/c8** → c1 ~18.0, c8 ~52.1 ms; L1/e2e pending | `gdn-outproj`, `notes/47` (draft) |
+| `Cijk` 36-call GEMM attributed | **GDN `out_proj`**; cause = stale shape allowlist in `gguf.py:1155` (TP2/unsharded shapes only) so TP8 `(2560,768)` stays on `x @ w.T` at 37 GB/s; fix = fp16 row-GEMV behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV` (default-OFF); **L1 row in rev 5.4** | `gdn-outproj`, `notes/47` (draft) |
 | prefill levers ceiling | HC call-form −147 + QSA 2× −148 + GDN chunked −190 + dense repack +88 = **−573 ms** → 2453−573 = 1880 ms ≈ **2180 t/s ≈ llama.cpp's 2190**; MoE bandwidth (≤+14 %) on top | this note §7④ |
+
+#### Rev 5.4 (2026-12-15 02:25) — GDN `out_proj` L1 row (`gdn-outproj`; e2e pending)
+
+Kernel L1, real `blk.{0,1,2,4}.ssm_out` weights, 36-call chain of distinct tensors, CUDA-graph
+replay, rank 0 (`bench/gdn_outproj_l1.py`):
+
+| arm (ms/step) | M=1 | M=2 | M=4 | M=8 |
+|---|---:|---:|---:|---:|
+| rocBLAS fp16 (current engine path) | 3.571 | 3.572 | 3.571 | 3.573 |
+| **`_hc_gemv` 1-warp (chosen)** | **0.325** | 0.343 | 0.418 | **0.565** |
+| `_hc_gemv` default 4-warp ladder | 0.390 | 0.398 | 0.496 | 1.566 |
+| Q8 block-permuted MMVQ (candidate a, **rejected**) | 0.291 | 0.405 | 0.471 | 1.052 |
+
+* rocBLAS = 99.2 µs/call; matches the trace's 3.78/3.97 ms (L1 36-chain is 0.94×@c1 / 0.90×@c8
+  of in-engine → no extra mask factor at c1).
+* 4-warp M=8 wide kernel is 2.8× slower (1.566 vs 0.565) → **shape-keyed 1-warp override for
+  `(2560,768)`**. Q8 loses at M=8 (29.2 vs 15.7 µs/call; MMVQ re-reads weight per row) and is
+  26× worse on relL2 → rejected.
+* Numerics vs fp64 gold: rocBLAS relL2 2.07–2.11e-4; `_hc_gemv` ≡ rocBLAS (hc-vs-rocblas relL2
+  7e-6…1.6e-5, cos 1.00000000, max_abs ≤4.9e-4); Q8 relL2 5.3–5.5e-3 (26× worse).
+* **Ledger model**: out_proj 3.78 → 0.33 ms @c1, 3.97 → 0.57 ms @c8 → **−3.45 ms c1 / −3.40 ms
+  c8 → expected c1 17.98 ms (55.6 t/s), c8 52.18 ms (153.3 t/s aggregate)**; ±0.15 ms noise
+  until the env-ON boot. Gate: c1 ≤18.5, c8 ≤52.5; PPL/NLL + `--check` in the boot row.
+  Prefill GDN out_proj stays rocBLAS fp16 (40.8 ms = 1.7 % of prefill).

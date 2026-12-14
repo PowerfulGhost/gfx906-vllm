@@ -196,8 +196,11 @@ print("    = 0.78 TF useful / 1.08 TF padded per GPU = 3-4 % of 26.4 TF fp16 (pr
 print("  levers: HC down+inject call form -147 ms, QSA 2x -148, GDN chunked -190, dense repack +88")
 proj = 2453 - (147 + 148 + 190 + 88)
 print(f"  -> {proj} ms = {4096/(proj/1e3):.0f} t/s (~llama.cpp 2190); MoE bandwidth <=+14 % on top")
-print("  GDN out_proj fix (notes/47 draft): -3.4..-3.5 ms c1/c8 "
-      f"-> c1 ~18.0 ms ({1/0.0180:.1f} t/s), c8 ~52.1 ms ({8/0.0521:.1f} t/s aggregate)")
+print("  GDN out_proj L1 (gdn-outproj 02:25): rocBLAS 3.571 -> _hc_gemv 1-warp 0.325 ms c1; "
+      "3.573 -> 0.565 ms c8")
+print("    model -3.45 c1 / -3.40 c8 -> c1 17.98 ms (%.1f t/s), c8 52.18 ms (%.1f t/s); e2e pending"
+      % (1/0.01798, 8/0.05218))
+print("    projected kernel block after fix: c1 9.17-3.45 = 5.72 ms; c8 32.05-3.40 = 28.65 ms")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
