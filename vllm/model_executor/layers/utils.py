@@ -697,16 +697,18 @@ def _gfx906_unquantized_gemm_impl(
         out = ops.LLMM1(weight, x_view.contiguous(), 4)
         return out.view(*x.shape[:-1], weight.shape[0])
 
-    # gfx906 verify-style batches of 2-4 rows: a per-row GEMV that shares the
-    # weight load across tokens beats the 64-wide tl.dot tiles of
-    # triton_matmul, whose matrix cores idle at these M. Small-K shapes stay
-    # on triton_matmul: gfx906 measurements put the crossover near k=2048
-    # (k>=512 only for many-row weights, >=1024 rows, where the per-row
-    # programs still fill the CUs; e.g. the HC up projection is k=320).
+    # gfx906 verify-style batches: a per-row GEMV that shares the weight load
+    # across tokens beats the 64-wide tl.dot tiles of triton_matmul, whose
+    # matrix cores idle at these M. The default row window is 2-4; raising
+    # VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M extends it over the [8] decode graph.
+    # Small-K shapes stay on triton_matmul: gfx906 measurements put the
+    # crossover near k=2048 (k>=512 only for many-row weights, >=1024 rows,
+    # where the per-row programs still fill the CUs; e.g. the HC up projection
+    # is k=320).
     if (
         envs.VLLM_QWEN4EXP_SMALL_M_GEMV
         and on_gfx906()
-        and 2 <= n <= 4
+        and 2 <= n <= envs.VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M
         and x.dtype == weight.dtype == torch.float16
         and bias is None
         and weight.is_contiguous()

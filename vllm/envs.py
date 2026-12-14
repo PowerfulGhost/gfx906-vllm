@@ -186,6 +186,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV: bool = True
     VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV: bool = False
     VLLM_QWEN4EXP_SMALL_M_GEMV: bool = True
+    VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M: int = 4
     VLLM_QWEN4EXP_GDN_KV_STATE: bool = True
 
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1613,6 +1614,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tl.dot tiles of triton_matmul, which idle the matrix cores at these M.
     "VLLM_QWEN4EXP_SMALL_M_GEMV": lambda: (
         os.getenv("VLLM_QWEN4EXP_SMALL_M_GEMV", "1").lower() in ("true", "1")
+    ),
+    # Largest row count eligible for that shared-weight GEMV. The default 4
+    # covers verify batches; 8 extends the skinny path over the [8] decode
+    # graph (QSA indexer projection: triton_matmul 106 us -> 18 us at 8 rows).
+    "VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M": lambda: int(
+        os.getenv("VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M", "4")
     ),
     # KxV GDN state enables the coalesced gfx906 single-token decode kernel.
     "VLLM_QWEN4EXP_GDN_KV_STATE": lambda: (

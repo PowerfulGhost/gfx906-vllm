@@ -300,6 +300,94 @@ def test_small_m_gemv_opt_out(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("tokens", [5, 8])
+@pytest.mark.parametrize(
+    "rows,k,gemv_expected",
+    [
+        (640, 2560, True),  # QSA indexer q+k projection ([8] decode graph)
+        (2560, 3072, True),  # GDN out projection shape via the unquantized path
+        (512, 2560, True),  # MoE router
+        (16, 2560, True),  # GDN a/b projections
+        (128, 8192, True),  # K gate boundary
+        (10240, 320, False),  # HC up: small K stays on triton_matmul
+        (19, 257, False),  # odd rows and K tail below the crossover
+    ],
+)
+@torch.inference_mode()
+def test_small_m_gemv_max_m_rows(
+    monkeypatch, tokens: int, rows: int, k: int, gemv_expected: bool
+):
+    """VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8 extends the shared-weight GEMV to
+    the [8] decode graph; the shape guard still excludes small-K/odd tails."""
+    from vllm import envs
+    from vllm.model_executor.layers import utils
+
+    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M", 8)
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, k, device="cuda", dtype=torch.float16)
+    weight = torch.randn(rows, k, device="cuda", dtype=torch.float16) * 0.01
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        actual = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    expected = torch.nn.functional.linear(x.float(), weight.float()).half()
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    used_gemv = any(
+        "_small_m_gemv_kernel" in e.key for e in profile.key_averages()
+    )
+    assert used_gemv == gemv_expected
+
+
+@torch.inference_mode()
+def test_small_m_gemv_default_cap_keeps_8_rows_on_triton():
+    """The default MAX_M=4 preserves the pre-fix 8-row triton_matmul dispatch."""
+    from vllm.model_executor.layers import utils
+
+    torch.manual_seed(7319)
+    x = torch.randn(8, 2560, device="cuda", dtype=torch.float16)
+    weight = torch.randn(640, 2560, device="cuda", dtype=torch.float16) * 0.01
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        actual = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    expected = torch.nn.functional.linear(x.float(), weight.float()).half()
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    keys = [e.key for e in profile.key_averages()]
+    assert not any("_small_m_gemv_kernel" in key for key in keys)
+    assert any("triton_matmul_kernel" in key for key in keys)
+
+
+@torch.inference_mode()
+def test_small_m_gemv_max_m_opt_out(monkeypatch):
+    """VLLM_QWEN4EXP_SMALL_M_GEMV=0 still disables the 5-8 row extension."""
+    from vllm import envs
+    from vllm.model_executor.layers import utils
+
+    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M", 8)
+    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_SMALL_M_GEMV", False)
+    torch.manual_seed(7319)
+    x = torch.randn(8, 2560, device="cuda", dtype=torch.float16)
+    weight = torch.randn(640, 2560, device="cuda", dtype=torch.float16) * 0.01
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        actual = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    expected = torch.nn.functional.linear(x.float(), weight.float()).half()
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    assert not any(
+        "_small_m_gemv_kernel" in e.key for e in profile.key_averages()
+    )
+
+
 @pytest.mark.parametrize("tokens", [1, 2, 16])
 @pytest.mark.parametrize("k", [257, 2560, 8192])
 @torch.inference_mode()
