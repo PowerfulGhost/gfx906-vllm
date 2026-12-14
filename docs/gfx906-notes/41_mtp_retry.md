@@ -446,6 +446,17 @@ After release the branch advanced with other agents' default-OFF commits (`9cad8
 narrow, `319ea3b612` HC prefill operands, `6cf14c8377` GDN out_proj fp16 pin, docs `a303164a7b`);
 **none of those were present in the measured boot tree**.
 
+**Scope vs the later venue-final config (`tp8final`, notes/29 §Q, 04:1x):** this MTP measurement was
+taken at 02:02–02:13 on the *then-shipped* two-flag + E-grid config (`_C` `b4fe2226cb37`; control
+c1 21.433 ms / c8 55.58 ms, prefill 1666.5, TTFT 492.6, KV 584,612). The venue-final `tp8final`
+config (11-flag `FINAL_ENV` + split grid `[1..8]`, `.so` `ff25938d2c7d`; c1 **17.867 ms**, c8
+**52.195 ms**, agg 153.27, prefill 2004.7, TTFT 462.0, KV 589,491) was adopted afterwards and
+**MTP was not re-measured on it** (notes/29 §Q excludes MTP as a separate single-stream serving
+mode). Extrapolating only: MTP's c1 step (~29.7 ms) would still sit below the tp8final c1
+breakeven `1.98 × 17.867 = 35.4 ms` (margin ~1.19×, smaller than 1.43×) and the c8 step (~222 ms)
+would still be far above `1.80 × 52.195 = 94.0 ms`; **these are estimates, not measurements** — a
+fresh `tp8final` + MTP boot is required before quoting MTP numbers on the final config.
+
 ### 5.1 The four cells
 
 | cell | config | status | result |
@@ -476,7 +487,7 @@ narrow, `319ea3b612` HC prefill operands, `6cf14c8377` GDN out_proj fp16 pin, do
 
 ### 5.3 Run notes (tooling / provenance, so the numbers are reproducible)
 
-1. **quick_probe c8 abort:** the canonical probe ran on the live MTP server (`--attach --port 8100 --label mtp-retry --server-log … --scoreboard results/quick_probe/mtp_retry_scoreboard.csv`), completed `dec_c1` (29.93 ms pooled ITL, TTFT 494.77 ms) and `prefill_4k` (1661.95 t/s), then aborted `dec_c8` with `only 18 clean ITLs after the last 200 ms stall`. Cause: MTP c8 engine step is ~222 ms and emits 1–3 tokens/step, so ITLs are bimodal (near-zero intra-step gaps + ~200–300 ms step gaps); many exceed the 200 ms prefill-stall marker, the last one lands near the end, and `pure_step_tail` keeps only 18 ITLs. No trace JSON and no scoreboard row are written on failure. **Suggested tool fix (quick-probe owner): add a `--stall-ms` / MTP-aware stall threshold, or skip the 200 ms cut when median ITL > 200 ms.** No MTP numbers were taken from another label's trace: an early score run at 02:08:54 wrongly fell back to the latest trace (pdprof control) and reported control numbers (+0.6 % c1); the score script was fixed (trace must match `label`; otherwise identity from boot meta + `.so` hash and c1/c8 from l3 cells) and re-run at 02:15 — **the §5 numbers are from the fixed run + per-cell L**.
+1. **quick_probe c8 abort:** the canonical probe ran on the live MTP server (`--attach --port 8100 --label mtp-retry --server-log … --scoreboard results/quick_probe/mtp_retry_scoreboard.csv`), completed `dec_c1` (29.93 ms pooled ITL, TTFT 494.77 ms) and `prefill_4k` (1661.95 t/s), then aborted `dec_c8` with `only 18 clean ITLs after the last 200 ms stall`. Cause: MTP c8 engine step is ~222 ms and emits 1–3 tokens/step, so ITLs are bimodal (near-zero intra-step gaps + ~200–300 ms step gaps); many exceed the 200 ms prefill-stall marker, the last one lands near the end, and `pure_step_tail` keeps only 18 ITLs. No trace JSON and no scoreboard row are written on failure. **Suggested tool fix (quick-probe owner): add a `--stall-ms` / MTP-aware stall threshold, or skip the 200 ms cut when median ITL > 200 ms** (the 04:2x `probe-final` update adds the batch-8 numerics gate and repins defaults/`--check`, but `STALL_MS=200` / `pure_step_tail` are unchanged — so MTP c8 still needs `l3 S1 conc=8` or a `--stall-ms` override). No MTP numbers were taken from another label's trace: an early score run at 02:08:54 wrongly fell back to the latest trace (pdprof control) and reported control numbers (+0.6 % c1); the score script was fixed (trace must match `label`; otherwise identity from boot meta + `.so` hash and c1/c8 from l3 cells) and re-run at 02:15 — **the §5 numbers are from the fixed run + per-cell L**.
 2. **c1/c8 replacement cells:** c1 = `l3 S1 conc=1` (`out_tok_s` = tokens/decode window, same definition as notes/29 S1); c8 = `l3 S1 conc=8` (per-stream `out_tok_s`, pure-decode aggregate = 8×; wall aggregate 58.63 is admission-bound); c5/c6 = `l3 S1 conc=5/6`. All ran on the same live server inside the same boot; the server log's `Avg generation throughput` / `SpecDecoding` windows independently corroborate c8.
 3. **Tree race:** boot #1 was killed because FLA `chunk_h` (`vllm/.../gfx906_pin.py`) was edited at 01:59:48 / committed 02:00:01 while weights were loading; reset to clean `c6dd65fa47`, re-booted, and the commit restored after probe as `226718843d` (cherry-pick onto docs HEAD `08d6469dd7`). The measured boot therefore ran the pre-registered engine (`a154805d8d`, `csrc` unchanged, `.so` `b4fe2226cb37`) with **no Python-only FLA diff in the loaded tree**; control `kfusion-gdn` shares the same `.so` and env.
 4. **Caveat on c1 latency:** `quick_probe`'s pooled-ITL `step_c1_ms=29.93 ms` happens to sit near the real engine step (one chunk per step under MTP), but its per-stream `33.4 tok/s` is the median-ITL artifact and must not be cited; use `out_tok_s` (66.91).
@@ -557,3 +568,8 @@ and the fused MTP GGUF
 * `VLLM_GFX906_QSA_PREFILL_NARROW` (prefill-attn WIP) and `VLLM_GFX906_FLA_CHUNK_H_TILE` (FLA
   chunk_h, in `post_boot_commit=226718843d`) were **unset/not in the measured boot tree**; neither
   affects these numbers.
+* **Measured on the pre-final two-flag + E-grid config (`_C` `b4fe2226cb37`), not on the later
+  venue-final `tp8final` (`FINAL_ENV` + split `[1..8]`, `_C` `ff25938d2c7d`, c1 17.867 / c8 52.195,
+  notes/29 §Q).** The relative c1 win is expected to survive (step 29.7 ms vs breakeven
+  1.98×17.867 = 35.4 ms) and the c5–c8 loss to persist (222 ms vs 94 ms breakeven), but both are
+  extrapolations — re-measure on `tp8final` before claiming numbers on the final stack.
