@@ -52,12 +52,21 @@ The shared tree stayed clean at `9aa65360bf` while the engine chain (`quick-prob
    **Lead decision (23:5x): build approved** for (a) GDN in-proj 4→1 grouped + (b) the `row >= 128`
    guard, as the third change in the next combined build window (with `hc-opt`'s dp4a HC kernel and
    `ar-fuse`'s 8-rank push all-reduce), default-OFF; MoE 144→96 dropped.
-7. **A fourth candidate was requested by lead and is not priced yet: the c8 QSA fused-path
-   fallback.** `Qwen4ExpQSAAttention.forward` only takes the native `run_qsa_decode` path when
-   `num_tokens <= 4` (`qsa.py:888-890`); at c8 (8 padded rows) 12 QSA layers fall back to the generic
-   indexer + prepare + top-k + attention path. That may be worth more than the −1.9 ms above. Next
-   probe: L1 / module comparison of `run_qsa_decode` at 8 rows vs the fallback, then (if material) a
-   c8-only guard relaxation. Flagged to `profile-decode` as well.
+7. **The QSA c8 "fused-path fallback" candidate is RETRACTED as framed** (correction from
+   `profile-decode`, 00:15; verified against the tree). The native `run_qsa_decode` path is **not
+   taken in the shipped config at any batch size**: (i) `qsa.py:769-770` requires
+   `VLLM_GFX906_QSA_FUSED_PREPARE != "0"`, but the shipped env sets
+   `VLLM_GFX906_QSA_FUSED_PREPARE=0` (`notes/29` §A; `logs/ab/server-b8wt2-8100.log.meta.txt` — the
+   eager boot behind `notes/31` §9.5), and (ii) `qsa.py:886-898` additionally requires
+   `not torch.cuda.is_current_stream_capturing()`, while the shipped decode is FULL-graph replay.
+   The `notes/31` §9.5 `attn_done` delta (3.66 ms at c4 → 6.47 ms at c8) is therefore **4 extra
+   token rows through the generic QSA chain, not a native-vs-fallback switch**; the ≤2.8 ms figure
+   is not a fallback premium. `profile-decode`'s new c1/c4/c8 per-kernel table will show whether c8
+   has any QSA kernel absent at c4/c1. A real "native fused decode" arm is a separate, larger
+   change: `VLLM_GFX906_QSA_FUSED_PREPARE=1` at TP8 (the `=0` workaround is a TP4 shape assert,
+   `notes/16` §4 — TP8 validity unproven → numeric/PPL gate first), guard relaxation `<=4`→`<=8`,
+   and capture-safety for the recorded launch plan (or eager-only, which conflicts with the shipped
+   FULL graph). Not a quick launch-count win; needs lead approval as its own phase.
 
 ---
 
@@ -85,14 +94,15 @@ the whole matrix and **one** MMVQ launch serves all shards (`gguf.py:1419-1447, 
 | 12 | lm_head 31040×2560 (Q8, row_tile<4> at c1) | 1 | 1 | 84.4 MB |
 | 13 | PLE (layer 0): kv_proj 12800×2560 Q8 + ~5 PLE ops | ~6 | ~6 | estimate; layer 0 only |
 | 14 | GDN core: combined packed decode (1 op) + RMSNormGated (1) × 36 | 72 | 72 | `causal_conv1d_recurrent_gated_delta_rule_packed_decode` = 1 fused gfx906 op; prefill/other path not used at decode |
-| 15 | QSA attention + indexer decode | 12×(3–8) | 12×(5–12) | c1 native `run_qsa_decode` plan; **c8 falls off it because `num_tokens <= 4` is false at 8 rows** → generic indexer path; not counted exactly (flag for `profile-decode`) |
+| 15 | QSA attention + indexer decode (**generic path at every M in the shipped env**: `QSA_FUSED_PREPARE=0` + not-capturing guard; native `run_qsa_decode` is eager-only and unshipped) | 12×(3–8) | 12×(5–12) | not counted exactly — `profile-decode`'s c1/c4/c8 per-kernel table will name the kernels; if c8's kernel-name set equals c4's, there is no fallback fingerprint |
 | 16 | norms / residual adds / activation quantizes / copies / fills | ~60–120 | ~100–180 | not traced; estimate |
 | | **counted (1–14)** | **1079** | **1367** | |
 | | **including 15–16 (estimate)** | **≈1.2–1.3 k** | **≈1.5–1.8 k** | |
 
 Notes on the count:
-* The c1 vs c8 delta of counted launches is only **+288** (HC chunking 294→582); the extra QSA
-  generic-path launches and the larger `silu_quant`/gather grids are the rest of the c8 growth.
+* The c1 vs c8 delta of counted launches is only **+288** (HC chunking 294→582); the larger
+  `silu_quant`/gather grids and any row-count-dependent QSA indexer work are the rest of the c8
+  growth (the QSA native/fused path is not in play at any M in the shipped env — see §0 item 7).
 * The old "~2000 launches" (`notes/21`, `notes/30`) predates this tree (pre-graph, pre-merged-qkv).
   The launch *table* must not be priced as `n × 5.9 µs`: measured in-graph costs below run from
   **1.26 µs** (`fill_` node, `profile-decode` graphbench) through **3.74 µs** (smallest real GEMV) to
@@ -188,7 +198,7 @@ launch-count fusion.
 | **2** | **tiny-N multivec guard** (`row >= 128` before the multivec arm at vecs 5..8): b/a use generic 24-block grid | 0 | 6→24 blocks at M=8 | **−0.42 ms c8** (72 × 5.84 µs); subsumed by #1 | land if #1 is not funded (2 csrc lines) |
 | 3 | MoE 144→96 (fuse silu_quant into w13 or w2) | 48 | **none** — w13 = 960 blocks (1920/2400 wavefronts) at c1, w2 = 12800 blocks; c8 ×8 routes | ≤0.06–0.18 ms | **drop** (no wave gain; de-dup already dropped) |
 | 4 | "Other dense shards" vertical fusion | — | — | **none exists**: QSA qkv 2048 and shexp gate_up 1280 are already one launch; out/o/down are singletons; no second Q8 matrix shares their activation | drop (not possible) |
-| 5 | **QSA native decode at c8** (`num_tokens <= 4` gate → generic indexer path at 8 rows, 12 layers) | unknown | unknown | **not priced here** — lead-requested probe: `run_qsa_decode` at 8 rows vs the fallback. Existing eager trace bound (`notes/31` §9.5): `attn_done` = 3.66 ms at c4 (≤4 rows, native path) vs 6.47 ms at c8 (fallback) for 12 layers → the c8 fallback premium is **≤2.8 ms/step**; could exceed −1.9 ms | **next probe gap**; flag to `profile-decode` |
+| 5 | ~~QSA native decode at c8~~ | — | — | **RETRACTED as framed** (§0 item 7): the native `run_qsa_decode` path is disabled at every M in the shipped env (`VLLM_GFX906_QSA_FUSED_PREPARE=0` + `not is_current_stream_capturing()`); c4→c8 `attn_done` 3.66→6.47 ms is 4 extra rows of the generic chain. A real native-fused arm needs `FUSED_PREPARE=1` @TP8 (TP4-assert workaround, unproven at TP8 → numeric/PPL gate) + `<=8` rows + capture-safe plan = separate lead-approved phase | **dropped as a launch-count candidate**; `profile-decode`'s c1/c4/c8 table settles whether any c8-only QSA kernel exists |
 | — | HC 294/582, AR 96 | — | — | `hc-opt` / `ar-fuse` own them; not touched | do not duplicate |
 
 Predicted e2e if #1 lands: `step_c1` 22.0 → **≈21.5 ms**; `step_c8` 57.1 → **≈55.2 ms**
@@ -309,10 +319,16 @@ live-engine `--attach` pair (env-OFF row on the live server, env-ON row after th
 HC/AR arms already need, or a dedicated env-ON boot) ~40 s each; (3) after the build, run the
 `kfusion_bench`-style output check (grouped 4 outputs vs the 4 separate calls at M=1 and M=8,
 `maxrel ≤ 2e-3`).
-**Also queued for the next probe gap (lead request):** price the c8 QSA fused-path fallback — run the
-QSA module at 8 rows with the `num_tokens <= 4` gate relaxed vs the current fallback; the existing
-eager trace (`notes/31` §9.5) bounds it at ≤2.8 ms/step. This needs either a module-level harness
-with the real QSA weights (L2) or a graph segment trace, not the Q8 L1 harness.
+**QSA correction (not a probe of the guard):** `profile-decode` (00:15) showed the native
+`run_qsa_decode` path is disabled in the shipped env at every batch size (`VLLM_GFX906_QSA_FUSED_PREPARE=0`
+in the shipped env + `not is_current_stream_capturing()` under FULL graphs), so there is no c4→c8
+"fallback" to price. Their profiler boot adds a c4 session and reports per-kernel calls/step and
+ms/step for the attention family at c1/c4/c8; a real native-fused arm (`FUSED_PREPARE=1` at TP8 +
+`<=8` rows + capture-safe plan, with a numeric/PPL gate) is a separate lead-approved phase, not part
+of this lever.
+
+Correction log: 00:15 `profile-decode` — QSA c8-fallback candidate retracted (§0 item 7); no
+other number in this note changes.
 
 Artifacts:
 * `results/kernel/kfusion-occ/occ.log` — occupancy + per-shape in-graph/eager cost + plan runs
