@@ -726,6 +726,22 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 
 ## 17. The second optimization round — results in one table
 
+> **⚠ HOLD (2026-12-15 02:47 → report cut): the round's final row is blocked on a batch-8
+> decode-output numerics defect; the final matrix has not run.** On all three recent boots
+> (`gdn-outproj`, `hc-mmq`, `qsa-maxm` — common set: build#2 `_C.abi3.so` `b4fe2226cb37` +
+> `VLLM_GFX906_Q8_MULTIVEC=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` + the `[1..8]` grid + the
+> FLA-pin tree) **batch-8 decode output is corrupted**: per-stream batch-8 PPL
+> 2.9–92.0 vs 1.07–1.31 on the old build (A), with degenerate texts (`leLeLe…`, `ipipip…`,
+> `lylyly…`), while prompt/teacher-forced PPL, forced NLL and batch-1 PPL are clean. The
+> per-flag wins are excluded (GDN out_proj / MMQ=64 / HC layout / QSA narrow / FLA tile /
+> SMALL_M are not common to the three boots). **The levers and timings in §17–§18 are measured
+> and stand as timings; the c8 decode outputs (and therefore any "shippable final config"
+> claim, and the c8 part of every e2e row) are under hold** until the isolation boots
+> (A: two-flag + legacy grid; then B/C) name the cause and a clean config is re-run.
+> `<<FINAL_HOLD_STATUS>>` This block supersedes any "adopted/final" wording below: rows 5–6 of
+> §17.2 and the final-canonical row of §17.1 are **provisional candidates pending the hold**.
+> The defect, evidence and process change are recorded in §19.3 and §21.6.
+
 > **Scope.** §17–§22 cover the second optimization round: **2026-12-14 22:00 → 2026-12-15 09:00**
 > (the first servable matrix was §15/§16; this round started from it). Everything here is
 > measured on the same 8× MI50 box, the same Q8_0 checkpoint, one engine at a time, with the
@@ -736,10 +752,11 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 ### 17.1 Start → final in four numbers
 
 The round's canonical config changed **four times**: three measured adoptions during the night
-(`MULTIVEC`, `GDN_GROUPED_MMVQ`, the split grid) and the **final bundle** at GO — the `7` in the
-grid, `GDN_OUTPROJ_GEMV=1`, and the M-gated prefill levers (`HC_PREFILL_LAYOUT`,
+(`MULTIVEC`, `GDN_GROUPED_MMVQ`, the split grid) and the **provisional final bundle** — the `7`
+in the grid, `GDN_OUTPROJ_GEMV=1`, and the M-gated prefill levers (`HC_PREFILL_LAYOUT`,
 `QSA_PREFILL_NARROW`, `FLA_CHUNK_H_TILE=16x4`); `MMQ_MIN_TOKENS=64` was measured **no-win** and
-left out. Each component's measured delta is in §17.2, each boot's provenance in §17.3/§17.4. The probe numbers below are `bench/quick_probe.py`'s canonical 3 cells
+left out. The bundle is provisional pending the batch-8 numerics hold (see the block above).
+Each component's measured delta is in §17.2, each boot's provenance in §17.3/§17.4. The probe numbers below are `bench/quick_probe.py`'s canonical 3 cells
 (`notes/38` §3): c1 step = pure decode step at 1 stream (ms), c8 step = pure decode step at 8
 streams (ms), agg = `8 × 1000 / c8_step` (tok/s, *not* the wall-clock cell aggregate), prefill =
 4096-token prefill (tok/s), TTFT = median TTFT of the 512-token cell (ms). A full-matrix run
@@ -751,7 +768,7 @@ streams (ms), agg = `8 × 1000 / c8_step` (tok/s, *not* the wall-clock cell aggr
 | + `VLLM_GFX906_Q8_MULTIVEC=1` (23:00) | env-only; selects the multivec Q8_0 decode GEMV for vecs 5–8 | 22.0 (bit-identical c1) | 57.1 | 140.1 | ~1667 | ~493 | `notes/29` §P.7, `notes/31` §9.7 |
 | + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (00:53) | new build `b4fe2226cb37` (`a154805d8d`): GDN in-proj 4→1 grouped + `row>=128` guard | 21.433 | 55.58 | 143.94 | 1666.5 | 492.6 | `kfusion-gdn` row, `notes/46` §7 |
 | + split decode grid `[1,2,3,4,5,6,8]` (01:43) | replaces the legacy grid (never both — mixing raises `ValueError`) | unchanged¹ | unchanged¹ | 143.9 | 1666.5 | 492.6 | `notes/36` §6.5.1, arm E |
-| **final canonical bundle** | `7` in the grid → `[1..8]`; `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`; `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048 rows); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` **not** included (measured no-win, §19.1 #17) | `<<FINAL_C1_MS>>` | `<<FINAL_C8_MS>>` | `<<FINAL_AGG_TS>>` | `<<FINAL_PREFILL_TS>>` | `<<FINAL_TTFT512_MS>>` | final matrix, `<<FINAL_RUN_IDS>>` |
+| **provisional final bundle** (pending c8 numerics hold) | `7` in the grid → `[1..8]`; `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`; `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048 rows); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` **not** included (measured no-win, §19.1 #17) | `<<FINAL_C1_MS>>` | `<<FINAL_C8_MS>>` | `<<FINAL_AGG_TS>>` | `<<FINAL_PREFILL_TS>>` | `<<FINAL_TTFT512_MS>>` | final matrix, `<<FINAL_RUN_IDS>>` |
 
 ¹ Arm E was a config-only slot measured with the churn/mixed harness (`notes/36` §6.5.1); c1/c8/
 prefill/TTFT were not re-probed in that slot — "unchanged" is by construction (the split grid
@@ -785,8 +802,8 @@ final bundle at GO. Nothing below is a model or an expectation.
 | 2 | `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` | old-binary shipped rows c1 21.972/22.020/21.981 → **21.433**; c8 56.866/56.783/56.736 → **55.580**; agg 140.1 → **143.94**; prefill 1663–1671 → **1666.5** | c1 **−0.53…−0.59 ms**, c8 **−1.06…−1.29 ms**, agg +2.8…+3.1 t/s | L1 predicted −0.51 c1 / −1.93 c8; c1 isolates the grouped path (guard is vecs-5–8-only); L1 numerics bit-identical to the 4 separate launches (9/9 PASS) | `notes/46` §0/§7 |
 | 3 | split decode grid `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` | churn b3 33.9 → **30.6**; b5 54.5 → **43.1**; b6 54.8 → **45.1**; b7 55.2 → 53.7 (still padded on `[8]`); b8 55.6 → 55.7; mixed-2 short ITL p50 54.9 → **45.7** ms; pure-decode aggregate 145.8 → **174.9** t/s | b3 **−9.7 %**, b5 **−20 %**, b6 **−17 %**, mixed p50 **−17 %**, pure agg **+20 %**; chunk/prefill/c1/c8 unchanged | code-free config delta, A→E two boots, same binary `b4fe2226cb37`; arms interleaved; pre-registered WIN rule (`bench/m36_report.py`) | `notes/36` §6.5.1 |
 | 4 | add `7` to the grid → `[1,2,3,4,5,6,7,8]` | b7 was 53.6–53.9 ms on the 8-graph; **expected ~46–48 ms (−11…−14 %)** | not yet a measured row at write time; the final matrix's churn run is the check | `decode_cudagraph_capture_grid(8)` skips 7 by heuristic, not by memory or capture budget; cost ≈ +3.4 MB/graph (~0.1 % KV, ~600–1000 of 585 k tokens) | `notes/36` §6.5.3 / §6.5.4 |
-| 5 | `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (final bundle) | boot c1 **17.952** / c8 **52.314** / agg **152.92** / prefill 1664.6 / TTFT 493.5; attach c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2 (base: 21.433 / 55.580 / 143.94 / 1666.5 / 492.6) | c1 **−3.48 ms** (−16.2 %), c8 **−3.27 ms** (−5.9 %), agg **+6.2 %**; prefill/TTFT unchanged | env-ON arm on the same tree/grid (`08cccc14e9`, `[1..8]`, `env_sha 935ef39f`); gate c1 ≤18.5 / c8 ≤52.5 **PASS**; numerics: prompt-PPL & forced-NLL identical, greedy canary first divergence token 49 (not bitwise; see §17.3) | `notes/47` §5/§6, scoreboard rows 9–10 |
-| 6 | prefill bundle: `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` (final bundle) | combined boot `hc-mmq` warm passes: prefill **2014.5 / 2017.1 t/s** = 2033.3 / 2030.6 ms vs 2457.8 ms base; c8 55.85–55.97 (MMQ=64 arm; no-win, dropped); c1 23.19–23.21 and TTFT@512 526–529 **with the ungated HC flag** | prefill **−427.2 ms / +21.0 %** (beats additive L1 sum −390…−398 ms by 29–37 ms; no masking); c1/TTFT regression = HC-layout leak, **fixed by `e0098e0562`**; final matrix is the gated validation | combined arm, additive attribution (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B); c8 MMQ=64 no-win; QSA inert at ≤512 tokens; numerics caveat §17.3 | `notes/33` §12, `notes/49` §6.1, `notes/37` rev 5.6/5.8, `docs/gfx906-notes/42_hc_opt.md` §11.6 |
+| 5 | `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (provisional bundle) | boot c1 **17.952** / c8 **52.314** / agg **152.92** / prefill 1664.6 / TTFT 493.5; attach c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2 (base: 21.433 / 55.580 / 143.94 / 1666.5 / 492.6) | c1 **−3.48 ms** (−16.2 %), c8 **−3.27 ms** (−5.9 %), agg **+6.2 %**; prefill/TTFT unchanged | env-ON arm on the same tree/grid (`08cccc14e9`, `[1..8]`, `env_sha 935ef39f`); timing gate c1 ≤18.5 / c8 ≤52.5 **PASS**; numerics: prompt-PPL & forced-NLL identical (c1/c8 decode outputs under hold, §19.3) | `notes/47` §5/§6, scoreboard rows 9–10 |
+| 6 | prefill bundle: `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` (provisional bundle) | combined boot `hc-mmq` warm passes: prefill **2014.5 / 2017.1 t/s** = 2033.3 / 2030.6 ms vs 2457.8 ms base; c8 55.85–55.97 (MMQ=64 arm; no-win, dropped); c1 23.19–23.21 and TTFT@512 526–529 **with the ungated HC flag** | prefill **−427.2 ms / +21.0 %** (beats additive L1 sum −390…−398 ms by 29–37 ms; no masking); c1/TTFT regression = HC-layout leak, **fixed by `e0098e0562`**; final matrix is the gated validation | combined arm, additive attribution (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B); c8 MMQ=64 no-win; QSA inert at ≤512 tokens; numerics caveat §17.3 | `notes/33` §12, `notes/49` §6.1, `notes/37` rev 5.6/5.8, `docs/gfx906-notes/42_hc_opt.md` §11.6 |
 
 ### 17.3 Landed/validated during the round, end-to-end status
 
@@ -795,10 +812,17 @@ These are the round's later levers. Each has **L1 measured** and a pre-registere
 `<<...>>`), and "not measured" where no boot existed. `expected` numbers are never merged into
 the measured row.
 
+> **Numerics hold on the c8 column (02:47):** the `gdn-outproj`, `hc-mmq` and `qsa-maxm` boots
+> all come from the build/env family whose **batch-8 decode output is corrupted** (§19.3).
+> Their **timings** (c1/c8 step, prefill, TTFT) are measured and stand; their **c8 decode
+> outputs are not shippable**, and the c8/agg deltas of those arms are provisional until the
+> isolation boots and a clean re-run. Batch-1, prompt and teacher-forced numerics are clean on
+> all three boots.
+
 | lever | L1 / offline measurement | expected e2e | e2e status (fill from scoreboard) | note |
 |---|---|---|---|---|
-| GDN `out_proj` fp16→`_hc_gemv` (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`) | rocBLAS 36-call chain 3.571 ms → `_hc_gemv` 1-warp **0.325** ms @M=1; 3.573 → **0.565** ms @M=8; `_hc_gemv` ≡ rocBLAS (relL2 7e-6…1.6e-5, cos 1.00000000) | c1 **~17.98 ms**, c8 **~52.18 ms** (gate c1 ≤18.5, c8 ≤52.5; −3.45/−3.40 ms) | **measured PASS** (boot `gdn-outproj` (env = two-flag + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, flags `[1..8]`, tree `08cccc14e9`, env_sha `935ef39f`) **c1 17.952 / c8 52.314 / agg 152.92 / prefill 1664.6 / TTFT 493.5**; attach replicate **c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2** → **c1 −3.48 ms, c8 −3.27 ms, agg +6.2 %**, prefill/TTFT unchanged. Numerics (`logs/44_shard/compare.json`, using the frozen reference): **prompt PPL identical** (1.23188 vs 1.23188, rel diff 0.0) and **forced NLL identical** (0.16044, rel 0.0); c1 PPL 1.1679 → 1.1195; greedy canary first divergence token 49 (39.8 % match) and c8 intra-run differs — the row is **not bitwise** (reduction order in the row GEMV), PPL/NLL gates pass, canary/c8-intra flags are false pending the owner's adjudication in `notes/47` §6. e2e gate c1 ≤18.5 / c8 ≤52.5 **PASS**. | `notes/47` §5/§6, scoreboard rows 9–10 |
-| QSA indexer 8-row skinny path (`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`) | n=8 `_small_m_gemv` **17.9 µs** vs `triton_matmul` **106.5 µs** (trace 112.3); numerics max_rel 6.6e-5, ≤7 ULP on 0.3 % of elements | c8 **−1.06…−1.13 ms** → **54.45–54.52 ms**; c1/c4/prefill unchanged by construction | **`<<QSA_INDEXER_E2E>>`** | `notes/48` |
+| GDN `out_proj` fp16→`_hc_gemv` (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`) | rocBLAS 36-call chain 3.571 ms → `_hc_gemv` 1-warp **0.325** ms @M=1; 3.573 → **0.565** ms @M=8; `_hc_gemv` ≡ rocBLAS (relL2 7e-6…1.6e-5, cos 1.00000000) | c1 **~17.98 ms**, c8 **~52.18 ms** (gate c1 ≤18.5, c8 ≤52.5; −3.45/−3.40 ms) | **measured PASS** (boot `gdn-outproj` (env = two-flag + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, flags `[1..8]`, tree `08cccc14e9`, env_sha `935ef39f`) **c1 17.952 / c8 52.314 / agg 152.92 / prefill 1664.6 / TTFT 493.5**; attach replicate **c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2** → **c1 −3.48 ms, c8 −3.27 ms, agg +6.2 %**, prefill/TTFT unchanged. Numerics (`notes/47` §6.3, `logs/44_shard/compare.json`): the two real gates are **bit-identical** — teacher-forced prompt PPL **1.2318803** = control (rel 0.00 %), forced NLL **0.1604357** = control (rel 0.00 %); the greedy-canary row (first divergence token 49) is **not a valid gate** against the old-A reference (different `.so`/env; current-build control also diverges), and c8-intra-identical is diagnostic (control also False). e2e **timing** gate c1 ≤18.5 / c8 ≤52.5 **PASS**; L1→e2e mask 1.01 c1 / 0.96 c8. **c8 decode outputs of this boot are under the numerics hold (§19.3) — c1 and step timings stand.** | `notes/47` §5/§6, scoreboard rows 9–10 |
+| QSA indexer 8-row skinny path (`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`) | n=8 `_small_m_gemv` **17.9 µs** vs `triton_matmul` **106.5 µs** (trace 112.3); numerics max_rel 6.6e-5, ≤7 ULP on 0.3 % of elements | c8 **−1.06…−1.13 ms** → **54.45–54.52 ms**; c1/c4/prefill unchanged by construction | **measured PASS on the timing cut rule** (c8 decode outputs under the numerics hold, §19.3): boot `qsa-maxm` (two-flag + `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`, flags `[1..8]`, tree `55ffcd75f5`, env_sha `d4030b20`) c1 21.437 / **c8 54.622** / agg 146.46 / prefill 1665.5 / TTFT 492.8; attaches c1 21.545/21.502, **c8 54.549/54.571**, agg 146.66/146.60 → **c8 −0.96…−1.03 ms**, agg +2.5–2.7 t/s, c1/prefill/TTFT unchanged; the pre-registered c8 ≤54.6 line is straddled (54.55–54.62) but the delta is 2.2–2.6× the −0.4 ms cut → adopt. Numerics/PPL in `notes/48` §5 (owner fill pending at report time). `<<QSA_INDEXER_E2E_NOTE>>` | `notes/48` (mirror `docs/gfx906-notes/48_qsa_indexer.md` until the `notes/` copy lands) |
 | HC prefill down+inject layout (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`) | down+inject 3.768 → **2.477 ms/mix** (engine picks a slow Tensile tile for the non-contiguous B operand; 7.5 → 11.4 TFLOPS; A/B −124 ms = 0.84× of the P4/L1 −147 ms ceiling); up untouched | **−120…−124 ms** prefill (accept `prefill_4096 ≥ 1700`); `notes/37` rev 5.5 folds the **−124 ms** A/B | **measured in the combined `hc-mmq` boot** (prefill share −124 ms A/B; combined total −427.2 ms). The first boot leaked the layout into decode/small-M (**c1 +1.77 ms, TTFT@512 +36 ms**); fixed by the `rows ≥ 2048` M-gate `e0098e0562`; **final matrix is the gated validation**: `<<HC_LAYOUT_E2E>>` | `docs/gfx906-notes/42_hc_opt.md` §11, `notes/33` §11, `notes/37` rev 5.5 |
 | QSA prefill narrow tile (`VLLM_GFX906_QSA_PREFILL_NARROW=1`) | 23.94 → **11.92 ms/layer** on the exact TP8 shape (**1.99×**); spill reloads 474 → 0, issue efficiency 20 → 37 %; second run 23.43 → 11.93 = 1.96× | **−141…−149 ms** prefill → **~1765–1775 t/s** alone; c1/c8/TTFT@512 unchanged | **measured inside the combined `hc-mmq` boot only** (not booted alone): combined prefill −427.2 ms with additive attribution; QSA flag is inert at ≤512 tokens (`base_programs > 512` rule), so it contributes prefill only; L1 share −141…−149 ms — quote "L1 −141…−149 ms, combined-boot −427 ms with additive attribution". `<<QSA_NARROW_E2E>>` | `notes/49` §4/§5, `notes/37` rev 5.5 |
 | FLA `chunk_h` pin override (`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`) | pinned BV=32/w=2 **4.078 ms/layer** → BV=16/w=4 **0.582–0.668** ms/layer, **bitwise identical**; chain 5.462 → ~2.0–2.1 ms/layer | **~−125 ms** prefill; expected `prefill_4096` **~1757 t/s** alone, **~1840–1850** on a combined boot | **measured inside the combined `hc-mmq` boot only** (A/B −125 ms, prefill-only); combined prefill −427.2 ms with additive attribution. `<<FLA_TILE_E2E>>` | `notes/33` §10.4/§11 |
@@ -1043,7 +1067,8 @@ none of them alone reaches 1800 t/s.
 
 * **Decode c1.** 21.43 ms = 6.07 collective + 3.60 HBM + 2.6 nodes + 9.17 kernel. The 3.78 ms
   GDN `out_proj` rocBLAS GEMM (37 GB/s) was the single largest identifiable item and is fixed:
-  e2e **−3.48 ms → c1 17.95 ms** (§17.2 row 5). After it, `norm_elem` 3.42 ms over 811
+  e2e **−3.48 ms → c1 17.95 ms** (§17.2 row 5; c1 timing is valid under the c8 hold — the
+  corruption is in batch-8 decode output, not c1). After it, `norm_elem` 3.42 ms over 811
   latency-floor calls and `hc` 3.18 ms (1.9× its byte roof) are the next terms. The AR line is
   28 % of the step and only ~2.2 ms of it is transport (the rest is skew).
 * **Decode c8.** 55.58 ms = 11.51 collective + 9.22 HBM + 2.8 nodes + 32.05 kernel. HC 11.50
@@ -1130,6 +1155,39 @@ Owner record: `notes/41` §5–§7 (filled 02:20, docs commit `77f688818c`); num
 | "~96 all-reduces/step" | **99 collective nodes/step = 98 ARs + 1 logits all-gather** (96 layer ARs + embedding AR idx 0 + PLE AR layer 1 + AG idx 98); the old 96-AR count omitted the embedding/PLE ARs and the AG | `notes/37` rev 5.2, `notes/45` §2 |
 | "8-stream aggregate = wall-clock aggregate of the M8 cell" | cell-mean TPOT and wall aggregates are **prefill-admission-bound** (M8 wall 5.86 t/s); the decode engine capability is the **pure step** (`8 × 1000 / step`); wall aggregate must not be read as serving throughput | `notes/29` §A.4/§P.6 |
 
+### 19.3 Open findings at report cut (02:47)
+
+**A. Batch-8 decode output is corrupted on the build#2 + MULTIVEC + GDN_GROUPED + `[1..8]` +
+FLA-pin family — OPEN; final config and final matrix blocked.**
+
+| boot | config | prompt / batch-1 | batch-8 decode PPL (8 streams) | texts |
+|---|---|---|---|---|
+| A (old `.so` `7d9d98fe`, old one-flag env, legacy `[1,2,4,8]`) | control | clean | **1.07–1.31** | coherent |
+| `gdn-outproj` (`b4fe2226cb37`; two-flag + `GDN_OUTPROJ_GEMV`; `[1..8]`) | new build | prompt 1.2319, c1 PPL 1.119 — clean | **[2.88, 72.97, 3.36, 2.66, 4.51, 4.78, 2.99, 1.28]** | degenerate (`leLe…`, `ipipip…`) |
+| `hc-mmq` (two-flag + MMQ=64 + HC + QSA + FLA; `[1..8]`) | new build | prompt 1.2187, batch1 1.1898 — clean | **[2.86, 92.0, 6.23, 3.34, 8.29, 3.25, 1.15, 3.73]** | degenerate |
+| `qsa-maxm` (two-flag + `SMALL_M_GEMV_MAX_M=8`; `[1..8]`) | new build | clean | **[3.41, 91.0, 3.23, 2.58, 9.72, 4.27, 2.27, 1.22]** | degenerate |
+
+* **Common set** across the three corrupted boots: build#2 `_C.abi3.so` `b4fe2226cb37` (engine
+  `a154805d8d`: the two cliff fixes + GDN grouped + `row>=128` guard) + `VLLM_GFX906_Q8_MULTIVEC=1`
+  + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` + `[1..8]` grid + the FLA-pin tree. Per-flag wins are
+  **excluded** (GDN out_proj / MMQ=64 / HC layout / QSA narrow / FLA tile / SMALL_M are not common
+  to all three). The old control (old `.so`, one-flag env, legacy grid) is coherent at batch 8.
+* **Scope:** prompt PPL, forced NLL, teacher-forced and batch-1 numbers are clean on all three
+  boots — the corruption is in **batch-8 decode output** (c5/c6/c8-class, i.e. concurrency ≥5)
+  only. The c1 timing win (17.95 ms) and the prefill/step timings stand; the c8 decode outputs
+  do not.
+* **Isolation in progress at report cut:** A′ = two-flag + legacy `[1,2,4,8]` grid (same build;
+  separates the `[1..8]` grid from the build/env); then B/C (two-flag with one of
+  MULTIVEC/GDN_GROUPED reverted / legacy grid variants). `<<FINAL_HOLD_STATUS>>`
+* **Possible cross-link (unproven):** the MTP p2-acceptance collapse at batch ≥5 (`notes/41`
+  §5.2/§6) was measured on build#2 + two-flag env (E grid `[1,2,3,4,5,6,8]`); whether the
+  corrupted batch-8 decode and the draft's p2 collapse share a root cause is not known and must
+  be re-checked after isolation.
+* **Why it was missed on first read:** `notes/47` §6.3 treated the c8-intra-identical check as
+  "diagnostic only" (the control also has intra-run differences) and did not inspect the c8
+  decode PPL/texts on the arm boot; the earlier per-arm gates were prompt-PPL + forced-NLL +
+  c1-canary. The cross-boot comparison at 02:47 surfaced the 2.9–92 PPL. Process fix: §21.6.
+
 ---
 
 ## 20. What is left
@@ -1151,7 +1209,7 @@ in §19.
 | 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
 | 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
 | 8 | **QSA native fused decode** | not a c8 fallback (retracted, §19.1 #11); a real native-fused arm is a separate phase: `QSA_FUSED_PREPARE=1` at TP8 (unproven; the `=0` workaround was a TP4 shape assert), guard `<=8`, capture-safety or eager-only, numeric gate | only after numeric/PPL validation at TP8; not a quick launch-count win | `notes/46` §0.7 |
-| 9 | **MTP as a serving mode** (low-concurrency only) | S1 **66.9 t/s** (+43 %), S2 **79.5 t/s** (+78 %) vs 45.5/44.6; c8 65.1 t/s aggregate (−55 %), b5/b6 ~52–58 t/s; KV −20–24 % (463 k vs 585 k tokens); a `quick_probe` scoreboard row is not usable (pooled-ITL metric is meaningless under multi-token steps, `notes/41` §3.4) | if a c1-dominated/voice-style workload is ever the target: batch-size-gate MTP (ON only when RUNNING ≤2), verify with the l3 S1/S2 cells + per-position acceptance; `num_spec_tokens=1` at c8 open; not a throughput lever | `notes/41` §3.4–§3.7/§5–§7 |
+| 9 | **MTP as a serving mode** (low-concurrency only) | S1 **66.9 t/s** (+43 %), S2 **79.5 t/s** (+78 %) vs 45.5/44.6; c8 65.1 t/s aggregate (−55 %), b5/b6 ~52–58 t/s; KV −20–24 % (463 k vs 585 k tokens); a `quick_probe` scoreboard row is not usable (pooled-ITL metric is meaningless under multi-token steps, `notes/41` §3.4) | if a c1-dominated/voice-style workload is ever the target: batch-size-gate MTP (ON only when RUNNING ≤2), verify with the l3 S1/S2 cells + per-position acceptance; `num_spec_tokens=1` at c8 open; not a throughput lever. The p2 acceptance collapse at batch ≥5 may or may not share the batch-8 corruption root cause (§19.3) — re-check after isolation | `notes/41` §3.4–§3.7/§5–§7 |
 
 ---
 
@@ -1290,6 +1348,26 @@ not the bottleneck — in-engine it was a fixed **13.3 s per call**, and one env
   effective-config diff between A/B arms (resolved `compilation_config`, env, `Using []`)
   should replace the by-eye check; and the git hooks / commit discipline (no `git add -A`,
   ≤5 MiB, docs-only commits) remain worth keeping.
+
+### 21.6 The batch-8 decode-output gate (added 02:47)
+
+The round-1 numerics gate (`notes/29` §P.4, `notes/44` §2) ran prompt PPL, batch-1 vs batch-8
+decode PPL, coherence and first-divergence. On the new build the first three boots' **batch-8
+decode PPL (2.9–92 vs 1.07–1.31 on the control) and degenerate texts** were not read as a gate
+until a cross-boot numerics comparison at 02:47 (§19.3). What changed from that point:
+
+* **Batch-8 decode PPL + greedy text coherence is a hard gate** for any config claiming
+  readiness, read **per stream** (the median of [2.88, 72.97, 3.36, 2.66, 4.51, 4.78, 2.99, 1.28]
+  hides a 73; a "median PPL" alone would have passed).
+* A c8-intra-identical diagnostic being False on the control does **not** excuse skipping c8
+  decode PPL/text inspection; teacher-forced prompt/NLL and batch-1 PPL are **not** a decode
+  gate — the corruption lives in multi-stream decode only.
+* **Isolation protocol before the final matrix:** one variable at a time on the same
+  binary/tree (A′ two-flag + legacy grid, then B/C); no "final config" claim, and no final
+  matrix run, until a clean batch-8 numerics boot identifies the cause.
+* The hold itself is recorded at the top of §17 (`<<FINAL_HOLD_STATUS>>`); this is the second
+  time a numerics check was treated as a diagnostic after the fact and the reason the gate is
+  now written as a hard precondition.
 
 ---
 
