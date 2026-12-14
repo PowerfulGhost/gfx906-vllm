@@ -28,8 +28,9 @@ Appendix A.5 for the folded table.
   `qwen4exp-dummy` 2-layer model, not the real 48-layer arch; real-path fills are **~15 ms =
   0.6 %** (`notes/33` §3.4/§8.4).
 * **Collectives**: **97** ARs in the graph (96 + 1 PLE AR) + 1 logits all-gather outside →
-  budget line **3.6 / 4.8 / 7.8 ms** @c1/c4/c8 *(rev-4 estimate; superseded by the rev-5 trace:
-  6.07 / 7.23 / 11.51 ms, 99 nccl nodes)*; `ar-fuse`'s push-8 is **pending** (L1 invalid;
+  budget line **3.6 / 4.8 / 7.8 ms** @c1/c4/c8 *(rev-4 static-map draft; superseded by the rev-5
+  trace: 6.07 / 7.23 / 11.51 ms, and by the rev-5.2 census: **98 ARs + 1 AG** = 96 layer ARs +
+  embedding AR at idx 0 + PLE AR + logits AG)*; `ar-fuse`'s push-8 is **pending** (L1 invalid;
   env-ON boot is the decider, `notes/45` §7/§8).
 * **②**: `GDN_GROUPED_MMVQ=1` is the one banked kernel-fusion win (−0.54 ms @c1 / −1.29 ms @c8
   e2e; L1 predicted −0.51/−1.93); grouping is otherwise exhausted (`notes/46`: only one dense
@@ -53,13 +54,26 @@ Appendix A.5 for the folded table.
   largest non-collective kernel at c1/c4 — attribution pending, flagged as the top ② candidate.
   The c8 "~38.7 ms unknown" is resolved into families.
 
-**Rev 5.1 — 2026-12-15 02:05.** 99-node read aligned with `ar-fuse`/`profile-decode`:
-**96 ARs + PLE AR + logits all-gather (last, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs) + 1 more
-post-model collective** (to be named from the trace). Transport-vs-skew split added (§5/§7③):
-trace collective = transfer floor 3.53 / 4.63 / 7.57 + **skew 2.54 / 2.60 / 3.94 ms**; a faster
-collective removes only ~2.2 ms @c1 / ~5.3 ms @c8 of transfer — the skew is a separate
-stream-ordering / replay-alignment lever, not transport. `ar-fuse`'s `notes/45` (`dda4abc71b`)
-agrees on the c8 byte set (9.22 ms), so both notes now carry the same budget (34.85 residual).
+**Rev 5.1 — 2026-12-15 02:05.** 99-node read aligned with `ar-fuse`/`profile-decode`.
+Transport-vs-skew split added (§5/§7③): trace collective = transfer floor 3.53 / 4.63 / 7.57 +
+**skew 2.54 / 2.60 / 3.94 ms**; a faster collective removes only ~2.2 ms @c1 / ~5.3 ms @c8 of
+transfer — the skew is a separate stream-ordering / replay-alignment lever, not transport.
+`ar-fuse`'s `notes/45` agrees on the c8 byte set (9.22 ms), so both notes carry the same budget
+(34.85 residual).
+
+**Rev 5.2 — 2026-12-15 02:20 (census correction, `ar-fuse` + `profile-decode` readout 01:23;
+`notes/45` `007aec0b48`).** The extra non-grid node is **not** a post-model collective — it is
+the **embedding all-reduce at idx 0** (`VocabParallelEmbedding.forward`,
+`vocab_parallel_embedding.py:596`, vocab-sharded `token_embd`): the first collective of the step,
+which carries the **13.3 / 17.6 / 13.5 ms** launch skew (removed as `skew` by the trace). **PLE
+is at `model.layers.1.ple` (layer 1), not layer 0** — corrected throughout (earlier revs' "layer
+0" was a 0-based index slip). Census: **99 = 96 layer ARs + embedding AR (idx 0) + PLE AR (layer
+1) + logits all-gather (idx 98, grid `[2,1,1]`) = 98 ARs + 1 AG**. Per-index medians: **steady
+idx 31–97 = 46.2 / 56.8 / 97.2 µs; early idx 1–30 = 75.0 / 90.9 / 125.2 µs** (c1 only ~+29 µs;
+c4/c8 heavier tails, multi-ms residual skew on nodes 1–2 in some steps); all-node median
+46.6 / 58.1 / 97.9 µs. Optimistic push ceiling if a one-shot push also shortens early-node flag
+propagation: **~3.1 ms @c1 / ~6.5–7.7 ms @c8** (transport-only stays ~2.2 / 5.3 ms; peer
+compute/launch skew remains) — folded into §7③/§8.
 
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
@@ -109,8 +123,11 @@ Evidence base:
    kernel launches. The 23:55 96-AR chain L1 (3.53 ms @c1 / 7.57 @c8) is the **transfer-only
    floor**; the real step pays 46.6 / 58.1 / 97.9 µs per collective node (6.07 / 7.23 / 11.51 ms
    at c1/c4/c8) because of peer-arrival skew and inflated early nodes. Split: trace = transfer
-   floor (3.53 / 4.63 / 7.57) + **skew 2.54 / 2.60 / 3.94 ms**; a faster collective removes only
-   ~2.2 / ~5.3 ms of transfer, the skew is a stream-ordering/replay-alignment lever.
+   floor (3.53 / 4.63 / 7.57) + **skew 2.54 / 2.60 / 3.94 ms** — the **embedding AR at idx 0**
+   alone carries the **13.3 / 17.6 / 13.5 ms** launch skew; steady nodes (idx 31–97) are
+   **46.2 / 56.8 / 97.2 µs**, early nodes (idx 1–30) **75.0 / 90.9 / 125.2 µs**. A faster
+   collective removes only ~2.2 / ~5.3 ms of transfer; the skew is a stream-ordering /
+   replay-alignment lever.
 4. **The batch-5–8 weight-sharing family is closed — all of it.** Dense: `Q8_MULTIVEC=1` is
    shipped (L1 c8 **9.38 → 5.07 ms**, best wide 4.78, fork 4.60; ≤0.5 ms e2e left, 82 % of bytes
    in N ≤ 1536 shards at 192–384 waves). HC: `hc-opt`'s final Q8 chain is **−0.10 ms at M=4 /
@@ -202,7 +219,7 @@ kernel profile is `profile-decode`'s queued run).
 | 6 | **QSA projections** (12 L: q+gate 1536, k 256, v 256, o 768 rows) | 91,914,240 | 87.7 | 0.120 | 3.3 % | inside attn_done 3.66 | ~30× (launch-bound) |
 | 7 | **lm_head** (vocab-sharded 1/8) | 84,428,800 | 80.5 | 0.110 | 3.1 % | not marked | n/a |
 | 8 | **indexer qk proj** (12 L, **BF16 replicated**) | 39,321,600 | 37.5 | 0.051 | 1.4 % | inside attn_done | n/a |
-| 9 | **PLE kv_proj** (layer 0 only, 12800×2560, `disable_tp` → replicated) | 34,816,000 | 33.2 | 0.045 | 1.3 % | ple_done 0.21 | 3.8× |
+| 9 | **PLE kv_proj** (single PLE layer at `model.layers.1.ple`; 12800×2560, `disable_tp` → replicated) | 34,816,000 | 33.2 | 0.045 | 1.3 % | ple_done 0.21 | 3.8× |
 | 10 | **GDN recurrent state** (36 L, fp32, read+write) | 29,417,472 | 28.1 | 0.038 | 1.1 % | inside out_proj | n/a |
 | 11 | **QSA sparse-attn gather** (12 L × 2048-token budget, depth-flat) | 25,165,824 | 24.0 | 0.033 | 0.9 % | inside attn_done | n/a |
 | 12 | **indexer cache read @D=512** (3 KB/context-token) | 1,572,864 | 1.5 | 0.002 | 0.1 % | — | — |
@@ -217,13 +234,15 @@ cannot be closed by bandwidth work, only by fewer/better kernels (§7 lever ②)
 "furthest from its own roof" ranking is therefore **HC ≫ routed experts > router > shared
 expert**, and *not* GDN/QSA despite their scary rows.
 
-**Collective count:** the FULL decode graph has **99 nccl nodes** (`profile-decode` trace),
-aligned with `ar-fuse` (`notes/45` `dda4abc71b`): **96 ARs** (2 per layer) + **1 PLE AR** at
-layer 0 (`common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) + **1 logits all-gather** (last
-node, grid `[2,1,1]`; 87.8 / 159.5 / 273.6 µs; 62 KB/rank in, 496 KB out @c1,
-`logits_processor.py:134`) + **1 more post-model collective** (`profile-decode` to name the
-last). The trace's skew-corrected collective bucket is **6.07 / 7.23 / 11.51 ms** at c1/c4/c8
-(§5) = transfer floor (3.53 / 4.63 / 7.57) + skew (2.54 / 2.60 / 3.94).
+**Collective count:** the FULL decode graph has **99 nccl nodes**, aligned with `ar-fuse` and
+`profile-decode`'s readout (`notes/45` `007aec0b48`): **96 layer ARs** (2 per layer) + **1
+embedding AR at idx 0** (`VocabParallelEmbedding.forward`, `vocab_parallel_embedding.py:596`,
+vocab-sharded `token_embd`; the first collective of the step, **13.3 / 17.6 / 13.5 ms** raw —
+the launch skew) + **1 PLE AR at `model.layers.1.ple`** (`common/ngram_embedding.py:182`; 5 KB
+@c1 / 40 KB @c8) + **1 logits all-gather** (idx 98, grid `[2,1,1]`; 87.8 / 159.5 / 273.6 µs;
+62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`) = **98 ARs + 1 AG**. The trace's
+skew-corrected collective bucket is **6.07 / 7.23 / 11.51 ms** at c1/c4/c8 (§5) = transfer
+floor (3.53 / 4.63 / 7.57) + skew (2.54 / 2.60 / 3.94).
 
 **FULL-graph trace update (supersedes the eager column as a ratio basis).** `profile-decode`'s
 trace gives real graph-mode per-family time at c1/c4/c8 (§5.1). Mapped to this table:
@@ -310,19 +329,21 @@ Only two terms in the ledger grow with context depth `D`:
 
 **The real-step split now exists.** `profile-decode`'s FULL-graph trace (rank 0, 15 graph
 launches each, 01:11; `/tmp/pd/adjust_B{1,4,8}.txt` + `.json`, `scratch/pd_adjust.py`; family
-map **provisional** — the 99-node breakdown is being confirmed with `ar-fuse`) gives per-family
+map **provisional** — the census is settled in rev 5.2: 98 ARs + 1 AG, §2) gives per-family
 device time at c1/c4/c8. It supersedes the 23:55 96-AR chain L1 as the *real-step* collective
 budget: the chain (96 back-to-back ARs in one graph: 36.8 / 48.2 / 78.9 µs → 3.53 / 4.63 /
 7.57 ms) is the **pure-transfer lower bound**; in the real step each AR pays peer-arrival /
-compute skew (+10–19 µs/call) and the early nodes are inflated (80–160 µs @c1, 140–200 µs @c8)
-by residual replay skew. **Split of the bucket: transfer floor 3.53 / 4.63 / 7.57 + skew
-2.54 / 2.60 / 3.94 ms** — the skew is peer-arrival / replay alignment, *not* transport.
+compute skew (+10–19 µs/call), the **idx-0 embedding AR carries the 13.3 / 17.6 / 13.5 ms launch
+skew** (removed as `skew` in the trace), and early nodes (idx 1–30) run **75.0 / 90.9 / 125.2 µs**
+median vs **46.2 / 56.8 / 97.2 µs** steady (idx 31–97). **Split of the bucket: transfer floor
+3.53 / 4.63 / 7.57 + skew 2.54 / 2.60 / 3.94 ms** — the skew is peer-arrival / replay
+alignment, *not* transport.
 
 | budget line | c1 | c4 | c8 | source |
 |---|---:|---:|---:|---|
 | **unprofiled step** (canonical) | **21.433** | **34.53** | **55.58** | `kfusion-gdn`; c4 = reval2 |
 | trace `busy_adj` (profiler on) | 22.83 | 35.56 | 58.73 | trace, median steady step (≈3–6 % above unprofiled) |
-| **collective bucket, skew-corrected** | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %) | 99 nccl nodes (96 AR + PLE + logits AG + 1 more post-model collective); per-node median **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; last node = logits AG 87.8 / 159.5 / 273.6 µs; = transfer floor + **skew 2.54 / 2.60 / 3.94 ms** |
+| **collective bucket, skew-corrected** | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %) | 99 nccl nodes = 96 layer AR + **embedding AR (idx 0, 13.3 / 17.6 / 13.5 ms raw)** + **PLE AR (layer 1)** + logits AG (idx 98, 87.8 / 159.5 / 273.6 µs); per-node median **steady idx 31–97 = 46.2 / 56.8 / 97.2 µs, early idx 1–30 = 75.0 / 90.9 / 125.2 µs** (all-node 46.6 / 58.1 / 97.9); = transfer floor + **skew 2.54 / 2.60 / 3.94 ms** |
 | — 96-AR chain L1 (transfer-only floor) | 3.53 | 4.63 | 7.57 | `ar-fuse` 23:55, §A.4 |
 | HBM at roof for the shipped byte set | 3.60 | 5.28 | 9.22 (MULTIVEC 7.094 GB) | §2 / §3 |
 | HIP-graph node floor | 2.5–2.6 | 2.5–2.6 | 2.8 | 1.26–1.41 µs/node; ≈1.2–1.5 k / 1.5–1.8 k nodes; smallest real GEMV node 3.74 µs |
@@ -382,7 +403,7 @@ norm_elem 9 %, gdn 7 %).**
 | long-context indexer / QSA | depth term = 0.52 ms HBM at 128 k vs a 24.0 ms measured step | **not a lever** (~2 % of step at 128 k; the +1.94 ms measured growth is 1.4 ms of top-k compute, still ≤9 %) |
 | HBM bandwidth in general | roof is 3.60 ms of a 21.43 ms step | **not a lever at batch 1**; *is* a lever at batch ≥5 because re-streaming makes bytes 2.25× |
 | expert offload / PCIe streaming | zero offload, all expert bytes in HBM; 376 MB/token | **closed** |
-| PLE host table | layer 0 only; 33 MB weights + a few host rows | **closed** |
+| PLE host table | one PLE layer (`model.layers.1.ple`); 33 MB weights + a few host rows | **closed** |
 | bf16 / dtype | fp16 already; bf16 is 1.96× slower | **closed** |
 | MoE kernel efficiency at M=1 | 376 MB at 531–545 GB/s = 0.69–0.71 ms; measured segment ≈10 ms at c4 includes 40 routes + AR + launch | **secondary** — worth ≤0.2 ms at c1 |
 | single-stream GEMV efficiency | the whole dense Q8 set is 743 MB → 0.97–1.6 ms at 468–660 GB/s | **secondary** (≤0.6 ms) |
@@ -453,25 +474,31 @@ collectives, HBM roof and node floor). What the 00:00 phase settled and what the
   large.
 
 ### ③ Collectives — **6.07 ms @c1 (28 %), 7.23 @c4 (21 %), 11.51 @c8 (21 %); transfer floor 3.53/4.63/7.57; no lever landed; push-8 pending**
-`profile-decode`'s FULL-graph trace (rev 5, §5): **99 nccl nodes/step** — 98 untagged (96 ARs +
-1 PLE AR at layer 0, `common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) **plus the logits
-all-gather** (grid `[2,1,1]`; 62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`). Per-node
-median **46.6 / 58.1 / 97.9 µs**, steady c1 nodes 42–50 µs, early nodes inflated 80–160 µs @c1 /
-140–200 µs @c8 by residual replay skew; skew-corrected bucket **6.07 / 7.23 / 11.51 ms**
-(26.6 / 20.3 / 19.6 % of `busy_adj`). The 23:55 96-AR chain L1 (3.53 / 4.63 / 7.57 ms) is the
-**pure-transfer floor**: the real step adds ~10–19 µs/call of peer-arrival/compute skew plus the
-early-node inflation. "The original 6.5 ms was close at c1 and understated c8."
+`profile-decode`'s FULL-graph trace (rev 5, §5): **99 nccl nodes/step = 98 ARs + 1 AG** — **96
+layer ARs** (2 per layer) + **1 embedding AR at idx 0** (`VocabParallelEmbedding.forward`,
+`vocab_parallel_embedding.py:596`; first collective of the step, **13.3 / 17.6 / 13.5 ms** raw —
+the launch skew) + **1 PLE AR at `model.layers.1.ple`** (`common/ngram_embedding.py:182`; 5 KB
+@c1 / 40 KB @c8) + **1 logits all-gather** (idx 98, grid `[2,1,1]`; 87.8 / 159.5 / 273.6 µs;
+62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`). Per-index medians: **steady idx
+31–97 = 46.2 / 56.8 / 97.2 µs; early idx 1–30 = 75.0 / 90.9 / 125.2 µs** (c1 only ~+29 µs; c4/c8
+heavier tails, multi-ms residual skew on nodes 1–2 in some steps); all-node median
+46.6 / 58.1 / 97.9 µs. Skew-corrected bucket **6.07 / 7.23 / 11.51 ms** (26.6 / 20.3 / 19.6 % of
+`busy_adj`). The 23:55 96-AR chain L1 (3.53 / 4.63 / 7.57 ms) is the **pure-transfer floor**:
+the real step adds ~10–19 µs/call of peer-arrival / compute skew plus the early-node inflation
+and the idx-0 skew. "The original 6.5 ms was close at c1 and understated c8."
 * 96→48 concat: **dead** — attn AR → HC `combine_and_mix` → MoE AR is strictly serial, so the
   payloads are not independent; concatenating would feed the MoE an unreduced attention output
   (different math). Its hypothetical price at the real per-node cost: 48 × 46.6 ≈ **2.2 ms @c1**
   / 48 × 97.9 ≈ **4.7 ms @c8** — still not implementable. `NCCL_ALGO=Tree` closed (83.5 vs
   83.8 µs @5 KB; worse ≥10 KB); `Simple` 137 µs @5 KB.
-* **Transport vs skew** (as `ar-fuse`/`profile-decode` split it): the bucket = transfer floor
-  (3.53 / 4.63 / 7.57) + **skew 2.54 / 2.60 / 3.94 ms** (peer-arrival / replay alignment). A
-  faster collective removes only the transfer part — 99 × (36.8 → ~15 µs) ≈ **2.2 ms @c1**,
-  99 × (78.9 → ~25 µs) ≈ **5.3 ms @c8**; the skew is a **separate stream-ordering /
-  replay-alignment lever** (not transport; the prefill tail is the same story, per the lead's
-  P4). Chasing transport alone is therefore worth at most ~2.2 ms @c1.
+* **Transport vs skew**: the bucket = transfer floor (3.53 / 4.63 / 7.57) + **skew
+  2.54 / 2.60 / 3.94 ms** (peer-arrival / replay alignment, incl. the idx-0 launch skew). A
+  faster collective removes only the transfer part — **transport-only ~2.2 ms @c1 / ~5.3 ms
+  @c8**; **optimistically, if a one-shot push also shortens early-node flag propagation:
+  ~3.1 ms @c1 / ~6.5–7.7 ms @c8** (peer compute/launch skew remains). The skew itself is a
+  separate **stream-ordering / replay-alignment** lever (not transport; the prefill tail is the
+  same story, per the lead's P4). Chasing transport alone is therefore worth at most ~2.2 ms
+  @c1 / ~5.3 ms @c8.
 * **Push-8 custom AR is pending** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, extended to 4/6/8 PCIe ranks,
   default-OFF, `notes/45` §5): its L1 was **invalid** (5 KB eager RCCL jumped 95.9 µs → 851 ms
   after `import vllm`; the in-graph run had a one-rank spin), so the **env-ON engine boot is the
@@ -564,6 +591,12 @@ the unreachable dense byte-roof term. Note that even a perfect engine cannot rea
 figure, because top-10 routing makes expert reads per-token; any plan quoting 1948 as "the
 ceiling" would be wrong.
 
+**If the push-8 custom AR lands** (§7③): transport-only saving ~2.2 ms @c1 / ~5.3 ms @c8 moves
+the ideal-byte-set ceiling to **c1 134 t/s, c8 595 t/s**; optimistically, if it also shortens
+early-node flag propagation (~3.1 ms @c1 / ~6.5–7.7 ms @c8), **c1 152 t/s, c8 ~650–725 t/s**
+(peer compute/launch skew remains). These are *potential* numbers — push-8 is unmeasured on the
+engine (env-ON boot pending).
+
 For reference, the same ledger at **batch 1** says 278 tok/s HBM-only, **103 tok/s** with the
 trace collective (3.60 + 6.07 = 9.67 ms; the 96-chain floor would say 140), **45.6 tok/s**
 measured — a 2.3× gap. With the trace families the c1 step is 6.07 collective + 3.60 HBM +
@@ -586,7 +619,7 @@ first test. At **batch 4** the arithmetic gives 4.06 GB → 5.28 ms + 7.23 ms tr
 | prefill ledger (4096 tok, 2457.8 ms) | **medium-high** — expert 601 (24.5 %), HC 335.9 (13.7 %), dense ~240 (9.8 %), fills ~15 (0.6 %) measured; **residual ~1260 (51 %) unattributed** | residual split unknown: if GDN chunked/collectives are big, the P4 trace changes the ranking of prefill levers | **P4** profile (one 4096-token prefill, all 8 ranks; `bench/analyze_prefill_profile.py`) |
 | dense repack is available, +3.57 %, default-OFF | **high** — arm measured (`notes/29` §5.2); flag absent from canonical env (`bench/quick_probe.py`, scoreboard env_sha) | a newer build could have changed the kernel; re-check `VLLM_GFX906_Q8_REPACK_MMQ` default | one `quick_probe` boot with the flag |
 | MoE bandwidth recovery ≤ +14 % prefill | **medium** — 601 ms at 45–48 % of roof; the wide tile was negative, a two-phase load is untested | the PR #21698 pattern may not transfer to the MoE kernel | L1 probe of `load_tiles_q8_0` on `w1`/`w2` |
-| collective line = **trace 6.07 / 7.23 / 11.51 ms** (99 nccl nodes; per-node median 46.6/58.1/97.9 µs); 96-chain L1 3.53/4.63/7.57 = transfer floor | **medium** — FULL-graph trace 01:11 (`/tmp/pd/adjust_B{1,4,8}.txt`), skew-corrected; family map provisional, 99-node breakdown being confirmed with `ar-fuse`; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step | the 99-node census (98 untagged + AG) could still hide one non-AR node; the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends | confirm node census + PLE/AG counts; env-ON push-8 boot |
+| collective line = **trace 6.07 / 7.23 / 11.51 ms**; **99 nodes = 98 ARs + 1 AG** (96 layer ARs + embedding AR idx 0 + PLE AR `model.layers.1.ple` + logits AG idx 98); steady idx 31–97 = 46.2/56.8/97.2 µs, early 1–30 = 75.0/90.9/125.2 µs, idx 0 = 13.3/17.6/13.5 ms raw; 96-chain L1 3.53/4.63/7.57 = transfer floor, skew 2.54/2.60/3.94 | **high** (census fixed by `profile-decode` 01:23 + `ar-fuse` `notes/45` `007aec0b48`); **medium** on the skew split (depends on the `skew` estimator; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step) | the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends; the skew/transport boundary is a modelling choice | confirm the last-node census with the raw trace; env-ON push-8 boot (retry after mtp) |
 | trace family map (c1: gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03) | **medium-high** — sums to busy_adj; HC 11.50 @c8 matches the HC L1 11.837; routed experts 1.27 vs 0.489 roof; **provisional** classification | family boundaries are heuristic (`_hc_gemv` lands in gemm_dense, `hc` includes hc_norm; `Cijk` could be another projection set) | `profile-decode` confirms family mapping; kernel-name gate list |
 | **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8, fixed across batch** (+ 12-call `triton_matmul` 1.35 ms @c8) | **medium** (observed timing) / **low** (attribution): 36 = GDN layers, 12 = QSA layers → likely o_proj/out_proj running fp16 rocBLAS instead of a Q8 GEMV | could be a different per-layer fp16 matmul (e.g. a dequantized projection or a workspace path); a fix may not be a simple flag | `profile-decode` stack/tree attribution, or a probe of `VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV` / a Q8-MMVQ route on out_proj; if confirmed it is the top ② item |
 | the c8 step outside dense+HC (~32 ms kernel block) | **medium** — trace families: gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83 | **MoE at 8 rows is 7.95 ms, not 20–30 ms** — so `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is worth ≤~2 ms at c8, not a top lever; the real weight is gemm_dense/HC/norm_elem | one boot with `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` to price it; `Cijk` attribution |
@@ -608,7 +641,7 @@ indexer   = 12 × 640·2560 × 2 (BF16)                                =  39,321
 hc        = 48 × 2 × (320·10240 + 10240·336) × 2 B + 2·320·10240·2 B = 1,302,855,680 B
 lm_head   = 248320/8 · 2560 × 34/32                                 =  84,428,800 B
 router    = 48 × 512·2560 × 4 B (F32)                               = 251,658,240 B
-ple       = 12800·2560 × 34/32 (layer 0)                            =  34,816,000 B
+ple       = 12800·2560 × 34/32 (one PLE layer, model.layers.1.ple)   =  34,816,000 B
 attn      = 12 × 2048 × 256 × 2(K/V) × 2 B + 12·2·256·2 B           =  25,178,112 B
 gdn_state = 2 × 36 × (6·128·128·4 + 3·1280·4)                       =  29,417,472 B
 indexer_c = 3072 · D  (D=512 → 1,572,864 B)
@@ -672,25 +705,33 @@ in-graph chain (96 back-to-back ARs = the 48-layer × 2 decode count; fp16 sum e
   **closed dead ends, do not re-test**;
 * remaining AR levers: multi-stream overlap (≤3.5 ms @c1, untested) or a faster transport
   (none demonstrated).
-**Collective count and real-step budget (`profile-decode` FULL trace, 01:11; `ar-fuse`).**
-The graph has **99 nccl nodes**, aligned with `ar-fuse` (`notes/45` `dda4abc71b`): **96 ARs**
-(2 per layer) + **1 PLE AR** at layer 0 (5 KB @c1 / 40 KB @c8, `common/ngram_embedding.py:182`)
-+ **1 logits all-gather** (last node, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs; 62 KB/rank in,
-496 KB out @c1, `logits_processor.py:134`) + **1 more post-model collective** (`profile-decode`
-to name it). **The trace supersedes the chain L1 as the real-step AR budget**: skew-corrected
-collective bucket **6.07 / 7.23 / 11.51 ms** at c1/c4/c8 (26.6 / 20.3 / 19.6 % of `busy_adj`
-22.83 / 35.56 / 58.73), per-node median **46.6 / 58.1 / 97.9 µs** (steady c1 42–50 µs; early
-nodes inflated 80–160 µs @c1 / 140–200 µs @c8 by residual peer-arrival / replay skew after the
-first node's 17–19 ms skew is removed). The 23:55 chain L1 (3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 /
-78.9 µs) is therefore the **pure-transfer lower bound**, not the real-step cost: the real step
-adds ~10–19 µs/call of peer-arrival / compute skew plus the early-step inflation. "The original
+**Collective count and real-step budget (`profile-decode` FULL trace, 01:11; `ar-fuse`;
+census fixed in `notes/45` `007aec0b48`).**
+The graph has **99 nccl nodes = 98 ARs + 1 AG**, aligned with `ar-fuse`: **96 layer ARs** (2 per
+layer) + **1 embedding AR at idx 0** (`VocabParallelEmbedding.forward`,
+`vocab_parallel_embedding.py:596`; vocab-sharded `token_embd`; the first collective of the step,
+**13.3 / 17.6 / 13.5 ms** raw — the launch skew) + **1 PLE AR at `model.layers.1.ple`**
+(`common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) + **1 logits all-gather** (idx 98, grid
+`[2,1,1]`, 87.8 / 159.5 / 273.6 µs; 62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`).
+(The rev-5 "one more post-model collective" was wrong; the earlier rev-4 static-map draft "97
+ARs + 1 AG" omitted the embedding AR.) **The trace supersedes the chain L1 as the real-step AR
+budget**: skew-corrected collective bucket **6.07 / 7.23 / 11.51 ms** at c1/c4/c8 (26.6 / 20.3 /
+19.6 % of `busy_adj` 22.83 / 35.56 / 58.73), per-index medians **steady idx 31–97 = 46.2 / 56.8 /
+97.2 µs; early idx 1–30 = 75.0 / 90.9 / 125.2 µs** (c1 only ~+29 µs over steady; c4/c8 heavier
+tails, multi-ms residual skew on nodes 1–2 in some steps; all-node median 46.6 / 58.1 / 97.9 µs);
+the first-node raw duration is the **embedding AR's 13.3 / 17.6 / 13.5 ms** launch skew, removed
+by the trace's `skew` column. The 23:55 chain L1 (3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 / 78.9 µs)
+is therefore the **pure-transfer lower bound**, not the real-step cost: the real step adds
+~10–19 µs/call of peer-arrival / compute skew plus the early-node inflation. "The original
 6.5 ms was close at c1 and understated c8 (11.5 ms)." **Split: transfer floor + skew
 2.54 / 2.60 / 3.94 ms.** Consequences: §5 budget line = 6.07 / 7.23 / 11.51 ms; AR-constrained
 ceilings **103 / 320 / 427 tok/s** (c1/c4/c8; c8 386 on the shipped MULTIVEC dense set, and
-~350–360 with the measured dense floor); a faster collective can remove only the transfer part:
-99 × (36.8 → ~15 µs) ≈ 2.2 ms @c1, 99 × (78.9 → ~25 µs) ≈ 5.3 ms @c8 — the skew stays and is a
-stream-ordering / replay-alignment lever. The concat idea's hypothetical price at real per-node
-cost is 48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈ 4.7 ms @c8 — still dead (serial chain).
+~350–360 with the measured dense floor). A faster collective removes only the transfer part:
+**transport-only ~2.2 ms @c1 / ~5.3 ms @c8**; **optimistically, if a one-shot push also shortens
+early-node flag propagation: ~3.1 ms @c1 / ~6.5–7.7 ms @c8** (peer compute/launch skew remains) —
+ceilings then **c1 134 / c8 595** (transport-only) and **c1 152 / c8 ~650–725** (optimistic). The
+concat idea's hypothetical price at real per-node cost is 48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈
+4.7 ms @c8 — still dead (serial chain).
 
 **Push-8 custom AR — pending (do not quote a number).** `notes/45` §5 extends the TP2 push
 one-shot to 4/6/8 PCIe ranks behind `VLLM_GFX906_CUSTOM_AR_PUSH=1` (default OFF; 13.2 µs vs
@@ -743,16 +784,16 @@ the measured constants at the top of this note. No GPU needed.
 | dense two-plane repack | **+3.57 % prefill** (2454.7→2370.0 ms; P1 +3.03 %), **default-OFF**, `VLLM_GFX906_Q8_REPACK_MMQ` — **not in the canonical env** | `notes/29` §5.2; `bench/quick_probe.py` |
 | MoE bandwidth recovery | 601 ms at 45–48 % of roof → **~350 ms / ≤ +14 % prefill** ceiling, **not attempted**; `w2` (K=96) 349 GB/s is the worse half | `notes/33` §6/§8.4 |
 | fills | real-path **~15 ms = 0.6 %**; retraction: `/tmp/p8d` "220 fills × 0.326 ms" is the 2-layer dummy (`qwen4exp-dummy`), the real 48-layer trace has zero `FillFunc` | `notes/33` §3.4/§5/§8.4; `notes/27` §6 |
-| collectives | **97 ARs** (96 + PLE at layer 0) + **1 logits all-gather** outside → **3.6/4.8/7.8 ms** | `notes/45` §0.1 |
+| collectives (rev-4 draft) | **97 ARs** (96 + PLE at layer 0) + **1 logits all-gather** outside → **3.6/4.8/7.8 ms** — static-map draft; **corrected in rev 5.2: 98 ARs + 1 AG** (adds the embedding AR at idx 0; PLE at `model.layers.1.ple`) | `notes/45` §0.1; `007aec0b48` |
 | push-8 custom AR | **pending**; L1 invalid (eager 5 KB RCCL 95.9 µs → 851 ms after `import vllm`; in-graph one-rank spin); env-ON boot decides | `notes/45` §7/§8; lead hand-off 01:00 |
 
 #### Rev 5 (2026-12-15 01:35) — FULL-graph trace supersedes the chain L1 as the real-step collective budget
 
 | measurement | value | source |
 |---|---|---|
-| nccl nodes/step | **99** = 96 ARs + PLE AR + logits all-gather (last, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs @c1/c4/c8) + **1 more post-model collective** (to be named) | `profile-decode` trace 01:11, `/tmp/pd/adjust_B{1,4,8}.txt`; `ar-fuse` 01:16 + `notes/45` `dda4abc71b` |
+| nccl nodes/step | **99 = 98 ARs + 1 AG** = 96 layer ARs + **embedding AR (idx 0, 13.3 / 17.6 / 13.5 ms raw)** + **PLE AR (`model.layers.1.ple`)** + logits all-gather (idx 98, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs) — rev 5.2 correction; the "one more post-model collective" of rev 5 was the embedding AR | `profile-decode` 01:23; `ar-fuse` 02:15; `notes/45` `007aec0b48` |
 | skew-corrected collective bucket | **6.07 ms @c1 (26.6 % of busy_adj 22.83 ms), 7.23 @c4 (20.3 %), 11.51 @c8 (19.6 %)** | same |
-| per-node median / steady nodes | **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; early nodes 80–160 µs @c1 / 140–200 µs @c8 inflated (first-node 17–19 ms skew removed) | same |
+| per-index medians | **steady idx 31–97 = 46.2 / 56.8 / 97.2 µs; early idx 1–30 = 75.0 / 90.9 / 125.2 µs** (c1 only ~+29 µs; c4/c8 heavier tails, multi-ms residual skew on nodes 1–2); all-node 46.6 / 58.1 / 97.9 µs; **idx 0 embedding AR = 13.3 / 17.6 / 13.5 ms** (launch skew, removed) | `profile-decode` 01:23; `ar-fuse` 02:15 |
 | chain L1 (96 ARs in one graph) | 3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 / 78.9 µs — **transfer-only lower bound**, not the real-step cost | `ar-fuse` 23:55, §A.4 |
 | transport vs skew | trace = transfer floor + **skew 2.54 / 2.60 / 3.94 ms**; faster collective removes only ~2.2 ms @c1 / ~5.3 ms @c8 of transfer; skew = separate stream-ordering/replay-alignment lever | `ar-fuse` `notes/45` §4/§9; this note §5/§7③ |
 | trace family map @c1 | collective 6.07, gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe_expert 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03 (sum 22.76 ≈ 22.83; 1996 kernels) | trace; provisional |
@@ -763,3 +804,14 @@ the measured constants at the top of this note. No GPU needed.
 | revised budget | c1 21.433 = 6.07 + 3.60 + 2.6 + **9.17** (302 GB/s); c4 34.53 = 7.23 + 5.28 + 2.6 + **19.42** (209 GB/s); c8 55.58 = 11.51 + 9.22 + 2.8 + **32.05** (221 GB/s). ar-fuse's 27.76 c8 residual charges the pre-MULTIVEC 16.31 ms byte set; the shipped 7.094 GB → 9.22 ms → residual 34.85 | this note, §5 |
 | AR-constrained ceilings | **c1 103 tok/s, c4 320, c8 427** on the ideal byte set; **386** on the shipped MULTIVEC dense set (8/(9.22+11.51)); ~350–360 with the measured dense floor (chain floor would say 140 / 404 / 540) | this note, §8 |
 | push-8 custom AR | **pending**; L1 invalid (5 KB eager RCCL 95.9 µs → 851 ms after `import vllm`; in-graph one-rank spin); env-ON boot retry after mtp (~01:55–02:00) is the decider | `notes/45`; lead hand-off 01:00 |
+
+#### Rev 5.2 (2026-12-15 02:20) — 99-node census corrected; per-index medians; optimistic push ceiling
+
+| item | value | source |
+|---|---|---|
+| census | **99 = 96 layer ARs + embedding AR (idx 0) + PLE AR (`model.layers.1.ple`) + logits AG (idx 98, grid `[2,1,1]`) = 98 ARs + 1 AG** | `profile-decode` readout 01:23; `ar-fuse` 02:15; `notes/45` `007aec0b48` |
+| what was wrong in rev 5 | "1 more post-model collective" is the **embedding AR at idx 0** (`VocabParallelEmbedding.forward`, `vocab_parallel_embedding.py:596`, vocab-sharded `token_embd`); PLE is at **`model.layers.1.ple` (layer 1)**, not layer 0; rev-4's "97 ARs + 1 AG" was a static-map draft that omitted the embedding AR | same |
+| idx-0 skew | embedding AR raw = **13.3 / 17.6 / 13.5 ms** median @c1/c4/c8 — the launch skew removed by the trace's `skew` column | `profile-decode` 01:23 |
+| per-index medians | steady **idx 31–97 = 46.2 / 56.8 / 97.2 µs**; early **idx 1–30 = 75.0 / 90.9 / 125.2 µs** (c1 only ~+29 µs; c4/c8 heavier tails, multi-ms residual skew on nodes 1–2 in some steps); all-node 46.6 / 58.1 / 97.9 µs | same |
+| optimistic push ceiling | transport-only stays ~2.2 ms @c1 / ~5.3 ms @c8; **optimistic (one-shot push also shortens early-node flag propagation): ~3.1 ms @c1 / ~6.5–7.7 ms @c8**; peer compute/launch skew does not go away | `ar-fuse` 02:15; `notes/45` |
+| ceilings if push-8 lands | transport-only → **c1 134 t/s, c8 595 t/s** (ideal byte set); optimistic → **c1 152 t/s, c8 ~650–725 t/s**; these are potential, push-8 is unmeasured on the engine (env-ON boot pending) | this note §7③/§8 |

@@ -105,11 +105,14 @@ show('c1 ledger', total, 1)
 MEAS = {'c1': 21.433, 'c4': 34.53, 'c8': 55.58}
 BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}          # shipped byte sets (§2/§3)
 # FULL-graph trace (profile-decode, 01:11; /tmp/pd/adjust_B{1,4,8}.txt): 99 nccl nodes/step
-# = 96 ARs + PLE AR + logits all-gather (last, grid [2,1,1], 87.8/159.5/273.6 us) + 1 more
-# post-model collective (to be named). Skew-corrected collective bucket 6.07 / 7.23 / 11.51 ms;
-# per-node median 46.6 / 58.1 / 97.9 us. Real-step cost; the 23:55 96-AR chain L1 is the
-# transfer-only lower bound. Split: trace = floor + skew (2.54 / 2.60 / 3.94 ms); a faster
-# collective removes only the transfer part (~2.2 ms @c1 / ~5.3 ms @c8).
+# = 98 ARs + 1 AG = 96 layer ARs + embedding AR (idx 0) + PLE AR (model.layers.1.ple) +
+# logits all-gather (idx 98, grid [2,1,1], 87.8/159.5/273.6 us). Skew-corrected collective
+# bucket 6.07 / 7.23 / 11.51 ms; steady idx 31-97 = 46.2/56.8/97.2 us, early idx 1-30 =
+# 75.0/90.9/125.2 us, all-node 46.6/58.1/97.9 us; idx-0 embedding AR raw = 13.3/17.6/13.5 ms
+# (launch skew, removed). Real-step cost; the 23:55 96-AR chain L1 is the transfer-only lower
+# bound. Split: trace = floor + skew (2.54/2.60/3.94 ms); a faster collective removes only the
+# transfer part (~2.2 ms @c1 / ~5.3 ms @c8); optimistic push (also shortens early-node flag
+# propagation) ~3.1 ms @c1 / ~6.5-7.7 ms @c8.
 COL_TRACE = {1: 6.07, 4: 7.23, 8: 11.51}
 COL_FLOOR = {1: 3.53, 4: 4.63, 8: 7.57}   # 96-AR chain in one graph (ar-fuse L1)
 # HIP graph node cost on MI50 = 1.26 us/node (fill_) / 1.41 (add_); inventory ~1.2-1.5 k c1,
@@ -132,6 +135,13 @@ for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
     print(f"  {lab:12s} HBM {ms(b):5.2f} | +trace {COL_TRACE[s_]:5.2f} = {ms(b)+COL_TRACE[s_]:5.2f} ms "
           f"-> {s_/(ms(b)+COL_TRACE[s_])*1e3:6.1f} tok/s | +floor {COL_FLOOR[s_]:4.2f} = "
           f"{ms(b)+COL_FLOOR[s_]:5.2f} ms -> {s_/(ms(b)+COL_FLOOR[s_])*1e3:6.1f} tok/s")
+
+print("\nif the push-8 one-shot custom AR lands (potential; env-ON boot pending):")
+print("  transport-only saving ~2.2 ms c1 / ~5.3 ms c8 -> c1 %.0f t/s, c8 %.0f t/s"
+      % (1/(3.60+(6.07-2.2))*1e3, 8/(7.24+(11.51-5.3))*1e3))
+print("  optimistic (also shortens early-node flag propagation ~3.1 / 6.5-7.7 ms) -> "
+      "c1 %.0f t/s, c8 %.0f-%.0f t/s"
+      % (1/(3.60+(6.07-3.1))*1e3, 8/(7.24+(11.51-7.7))*1e3, 8/(7.24+(11.51-6.5))*1e3))
 
 print("\ntransport-vs-skew split (trace - transfer floor):")
 for s_ in (1, 4, 8):
