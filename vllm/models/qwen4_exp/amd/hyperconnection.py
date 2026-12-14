@@ -87,6 +87,20 @@ def _hc_mix_chunk_rows() -> int:
     return _NATIVE_HC_MIX_ROWS
 
 
+def _hc_prefill_layout_enabled() -> bool:
+    """Feed the >8-row HC projections as a row-major operand (default off).
+
+    `F.linear(x, W)` hands rocBLAS a transposed-B GEMM; for the HC prefill
+    shapes (N=336 / N=10240, K=10240 / K=320) that picks a 7.7-TFLOPS Tensile
+    tile, while the same FLOPs with a row-major transposed operand reach
+    13.3 TFLOPS. The copy is per call (~13 MB/mix, ~0.1 % of prefill), so no
+    resident transposed weight copy is kept. Prefill only: decode uses the
+    fused native op. Not for LoRA serving, where the Linear wrapper carries
+    the adapter delta.
+    """
+    return os.getenv("VLLM_QWEN4EXP_HC_PREFILL_LAYOUT", "0") == "1"
+
+
 def _hc_final_native_enabled() -> bool:
     """Run the final (use_combine=False) mixer through the fused op too."""
     return os.getenv("VLLM_QWEN4EXP_HC_FINAL_NATIVE", "0") == "1"
@@ -426,6 +440,10 @@ class GatedResidual(nn.Module):
         return lowrank, injection
 
     def _hc_project_down(self, xn: torch.Tensor) -> torch.Tensor:
+        if _hc_prefill_layout_enabled() and not self._hc_q8_dropped:
+            weight = self._hc_down_weight()
+            if weight is not None:
+                return torch.matmul(xn, weight.t().contiguous())
         if not self._hc_q8_dropped:
             if self.use_combine:
                 return self.input_mix_weight_down_block_inject(xn)

@@ -630,3 +630,86 @@ attempted in the queue-limited window:
    phase-A cost are amortised over 4 outputs and 4-wave CTAs schedule better than 1-wave ones.
 The honest next step is L1 on those two variants before any further e2e; the numbers above are the
 baseline they must beat (up-gate <= 25 us, ideally ~13-15 us for the full -2.5 ms).
+
+---
+
+## 11. Addendum — the HC prefill GEMMs: B-operand layout (measured 5.0 % prefill, Python-only)
+
+*Found by `moerepack` in the P4 4096-token engine trace, priced by its 1-GPU A/B, implemented in
+`hyperconnection.py` behind `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT` (default OFF). This is the prefill
+half of the HC lever that §10.4 closed as "not a precision lever": it is not precision, it is the
+rocBLAS tile selected by the B-operand layout.*
+
+### 11.1 What the trace shows and what the A/B proves
+
+Engine prefill path, per HC mix, M=4096: `_hc_combine_norm` -> down+inject GEMM -> `_hc_silu` ->
+up GEMM -> `_hc_gate_mix`. The down+inject call costs **3.66 ms/mix** in the trace (97 calls =
+354.7 ms) and the up **1.51 ms/mix** (96 calls = 145.1 ms). The down+inject is **1.7x slower than
+the achievable tile for the same FLOPs**, and the only difference is the operand layout.
+
+| arm (M=4096, one MI50, copy included, median of 5) | ms/mix | TFLOPS | % 26.4-TF roof | Cijk kernel |
+|---|---:|---:|---:|---|
+| **D** `F.linear(x, W[336,10240])` = engine today | **3.768** | 7.5 | 28 | `Alik_Bljk_HHS_BH_MT128x64x16_SE` |
+| **D** `torch.matmul(x, W.T)` (non-contiguous B) | 3.778 | 7.5 | 28 | same slow tile |
+| **D** `x @ W.t().contiguous()` (**shipped form**) | **2.477** | **11.4** | **43** | `Ailk_Bljk_HHS_BH_MT128x128x16_SE` |
+| **D** `x @ WT` pre-allocated row-major `[10240,336]` (ceiling) | 2.133 | 13.2 | 50 | `Ailk_Bljk_HHS_BH_MT128x128x16_SE` |
+| D padding test 324 vs 336 | 3.740 / 2.125 | — | — | padding is free |
+| D `.t().contiguous()` copy alone (price of the per-call transpose) | 0.362 | — | — | generic strided copy, ~38 GB/s |
+| **U** `F.linear(lowrank, W[10240,320])` = engine today | **1.544** | 17.4 | 66 | `Alik_Bljk_HHS_BH_MT128x128x32_SN` |
+| **U** `lowrank @ W.t().contiguous()` | 1.571 | 17.1 | 65 | already-fast tile, slightly slower |
+| **U** pre-allocated `[320,10240]` (ceiling) | 1.433 | 18.7 | 71 | — |
+
+So: it is the **B-operand memory layout** (contiguous row-major `[K,N]` selects
+`MT128x128x16_SE`; the non-contiguous `W.T` selects `MT128x64x16_SE`), not M, not padding, not
+`F.linear` itself. Two pitfalls the table settles: non-contiguous `torch.matmul(x, W.T)` is the
+*same slow tile* (a silent no-op "fix"), and the up projection already uses the fast tile (a
+transposed operand makes it 1.7 % slower).
+
+### 11.2 Shipped choice: option (A), down-only per-call transpose
+
+`x @ W.t().contiguous()` for the **down+inject projection only**, inside the >8-row path
+(`_hc_project_down`); the up projection stays `F.linear`; the decode path is untouched (it uses the
+fused native op). The transpose is per call (6.9 MB/mix, 0.362 ms/mix) so there is **no resident
+transposed copy**: no extra weight memory, no KV-pool change, no `_C` rebuild.
+
+Expected in-engine saving: the trace's 3.66 -> the A/B's 2.477 form, x96/97 mixes = **~-120 ms** on
+a 2 455 ms prefill step (**~5 %**); acceptance for the boot is `prefill_4096 >= 1700 tok/s` (from
+1666.5, i.e. only -49 ms needed).
+
+Rejected alternatives, recorded with their numbers so nobody re-costs them:
+* **(B) cache a pre-transposed row-major down weight** (+661 MB/rank replicated = 6.88 MB x 96):
+  saves a further 33 ms (157 vs 124) but cuts directly into the ~3 GiB of KV headroom (lead's
+  accounting: ~29 % of the ~584 k-token pool); not worth 33 ms of prefill. If a **fast tiled
+  transpose** ever exists at load time the memory question could be revisited — torch's generic
+  `W.t().contiguous()` runs at only 38 GB/s, so a per-call cache is not free either.
+* **(C) both projections cached**: -167.6 ms for +1.29 GB/rank; the up part buys only 10.7 ms for
+  629 MB. No.
+* **Non-contiguous `torch.matmul(x, W.T)`**: same slow tile as today, zero win.
+
+### 11.3 Numerics
+
+Identical fp16 inputs and fp32 accumulation; the change is only the rocBLAS tile, hence the K
+reduction order. This is the same class of difference the engine already incurs when a shape change
+selects another tile. CPU bound (`scratch/l0_gemm_order.py`, fp16 inputs, fp32 accumulation,
+one BLAS order vs a 128-wide chunked reduction; M=64, K=10240, N=336): the order-only difference in
+fp32 is **3.0e-7 relative (max |d| 4.2e-7)**, and after the fp16 output rounding it is **1.0e-5
+relative, max |d| 2.4e-4 = 1 fp16 ulp at the reference RMS of 0.25, with 0.17 % of elements
+differing by one ulp**. The boot's c1/c8 unchanged is the acceptance; a greedy/PPL comparison on the
+boot is the end-to-end check if one is taken.
+
+### 11.4 Provenance note for the boot row
+
+The boot that measures this arm shows **`bin_stale=1`** by construction: the commit is Python-only
+after the `.so` was built, so `_C.abi3.so` mtime is older than the newest commit. The binary is the
+same `b4fe2226cb37...`, `git diff a154805d8d..HEAD -- csrc` is empty, and the only engine-code delta
+is this default-OFF Python flag; the later `gdn-outproj` rebuild resets the mtime and post-build
+boots are `bin_stale=0`. **Result:** boot pending at commit time; the measured row is appended
+below once the combined `hc-mmq` boot reports.
+
+### 11.5 The remaining prefill HC cost (not in tonight's scope)
+
+The same P4 trace prices the HC elementwise chain at **94 ms/step**: `hc_combine_norm` 66.8 ms
+(95 calls x 0.70), `hc_gate_mix` 25.3 ms (97 x 0.26), `hc_silu` 1.6 ms — ~60 % of their byte roof,
+and 95+97+97 launches per prefill chunk. With the GEMM fix the HC prefill total goes from ~594 ms
+(24.3 % of the step) to ~470 ms (~19 %); the elementwise chain is then the dominant remainder and
+fusing/narrowing it (or the 8-row/pad layout work) is the next contained target after this one.
