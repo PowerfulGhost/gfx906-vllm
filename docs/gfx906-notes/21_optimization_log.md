@@ -219,3 +219,23 @@ config therefore serves at most 2 concurrent sequences. Warmup windows show 4-wa
 
 **TPOT is depth-flat (77.6 / 81.4 / 82.0 / 81.8 ms at 512 / 4k / 32k / 128k, +5.4 % over 256x)** —
 the QSA indexer is not the long-context bottleneck; the per-token cost is context-independent.
+
+### 09:45 — arm B: decode 44.8 tok/s, matching llama.cpp; prefill already ahead
+The decisive config is **`-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
+-cc.cudagraph_capture_sizes=[1,2,4,8]`** — decode-only graphs *without* torch.compile:
+
+| arm | TPOT p50 | decode tok/s | TTFT (warm) | capture |
+|---|---|---|---|---|
+| eager baseline | 77.64 ms | 12.93 | 492.9 ms | — |
+| A: compile + `FULL_AND_PIECEWISE` | 55.0 ms | 18.2 | 499 ms | 36 s PIECEWISE + 5 s FULL |
+| **B: `mode=none` + `FULL_DECODE_ONLY`, sizes [1,2,4,8]** | **22.0 ms** | **44.8** | 0.50 s | **2/2 in 9 s, 4/4 in 2 s, no Inductor** |
+
+3.53x the eager baseline. With compile, decode is dispatched through piecewise segments *plus* eager
+splitting ops, so the graph does much less work — which is why the fork's own
+`use_gfx906_gguf_expert_graph` requires `mode=NONE` + `FULL`/`FULL_DECODE_ONLY`.
+
+**Against the yardstick (same box, same weights, llama.cpp):** decode **44.8 vs 46.2 t/s (0.97x)**,
+prefill **1039 vs 857 t/s at 512 (1.21x)**, 1669 vs 2190 at 4096 (0.76x), 1531 vs 1728 at 128k (0.89x).
+
+Remaining decode budget at 22 ms: ~6.5 ms is the 96 all-reduces (30 %), ~15 ms is graph replay plus
+engine per-step CPU. That is the next round (AR probe on this exact config + a replay/CPU split).
