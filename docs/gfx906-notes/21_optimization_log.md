@@ -419,3 +419,28 @@ corrections and the roadmap:
   +10-13 % → 50.5-52.6 tok/s）**、**−4.4…−6.2 ms c8（145-150 tok/s 聚合）**。
 * 顺带发现：c8 时 HC 是 **582 次 launch / 2.606 GB/step**（被 4 行分块重复流式读 2 次），
   这是 `wide-gemv` lever ① 的前置条件。
+
+### 23:34 — reval2 final: the fixes are validated; MULTIVEC adopted
+Board released 23:33:35. All numbers from `bench/l3_report.py`/metrics.
+
+**Fine ladder (pure step ms / aggregate tok/s)** at 1/2/3/4/5/6/8 streams:
+`22.0/45.6, 27.8/71.9, 33.9/88.5, 34.4/116.2, 57.8/86.5, 58.4/102.7, 60.0/133.4`.
+Plateau 57.8-60.0 (spread 4 %); 4->5 is +23.4 ms (1.68x) vs pre-fix +94.4 ms (3.74x);
+**c8 aggregate 62.3 -> 133.4 = 2.14x**; <=4 streams bit-for-bit published values.
+
+**Shipped matrix:** S1 492.9 ms/22.06/45.50 t/s/1038.7 t/s; S2 2457/22.50/44.63/1667.4;
+S3 20 461/22.88/43.88/1601.4; S4 85 641/24.11/41.64/1530.5; P1 85 759 ms/1528.4 t/s.
+M2 29.9 ms/66.9 t/s; M4 36.9/108.3; M8 63.0/127.0 (was 131/61.1 = 2.08x). Wall aggregates stay
+prefill-bound (M4 2.87, M8 5.86 t/s) per sched-throughput's ~98 % finding.
+
+**Arm 3 = shipped + `VLLM_GFX906_Q8_MULTIVEC=1` — ADOPTED.** c1 22.0, c5 55.5, c6 56.2, c8 57.1 ms ->
+90.2/106.7/**140.1 tok/s** aggregate; M8 cell 59.73 ms/133.9 t/s. c1 greedy ids bit-identical
+(128/128); c8 ids diverge as expected (accumulation order), texts coherent; PPL b8 1.1519 vs b1 1.1679.
+
+**Numerics gate PASS**: canary bit-identical within boot + across the arm3 reboot; coherence over 8
+streams x 4 prompts; PPL b8 <= b1 (1.306-1.342 vs 1.342); first-divergence at 4/27/49/51 explained by
+accumulation order + staggered admission (same spread in the pre-fix dumps), not a regression.
+`bench/ppl.py`'s "FAIL" band 4.22-4.25 is the llama.cpp fork's own corpus reference — flagged.
+
+Provenance: arm2 KV 586,829; arm3 KV 584,612; capture FULL 2/2 -> 4/4; `Using []` tp:0+ep:0;
+20.31 GiB/rank; no offload line; measured `.so` sha256 4b3cb104.
