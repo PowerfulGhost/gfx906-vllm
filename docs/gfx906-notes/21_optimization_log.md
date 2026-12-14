@@ -167,3 +167,28 @@ probably the end of the fixed per-batch stall.
   the executor killed 8 workers mid-prefill on the first profiler arm.
 - Live hypotheses now: VRAM-capacity/GTT migration (20.29 GiB weights + KV on a 32 GiB card under a
   0.90 cap) and per-launch cost inside the engine process (cudagraphs test queued).
+
+### 08:00-08:40 — RESOLVED: `VLLM_DISABLE_PYNCCL=1` (now the gfx906 default) — engine is servable
+The per-segment stall was the **engine's PyNccl all-reduce call path**: a fixed ~13.3 s per call,
+payload-independent, in-engine only (standalone the same library is at the PCIe roof). Skipping
+pynccl and using the RCCL process group turns the whole engine around:
+
+| segment | pynccl | RCCL PG |
+|---|---|---|
+| `linear_attn.proj_done` | 12.6-15.2 s | **1.00 ms** |
+| `linear_attn.out_proj` | 13.1-15.2 s | **0.47 ms** |
+| `moe.experts_post` | 12.8-13.6 s | **0.21 ms** |
+| startup forward (48 layers) | 23-30 min | **35 s** |
+
+Landed as a **default** (`2bcc79abd6`, `pynccl_disabled()`, witness log, `VLLM_GFX906_USE_PYNCCL=1`
+escape hatch), verified with a boot that sets no pynccl env at all.
+
+**First full end-to-end numbers (TP8, zero offload, KV 599,249 tokens):**
+| cell | TTFT | TPOT | decode | prefill |
+|---|---|---|---|---|
+| S1 512/256 | 492.9 ms | 77.6 ms | 12.93 t/s | 1039 t/s |
+| S2 4096/256 | 2454 ms | 81.4 ms | 12.33 t/s | 1669 t/s |
+
+So vLLM is now **1.21x faster than llama.cpp on pp512** and 0.76x on pp4096, but **0.28x on decode**
+(12.9 vs 46.2 t/s). Decode is ~130x above its weight roofline (~0.6 ms/token), and the two candidate
+costs are ~2000 launches/step and 96 all-reduces/step — cudagraphs (`notes/30`) is the next lever.
