@@ -793,3 +793,44 @@ top of HC layout (-124 ms) and QSA narrow (-141..149 ms).
 
 All pre-fix build#2 (`b4fe2226cb37`) rows are **c8-void** (batch-8 `.so` bug,
 §13) and must not be compared; the control row above is the re-based reference.
+
+## 15. Sweep of the other gfx906-pinned FLA kernels: only chunk_o wins, and only 3.3 ms
+
+`gfx906_pin.py` pins every FLA chunk-prefill autotune set to `configs[:1]`.
+After chunk_h (BV=32/w=2 -> BV=16/w=4, -125 ms, s10.4/s11), the remaining pinned
+kernels were swept at the TP8 prefill shape (T=4096, H=6 value heads, Hg=2,
+K=V=128, BT=64) with `kernels/gfx906_moe/gdn_pin_sweep_probe.py` (1 GPU,
+05:25:30-05:27:16; raw `results/kernel/moe/gdn-sweep-20261215-0526/` and
+`-0527/`). Chain = full `chunk_gated_delta_rule_fwd` with chunk_h on the
+16x4 override as baseline; each arm changes ONE other kernel's pinned config.
+
+Method/CV: the first baseline arm in a process is cold (1.91-1.97 ms/layer,
+CV 4-8 %); a baseline repeat after the sweep is stable (1.664 / 1.721 ms,
+CV 0.1 %). Deltas below are vs the steady baseline; the winner reproduced in
+both runs (-0.089 and -0.095 ms/layer). Current per-kernel ms/layer are from
+the P4 trace (s9.2).
+
+| kernel | pinned default | best candidate | chain delta | kernel now -> best | speedup | x36 saving | numerics |
+|---|---|---|---:|---|---:|---:|---|
+| **chunk_o** | BK=32,BV=32,w=2,ns=2 | **`{"BK":64,"BV":64}, num_warps=4, num_stages=2`** | **-0.089..-0.095 ms/layer** (1.664->1.575; 1.721->1.626) | 0.486 -> 0.39 ms | **1.23x (19 %)** | **-3.3 ms** | **bitwise identical** (o, final maxabs=0) |
+| chunk_o (2nd) | " | BK=32,BV=64,w=4 | -0.039 ms | 0.486 -> 0.447 | 1.09x | -1.4 ms | maxabs=0 |
+| kkt | BK=32,w=2,ns=2 | all 5 alternatives slower: BK=64,w=2 +0.09..+0.23; BK=128,w=2 +0.36..+0.61; w=4 variants +0.05..+0.30 | no win | - | - | - | maxabs=0 |
+| merge64 | w=2,ns=2 | w=4 +0.27, w=8 +0.39 ms/layer | no win | - | - | - | 3.8e-6 (accumulation order) |
+| solve16 | w=1,ns=2 | w=2/4/8 identical to baseline (1.661-1.663) | no win (kernel ~0 time) | - | - | - | maxabs=0 |
+| (chunk_h check) | BV=16,w=4 (override) | BV=32,w=2 chain 5.468 vs 1.664 = +3.80 ms/layer | - | - | - | **+125..137 ms** | bitwise identical |
+
+**Verdict:** the notes/37 estimate of "~27 ms at stake" in the other pinned FLA
+kernels does **not** materialize. Only `chunk_o` improves: -3.3 ms per
+4096-token prefill = **+0.16 % (2004.7 -> ~2008 t/s)**, which is below e2e row
+noise -> not worth a dedicated boot; it is safe to fold into a boot that runs
+anyway (`VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4`, bit-identical, no risk).
+`kkt`, `solve_tril` merge and `solve_tril_16x16` are already at their best
+pinned config; the pinned-FLA line closes with ~3.3 ms recovered and the 125 ms
+chunk_h win already banked.
+
+**Override shape (staged, `scratch/gdn_pin/gfx906_pin.py.v2`):** `_OVERRIDES`
+generalized to `kernel -> (default kwargs dict, env)`; env value is one
+`x`-separated integer per kwargs key in dict order then num_warps:
+`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` -> `Config({"BV":16}, w=4, ns=2)` (unchanged
+behaviour); `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` -> `Config({"BK":64,"BV":64},
+w=4, ns=2)`; `1`/`on` selects the defaults; unset/empty keeps the current pin.
