@@ -835,3 +835,16 @@ label `tp8hc`, utc 2026-12-14T22:09:55Z, `env_sha a9c70667`, trace
 **Adopted** into FINAL_ENV for the canonical config (`VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1`); the
 unit test was added but not executed on a GPU this round (the boot + gate exercised the real
 module; bit-exactness was established by the L1 harness and the gate).
+
+### Round-4 close (canonical row `tp8moe`)
+
+Both round-4 flags were adopted: the canonical env is now **17 vars** (FINAL_ENV 15 +
+`VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1` + `VLLM_GFX906_MOE_TWO_PHASE=1`) on the rebuilt binary
+**`.so 66b8fb13`** (built from `a1b7c9e9da` + `8ff8970557`), KV 536,707, batch-8 numerics gate
+GREEN. Canonical row **`tp8moe`**: c1 17.915 / c8 51.633 / agg 154.94 / prefill_4096
+**2137.908 t/s** / TTFT@512 438.727 / TTFT@4096 1915.892 / S2 **1914.15 ms (2140 t/s)** / P1
+**66 577.8 ms (1969 t/s)**. The HC-only row `tp8hc` (`.so ff25938d`) stands as measured:
+prefill_4096 2118.711 (+1.34 % over `tp8repack`), S2 1927.4 ms (−30.5 ms / +1.64 %); the MoE
+two-phase loader added +0.91 % prefill on top (its attribution is in notes/33 §16). **The HC
+delta vs `tp8repack` is unchanged** — −24.9 ms L1 over 95 calls, −30.5 ms S2, −1.02 s P1,
+bit-exact — and the canonical binary for the final report is now `66b8fb13`.
