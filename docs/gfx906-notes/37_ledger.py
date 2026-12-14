@@ -82,10 +82,12 @@ print("  c1 17.956 / c8 52.382 / agg 152.7 vs tp8final 17.867 / 52.195 / 153.27 
 print("  vs tp8final: prefill +4.3 % / -84.1 ms (attach), S2 -81 ms, TTFT@512 -14.1 ms; decode unchanged")
 print("  vs iso-revert: c1 -3.53 / c8 -4.26 ms, prefill +25.3 % / -496 ms; parity 2093/2190 = 0.955x (was 0.92x)")
 print("  gap to 1902 ms yardstick: ~55 ms (S2 1957) / ~57 ms (attach 1959.2); old 2453-(147+148+190+88) superseded")
-print("  remaining: QSA multi-row OPEN (-65..-105 ms on 143 ms; parity crossed if lands); FLA chunk_o/kkt/solve_tril")
-print("  ~27 ms; GDN chunked re-stated ~86 ms current -> realistic ceiling ~-60 ms (old -190 on 213 ms base incl.")
-print("  149 ms chunk_h now fixed); MoE <=+14 %. c8 side unchanged (52.195/52.382, AR 11.22, kernel 26.24,")
-print("  ceilings 433/391/~355-363); B open; P1 pending.\n")
+print("  remaining: QSA multi-row OPEN (-65..-105 ms on 143 ms; parity crossed if lands); pinned-FLA")
+print("  '~27 ms' MEASURED AWAY (notes/33 s15 eced184dd7): chunk_o best alt -3.3 ms bitwise identical (not")
+print("  adopted, below noise); kkt/merge64/solve16 already optimal; chunk_h reversion +125-137 ms;")
+print("  GDN chunked re-stated ~86 ms current -> realistic ceiling ~-60 ms -> 1957-60 = 1897 ms ~ parity 0.99x")
+print("  (old -190 on 213 ms base incl. 149 ms chunk_h now fixed); MoE <=+14 %. Two live levers = QSA")
+print("  multi-row or GDN chunked; either alone reaches/crosses parity. c8 unchanged; B open; P1 pending.\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"

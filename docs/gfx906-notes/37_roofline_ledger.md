@@ -431,7 +431,8 @@ budget/AR 11.22/kernel 26.24 and ceilings 433/391/~355–363 unchanged; c4 uncha
 **Parity re-based**: pp4096 2093 t/s vs llama.cpp 2190 → **0.955×** (was 0.92×); gap to the
 1902 ms yardstick: **S2 1957 ms → ~55 ms**, attach 1959.2 ms → ~57 ms. Remaining levers:
 **QSA multi-row** (open; bound −65…−105 ms on the current 12×11.92 = 143 ms → parity crossed if
-it lands), other pinned FLA `chunk_o`/`kkt`/`solve_tril` **~27 ms at stake**, **GDN chunked**
+it lands), other pinned FLA `chunk_o`/`kkt`/`solve_tril` **~27 ms at stake** *(rev 5.20:
+**measured away — not a lever**; see below)*, **GDN chunked**
 (re-stated: the old −190 ms ceiling was on the 213 ms base including the 149 ms `chunk_h` that
 the FLA pin already fixed; current GDN chunked ≈86 ms → realistic remaining ceiling **~−60 ms**),
 MoE ≤+14 % (not attempted). The old "2453 − (147+148+190+88) = 1880 → ~2180 t/s" arithmetic and
@@ -440,6 +441,27 @@ anchor − ~55 ms** (report §18.3 wording). **B (QSA multi-row)**: L1 shot runn
 06:45); if ≥1.25× → e2e boot ~07:00–07:15; for this rev **B is open with the bound unchanged**.
 **P1 row pending** (reval2 confirm); `tp8final` remains the decode-basis/round-2 row.
 §0/§1/§5/§5.2/§7④/§8/§9/A.5 updated.
+
+**Rev 5.20 — 2026-12-15 05:40 (pinned-FLA lever measured away: the "~27 ms" line is retracted;
+`kkt`/`merge64`/`solve16` closed).** `moerepack` (`notes/33` §15, docs mirror `eced184dd7`; raw
+`results/kernel/moe/gdn-sweep-20261215-0526/` + `-0527/`): sweep of the gfx906-pinned FLA
+chunk-prefill kernels at the TP8 prefill shape (T=4096, H=6, Hg=2, K=V=128, BT=64; 1 GPU, two
+runs). **`chunk_o`** pinned `BK=32,BV=32,w=2,ns=2` → best `BK=64,BV=64,w=4,ns=2`: chain
+`chunk_gated_delta_rule_fwd` **1.664 → 1.575 ms/layer** (−0.089…−0.095, reproduced in both
+runs); kernel **0.486 → 0.39 ms/layer (1.23×)**; ×36 = **−3.3 ms per 4096-token prefill**
+(+0.16 %, 2004.7 → ~2008 t/s), **bitwise identical outputs** → **below e2e row noise; NOT
+adopted, no boot spent** (override recipe in `notes/33` §15). **`kkt`**: pinned `BK=32,w=2` is
+already best (all 5 alternatives slower, +0.09…+0.61 ms/layer). **`merge64`**: pinned `w=2` best
+(w4 +0.27, w8 +0.39; changes accumulation 3.8e-6). **`solve16`**: w1/w2/w4/w8 identical (kernel
+≈0 time). → **`kkt`/`merge64`/`solve16` already optimal — closed.** **`chunk_h` confirmation**:
+reverting to pinned `BV=32,w=2` costs **+3.80 ms/layer in chain context → +125–137 ms** (vs
+16x4); the −125 ms `chunk_h` win is the only large pinned-FLA item. *(Caveat: the first baseline
+in a process is 1.91–1.97 ms/layer, CV 4–8 %, vs steady repeat 1.664/1.721 ms, CV 0.1 % — use
+the steady baseline.)* **Consequence for the round-3 parity lane (~55 ms gap):** with the
+pinned-FLA "~27 ms" measured away, the two live levers are **QSA multi-row** (open; −65…−105 ms
+on the current 143 ms → parity crossed if it lands) and **GDN chunked** (re-stated; realistic
+remaining ceiling ~−60 ms → 1957 → ~1897 ms ≈ parity 0.99×); MoE ≤+14 % on top. §0.6④/§7④/§8/
+A.5 updated; the earlier "other pinned FLA ~27 ms" is retracted.
 
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
@@ -574,11 +596,15 @@ Evidence base:
    4096/256 1957.0 ms / 2093 t/s, TTFT@512 447.9 ms → **+4.3 % / −84.1 ms** vs `tp8final`,
    S2 −81 ms; **parity 0.955×** (2093 vs 2190), gap to the 1902 ms yardstick **~55 ms**.
    Remaining: **QSA multi-row** open (bound −65…−105 ms on the current 143 ms; parity crossed
-   if it lands), other pinned FLA `chunk_o`/`kkt`/`solve_tril` ~27 ms, **GDN chunked
-   re-stated** (~86 ms current; realistic remaining ceiling **~−60 ms** — the old −190 ms was on
-   the 213 ms base incl. the 149 ms `chunk_h` that the FLA pin already fixed), MoE ≤+14 % (not
-   attempted). The old "2453 − (147+148+190+88)" / "2039 − (190+88)" projections are
-   **superseded** by the measured **1957 ms anchor − ~55 ms**. ⑤ fills **closed** (0.8 %). The
+   if it lands), other pinned FLA kernels **measured away** (`chunk_o` best alternative −3.3 ms
+   per prefill, bitwise identical, below e2e noise, not adopted; `kkt`/`merge64`/`solve16`
+   already optimal — closed; `chunk_h` reversion costs +125–137 ms, the only large pinned-FLA
+   item), **GDN chunked re-stated** (~86 ms current; realistic remaining ceiling **~−60 ms** →
+   1957 → ~1897 ms ≈ parity — the old −190 ms was on the 213 ms base incl. the 149 ms
+   `chunk_h` that the FLA pin already fixed), MoE ≤+14 % (not attempted). **The two live levers
+   for the ~55 ms are QSA multi-row (open) and GDN chunked (~−60 realistic → ≈parity); either
+   alone reaches/crosses parity.** The old "2453 − (147+148+190+88)" / "2039 − (190+88)"
+   projections are **superseded** by the measured **1957 ms anchor − ~55 ms**. ⑤ fills **closed** (0.8 %). The
    rev-3 "59–62 tok/s" target is **withdrawn** with ①.
 
 ---
@@ -1203,14 +1229,24 @@ Corrections this table carries:
 * **Round-3 measured anchor (S2 4096/256 TTFT 1957.0 ms; 1902 ms = 2190 t/s yardstick ⇒ ~55 ms
   still needed):** measured pp4096 2093 t/s = **0.955×** (was 0.92×). Remaining levers:
   **QSA multi-row** (open; bound −65…−105 ms on the current 12×11.92 = 143 ms → parity crossed
-  if it lands), other pinned FLA `chunk_o`/`kkt`/`solve_tril` **~27 ms at stake**, **GDN
-  chunked** (re-stated: the old −190 ms ceiling was on the 213 ms base including the 149 ms
-  `chunk_h` that the FLA pin already fixed; current GDN chunked ≈86 ms → realistic remaining
-  ceiling **~−60 ms**), MoE ≤+14 % (not attempted). The old "2453 − (147+148+190+88) = 1880 →
-  ~2180 t/s" arithmetic and the "2039 − (190+88) ≈ 1760 → ~2330 t/s" form are **superseded** by
-  the measured **1957 ms anchor − ~55 ms** (report §18.3). **B (QSA multi-row)**: L1 shot
-  running (hard stop 06:45); if ≥1.25× → e2e boot ~07:00–07:15; **open with the bound unchanged**
-  in this rev.
+  if it lands), **other pinned FLA kernels — MEASURED, not a lever** (`notes/33` §15,
+  `eced184dd7`): `chunk_o` best alternative `BK=64,BV=64,w=4,ns=2` = chain 1.664 → 1.575
+  ms/layer, kernel 0.486 → 0.39 ms/layer (1.23×), ×36 = **−3.3 ms per 4096-token prefill**
+  (+0.16 %, 2004.7 → ~2008 t/s), **bitwise identical** → below e2e row noise → **not adopted, no
+  boot spent**; `kkt` (pinned `BK=32,w=2` already best; 5 alternatives +0.09…+0.61 ms/layer),
+  `merge64` (w=2 best; w4 +0.27 / w8 +0.39, accumulation shift 3.8e-6) and `solve16` (w1…w8
+  identical) are **already optimal — closed**; `chunk_h` reversion confirms **+3.80 ms/layer =
+  +125–137 ms** (the −125 ms `chunk_h` win is the only large pinned-FLA item). *(Caveat: first
+  baseline in a process 1.91–1.97 ms/layer CV 4–8 % vs steady repeat 1.664/1.721 ms CV 0.1 % —
+  use the steady baseline.)* **GDN chunked** (re-stated: old −190 ms ceiling was on the 213 ms
+  base including the 149 ms `chunk_h` the FLA pin already fixed; current GDN chunked ≈86 ms →
+  realistic remaining ceiling **~−60 ms → 1957 − 60 = 1897 ms ≈ parity 0.99×**), MoE ≤+14 %
+  (not attempted). **With the pinned-FLA "~27 ms" measured away, the two live levers for the
+  ~55 ms are QSA multi-row (open) and GDN chunked (~−60 realistic → ≈parity); either alone
+  reaches/crosses parity.** The old "2453 − (147+148+190+88) = 1880 → ~2180 t/s" arithmetic and
+  the "2039 − (190+88) ≈ 1760 → ~2330 t/s" form are **superseded** by the measured **1957 ms
+  anchor − ~55 ms** (report §18.3). **B (QSA multi-row)**: L1 shot running (hard stop 06:45);
+  if ≥1.25× → e2e boot ~07:00–07:15; **open with the bound unchanged** in this rev.
 
 ### ⑤ Memory fills — **CLOSED: 19 ms = 0.8 % of prefill (P4; L1 15 ms); the "fills dominate" trace is retracted**
 The earlier sub-budget here ("220 fills × 0.326 ms = 72 ms = 2.9 %") is **retracted**: it cited
@@ -1269,7 +1305,9 @@ attach, S2 −81 ms, TTFT@512 −14.1 ms**; vs fixed-base control (`iso-revert`)
 141.24 / 1668.3 / 2455.2 → **c1 −3.53 / c8 −4.26 ms, prefill +25.3 % / −496 ms**. Gate GREEN;
 batch-8 numerics (prompt 1.23188, b1 repeat True, batch8_med 1.1646, 8/8 coherent).
 **Parity 2093/2190 = 0.955×** (was 0.92×), gap to the 1902 ms yardstick **~55 ms** (S2) / ~57 ms
-(attach). **Coherent `tp8prof` trace (128-prompt; §5.2; decode basis `tp8final`/unchanged):** c1 17.99 = 5.93 AR + 3.60 HBM + 2.51
+(attach); **live levers: QSA multi-row (open, −65…−105 ms) and GDN chunked (realistic −60 ms →
+~1897 ms ≈ parity); pinned-FLA "~27 ms" measured away** (`chunk_o` −3.3 ms bitwise-identical,
+not adopted; `kkt`/`merge64`/`solve16` optimal). **Coherent `tp8prof` trace (128-prompt; §5.2; decode basis `tp8final`/unchanged):** c1 17.99 = 5.93 AR + 3.60 HBM + 2.51
 nodes + **5.95 kernel (465 GB/s)**; c8 50.47 = 11.22 AR + 9.22 HBM + 3.78 nodes + **26.24
 kernel (270 GB/s)**; build#2 map's c8 kernel block 32.05 (221 GB/s) → 26.24 (270 GB/s, −5.81);
 coherent family map: **hc 11.48, gemm_dense 9.24, norm_elem 5.75, moe 5.28 (routing-dependent),
@@ -1744,7 +1782,18 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | prefill | **prefill_4096 2090.69 t/s / 1959.16 ms** (attach), **S2 4096/256 1957.0 / 1958.8 ms (2093 t/s)**, TTFT@512 447.91 ms — vs `tp8final` 2004.68 / 2043.22 / 2039.0 / 462.02 → **+4.3 % / −84.1 ms (attach), S2 −81 ms, TTFT@512 −14.1 ms**; vs `iso-revert` 1668.27 / 2455.25 → **+25.3 % / −496 ms** | same |
 | decode | c1 **17.956** / c8 **52.382** / agg **152.7** vs `tp8final` 17.867 / 52.195 / 153.27 → **+0.09 / +0.19 ms = noise**; S2 decode 54.8/54.6 vs 54.53 unchanged | same |
 | parity | **pp4096 2093 vs llama.cpp 2190 = 0.955×** (was 0.92×); gap to 1902 ms yardstick **~55 ms** (S2 1957) / ~57 ms (attach 1959.2); old "2453 − (147+148+190+88)" and "2039 − (190+88)" arithmetic **superseded** | same; `notes/99` §18.3 |
-| remaining levers | **QSA multi-row** open (bound −65…−105 ms on the current 12×11.92 = 143 ms; parity crossed if it lands; L1 shot hard stop 06:45, e2e ~07:00–07:15 → rev 5.20); other pinned FLA `chunk_o`/`kkt`/`solve_tril` **~27 ms**; **GDN chunked re-stated**: current ≈86 ms → realistic remaining ceiling **~−60 ms** (old −190 ms was on the 213 ms base incl. the 149 ms `chunk_h` the FLA pin already fixed); MoE ≤+14 % (not attempted) | `lead` 05:20; `notes/49` §7; `notes/35` §11 |
+| remaining levers | **QSA multi-row** open (bound −65…−105 ms on the current 12×11.92 = 143 ms; parity crossed if it lands; L1 shot hard stop 06:45, e2e ~07:00–07:15 → rev 5.20); other pinned FLA kernels **measured away — rev 5.20** (`chunk_o` −3.3 ms bitwise, not adopted; `kkt`/`merge64`/`solve16` optimal); **GDN chunked re-stated**: current ≈86 ms → realistic remaining ceiling **~−60 ms** → ≈parity (old −190 ms was on the 213 ms base incl. the 149 ms `chunk_h` the FLA pin already fixed); MoE ≤+14 % (not attempted) | `lead` 05:20; `notes/49` §7; `notes/35` §11; `notes/33` §15 |
 | c8 side | **unchanged** — repack is dense prefill only; decode keeps canonical layout: c8 52.195/52.382, AR 11.22, kernel 26.24, ceilings 433/391/~355–363; c1 unchanged | same; §5.2 |
 | B (QSA multi-row) | **open with bound unchanged** in this rev; L1 shot running; e2e boot if ≥1.25× → row for rev 5.20 | `lead` 05:20 |
 | pending | **P1 row** (reval2 confirm) | `lead` 05:20 |
+
+#### Rev 5.20 (2026-12-15 05:40) — pinned-FLA lever measured away (`chunk_o` −3.3 ms, not adopted; `kkt`/`merge64`/`solve16` closed)
+
+| item | value | source |
+|---|---|---|
+| sweep | gfx906-pinned FLA chunk-prefill kernels at the TP8 prefill shape (T=4096, H=6, Hg=2, K=V=128, BT=64; 1 GPU, two runs; raw `results/kernel/moe/gdn-sweep-20261215-0526/` + `-0527/`) | `moerepack` 05:30; `notes/33` §15 (`eced184dd7`) |
+| `chunk_o` | pinned `BK=32,BV=32,w=2,ns=2` → best `BK=64,BV=64,w=4,ns=2`: chain 1.664 → 1.575 ms/layer (−0.089…−0.095, reproduced); kernel 0.486 → 0.39 ms/layer (**1.23×**); ×36 = **−3.3 ms per 4096-token prefill** (+0.16 %, 2004.7 → ~2008 t/s), **bitwise identical** → below e2e row noise → **NOT adopted, no boot spent** (override recipe in `notes/33` §15) | same |
+| `kkt` / `merge64` / `solve16` | `kkt`: pinned `BK=32,w=2` already best (5 alternatives +0.09…+0.61 ms/layer); `merge64`: w=2 best (w4 +0.27, w8 +0.39; accumulation shift 3.8e-6); `solve16`: w1/w2/w4/w8 identical → **already optimal, closed** | same |
+| `chunk_h` confirmation | reverting to pinned `BV=32,w=2` costs **+3.80 ms/layer in chain context → +125–137 ms**; the −125 ms `chunk_h` win is the only large pinned-FLA item | same |
+| CV caveat | first baseline in a process: 1.91–1.97 ms/layer, CV 4–8 %; steady repeat: 1.664 / 1.721 ms, CV 0.1 % — use the steady baseline | same |
+| consequence | the "other pinned FLA ~27 ms" line is **retracted**; with the round-3 anchor, the two live levers for the ~55 ms gap are **QSA multi-row** (open; −65…−105 ms → parity crossed if it lands) and **GDN chunked** (re-stated; realistic ~−60 ms → 1957 → ~1897 ms ≈ parity 0.99×); MoE ≤+14 % on top | this note §7④/§8 |
