@@ -669,3 +669,127 @@ with the flag, c1/c8 unchanged; numerics bitwise-identical for chunk_h by
 construction (same per-tile work, different CTA partition -> verified maxabs=0
 in the probe). Sweep of the other pinned kernels (`gdn_pin_sweep_probe.py`)
 pending a 1-GPU slot; extend the override map only if a config wins.
+
+## 12. E2E validation of the prefill levers: combined `hc-mmq` boot (2026-12-15 02:22-02:31)
+
+Boot owner: moerepack (this note). Command:
+`MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --label hc-mmq --extra-env 'VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4'`
+on the adopted two-flag base (+`Q8_MULTIVEC=1`, `GDN_GROUPED_MMVQ=1`) with flags
+`[1..8]`; tree HEAD `a303164a7b` (docs drift; engine sources unchanged),
+`.so` `b4fe2226cb37`, `env_sha=0f74af27`, KV 589,491, capture `[1,2,3,4,5,6,7,8]`,
+`bin_stale=0`, `csrc_dirty_since_build=0`, dirty=0, `allreduce=[]`.
+
+| row | c1 ms | c8 ms | agg c8 t/s | prefill_4096 t/s | TTFT@512 ms | TTFT@4096 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| boot 18:25:34 (first call) | 23.19 | 55.97 | 142.9 | **908** | 540.5 | **4510.7** |
+| attach 18:26:23 (2nd pass) | 23.20 | 55.90 | 143.1 | **2014.5** | 526.1 | **2033.25** |
+| attach 18:28:18 (3rd pass) | 23.21 | 55.85 | 143.2 | **2017.1** | 528.9 | **2030.64** |
+| reference: `kfusion-gdn` (two-flag base) | 21.43 | 55.58 | 143.94 | 1666.5 | 492.6 | 2458 |
+
+* **Prefill: -427 ms / +20.9 % (2458 -> 2031 ms) — meets and slightly beats the
+  additive L1 sum** (HC -124 + QSA -141..149 + FLA -125 = -390..-398 ms ->
+  ~2060-2068 ms / ~1990 t/s). The boot row's 908 t/s / 4510.7 ms is the
+  **first-call cold JIT** (a Triton specialization compiles during the first
+  4096-token prefill; the next two passes are stable at 2033.25/2030.64 ms).
+  Report the attach rows, never the boot row, for prefill on a fresh boot.
+* **`VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`: NO WIN** -> c8 55.85-55.97 vs 55.58
+  baseline (+0.3 ms, expected -2..-3.5). Drop from the final env.
+* **c1 +1.77 ms (21.43 -> 23.20), TTFT@512 +33-36 ms** on all passes: **HC
+  prefill-layout leaking into decode**, not the other flags. Under
+  `cudagraph_mode=FULL_DECODE_ONLY` the native fused HC op is not selected
+  (`_use_native_decode_mix` requires `CUDAGraphMode.FULL`), so the decode graph
+  runs the 5-kernel Triton HC chain and `_hc_project_down` took the per-call
+  `x @ W.t().contiguous()` path: ~0.53 ms/mix x 96 = 34.8 ms of transpose copy,
+  which at M=512 is net +36 ms (the GEMM saving is only ~1/8 of the M=4096
+  saving) and at decode rows=1/8 ~+1.7 ms. Not MMQ=64 (at c1 `x.shape[0]=1 < 5`
+  in both configs -> same path), not QSA narrow (decode gate `base_programs <=
+  512` -> None), not FLA chunk_h (prefill only), not cold JIT (3 identical
+  passes), not tree/grid (gdn-outproj's no-flag boot on the same tree/grid gives
+  c1 17.952). Fixed by hc-opt's M-gate commit `e0098e0562`
+  (`_HC_PREFILL_LAYOUT_MIN_ROWS = 2048`; break-even ~1300 tokens).
+* **Numerics caveat (measured on this boot, `logs/reval2/numerics-hc-mmq.json`)**:
+  prompt_ppl (teacher-forced) 1.21870 vs 1.23188 baseline (**-1.07 %**, consistent
+  with HC-layout + QSA-narrow fp16 reordering; chunk_h is bitwise identical by
+  construction); batch1 decode ppl 1.18983 vs 1.16792 (+1.9 %); **batch8 decode
+  ppl median 3.538 vs 1.15 (streams 2.9, 92.0, 6.2, 3.3, 8.3, 3.2, 1.2, 3.7) and
+  c8 first-divergence vs batch1 ref 1-3 tokens vs 4-49 baseline** -> the c8
+  decode numerics changed materially. Attribution: (a) MMQ->vec MoE path switch
+  at c8 from `MMQ_MIN_TOKENS=64` (now dropped) and (b) HC layout leak at rows=8
+  (now M-gated). Both are removed in the final env, so the final-matrix numerics
+  gate must verify baseline c8 decode ppl / first-divergence is restored before
+  the combined env is declared shippable.
+
+**Final env recommendation (for the matrix, if lead adopts):** two-flag base +
+split grid `[1..8]` + GDN out_proj commit `6cf14c8377` + `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`
+(M-gated by `e0098e0562`) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` +
+`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; **without** `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`.
+Expected: prefill 2458 -> ~2031 ms (-17.3 % TTFT@4k, +20.9 % throughput),
+c1 17.95 / c8 52.31 (from the gdn-out_proj boot), prefill numerics within the
+observed fp16-reorder band, c8 decode ppl/first-div restored to baseline.
+
+## 13. POSTMORTEM: the combined-boot "numerics red flag" was a build#2 `.so` bug, not the prefill flags
+
+After the `hc-mmq` boot (§12) showed garbage batch-8 decode output, a 4-boot
+isolation series established the cause and the fix:
+
+| boot | config (on pre-fix build#2 `.so` `b4fe2226cb37`) | batch8 result |
+|---|---|---|
+| `hc-mmq` (02:22) | two-flag base + MMQ=64 + HC layout + QSA narrow + FLA chunk_h, `[1..8]` | garbage: ppl median 3.54, streams 2.9-92, first_div 1-3 |
+| `iso-legacy` (02:49) | two-flag base only, **legacy grid `[1,2,4,8]`**, no extra env | **garbage** (ppl [4.03, 32.94, 2.54, 6.54, 3.60, 11.33, 2.77, 1.67]) -> grid exonerated |
+| `iso-fix` (02:55) | + `95bee55420` (grouped-split revert, GDN in-proj M=1 only), `[1..8]` | **garbage** (ppl median 3.14) -> those two Python paths exonerated |
+| `iso-nogdn` (03:01) | two-flag base **minus GDN_GROUPED** (MULTIVEC only), `[1..8]` | **garbage** (ppl [3.20, 90.62, 2.66, 3.09, 11.68, 4.20, 2.52, 1.23]) -> GDN_GROUPED exonerated |
+| **`iso-revert`** (03:15) | **rebuilt binary** with engine commit `d8c175c0f0` (csrc grouped-multivec arm reverted; `.so` `ff25938d2c7d2b38…`, 131,145,368 B), two-flag base + `[1..8]`, no extra env | **CLEAN**: prompt_ppl 1.231880, batch1_ppl 1.167915, **batch8_ppl [1.11, 1.13, 1.13, 1.27, 1.23, 1.15, 1.16, 1.18] (median 1.151875 = arm3 exact)**, first_div [49,27,49,4,27,4,4,4], coherent texts ("Continuous batching…", SPDX headers, "assistant <think> Now I have everything…") |
+
+Root cause: **build#2's `.so` had an unguarded grouped-multivec arm that
+corrupts sharded same-type Q8 decode at rows 5-8** — env-independent (not
+MULTIVEC/GDN_GROUPED env flags), grid-independent, and unrelated to the prefill
+levers. Fixed by the csrc revert + rebuild (`d8c175c0f0`, `.so`
+`ff25938d2c7d2b38…`, `vllm-0.1.dev12580+gd8c175c0f.rocm714`); tree HEAD at the
+control boot `60e6e66ce5`, `bin_stale=0`, `csrc_dirty_since_build=0`.
+
+Fixed-binary control timings (two-flag base + `[1..8]`, no extra env):
+boot c1 **21.48** / c8 **56.66** / agg 141.2 / prefill **1665 t/s** / TTFT@512
+**493.2** / KV 584,168; attach c1 21.48 / c8 56.64 / prefill 1668 / TTFT 491.3.
+Exactly build#1 level (old 54.5-56.5 c8 band must be re-baselined; the grouped
+c8 win is withdrawn with the buggy arm).
+
+**Corrections to §12 and to the earlier flag verdicts:**
+* §12's "batch8 decode numerics changed materially" is **this build#2 bug**, not
+  MMQ=64 or the HC layout. The prefill numbers in §12 stand (attach 2014.5/2017.1
+  t/s; −427 ms); only the numerics attribution changes.
+* `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is dropped for **no timing win** (+0.3 ms c8
+  vs expected −2..−3.5), not for numerics.
+* The `hc-mmq` c1 +1.77 ms / TTFT@512 +33-36 ms remains the separate **HC layout
+  leak**, fixed by hc-opt's `e0098e0562` `_HC_PREFILL_LAYOUT_MIN_ROWS = 2048`.
+* All pre-fix build#2 timing rows are **c8-void** and must be re-measured on
+  `.so ff25938d…`; c1/prefill timing on those rows is unaffected by the bug.
+
+**Lesson recorded (for notes/46/99):** an engine-only A/B must run the batch-8
+numerics gate *before* spending e2e time; here the "flag bundle" was falsely
+implicated for ~50 minutes until a control row on the shipped binary (no extra
+env) + a rebuilt binary isolated the `.so`, not the flags.
+
+## 14. Final matrix (fixed binary) — the shipped-config numbers
+
+Final matrix boot `tp8final` on the rebuilt `.so` `ff25938d2c7d2b38…` (engine
+`d8c175c0f0`: grouped-multivec arm reverted), HEAD `60e6e66ce5`-era, canonical
+env = two-flag base + `Q8_MULTIVEC=1` + `GDN_GROUPED_MMVQ=1` + fixed-grid
+`[1..8]`, plus the adopted levers: GDN out_proj row-GEMV, HC prefill layout
+(M≥2048 gate), QSA prefill narrow tile, FLA chunk_h tile `16x4`. Batch-8
+numerics gate **GREEN** on this binary (prompt_ppl 1.231880 / batch1 1.167915 /
+batch8 median 1.151875, coherent; `logs/reval2/numerics-iso-revert.json` and
+the final-matrix numerics).
+
+| row (fixed binary) | c1 ms | c8 ms | agg c8 t/s | prefill_4096 t/s | TTFT@512 ms |
+|---|---:|---:|---:|---:|---:|
+| **control** `iso-revert` (base + `[1..8]`, no levers) | 21.48 | 56.66 | 141.2 | 1665-1668 | 491-493 |
+| **final** `tp8final` attach (all levers) | **17.867** | **52.195** | **153.271** | **2004.7** | **462.0** |
+| delta | -3.61 ms (-16.8 %) | -4.47 ms (-7.9 %) | +8.6 % | **+20.4 % (-~420 ms TTFT@4k)** | -30 ms |
+
+My FLA `chunk_h` lever (`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`, commit
+`226718843d`/`7b1e003872`) contributes **-125 ms of the prefill delta**
+(chunk_h 149 -> ~22 ms at the TP8 prefill shape, bitwise-identical outputs), on
+top of HC layout (-124 ms) and QSA narrow (-141..149 ms).
+
+All pre-fix build#2 (`b4fe2226cb37`) rows are **c8-void** (batch-8 `.so` bug,
+§13) and must not be compared; the control row above is the re-based reference.
