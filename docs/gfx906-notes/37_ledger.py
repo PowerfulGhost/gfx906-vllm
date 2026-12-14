@@ -99,40 +99,64 @@ print("\n-- batch 4 / batch 1 --")
 show('c4 (rows<=4: weights read once)', b4, 4)
 show('c1 ledger', total, 1)
 
-# ---- rev 4: canonical shipped base + collective line --------------------------------
-# In-graph 96-AR chains measured by ar-fuse 2026-12-14 23:55 (notes/45, note 37 §A.4):
-#   96 x 5 KB = 3.53 ms (c1), 96 x 20 KB = 4.63 ms (c4), 96 x 40 KB = 7.57 ms (c8).
-# rev 4 adds the 97th AR (PLE, layer 0; 5 KB @c1 / 40 KB @c8) and the logits all-gather:
-#   PLE AR  +0.04 / +0.05 / +0.08 ms ; logits AG ~0.06 / 0.10 / 0.15 ms
-#   -> budget line 3.6 / 4.8 / 7.8 ms (notes/45 §0.1: 97 ARs + 1 AG)
-AR96 = {1: 3.53, 4: 4.63, 8: 7.57}
-PLE = {1: 0.04, 4: 0.05, 8: 0.08}
-AG = {1: 0.06, 4: 0.10, 8: 0.15}
-AR = {k: AR96[k] + PLE[k] + AG[k] for k in AR96}
+# ---- rev 5: canonical shipped base + FULL-graph trace collectives -------------------
+# Canonical row kfusion-gdn (results/scoreboard.csv row 5): c1 21.433 ms, c8 55.58 ms,
+# agg 143.94 tok/s.  c4 is not in the canonical row; last measured on reval2 at 34.53 ms.
+MEAS = {'c1': 21.433, 'c4': 34.53, 'c8': 55.58}
+BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}          # shipped byte sets (§2/§3)
+# FULL-graph trace (profile-decode, 01:11; /tmp/pd/adjust_B{1,4,8}.txt): 99 nccl nodes/step,
+# skew-corrected collective bucket 6.07 / 7.23 / 11.51 ms; per-node median 46.6 / 58.1 / 97.9 us.
+# This is the real-step cost; the 23:55 96-AR chain L1 is the transfer-only lower bound.
+COL_TRACE = {1: 6.07, 4: 7.23, 8: 11.51}
+COL_FLOOR = {1: 3.53, 4: 4.63, 8: 7.57}   # 96-AR chain in one graph (ar-fuse L1)
 # HIP graph node cost on MI50 = 1.26 us/node (fill_) / 1.41 (add_); inventory ~1.2-1.5 k c1,
 # 1.5-1.8 k c8 (notes/46); smallest real GEMV node 3.74 us -> node floor ~2.5-2.8 ms.
 NODE = {1: 2.6, 4: 2.6, 8: 2.8}
-print("\npractical ceilings with the in-graph collective chain (96 AR + PLE + logits AG):")
+
+# trace family map (ms, skew-corrected median step; provisional)
+TRACE = {
+    'c1': {'collective': 6.07, 'gemm_dense': 6.09, 'norm_elem': 3.42, 'hc': 3.18,
+           'moe_expert': 1.27, 'attention': 0.93, 'other': 0.84, 'gdn': 0.69,
+           'fill': 0.24, 'ple': 0.03},
+    'c8': {'collective': 11.51, 'gemm_dense': 12.44, 'hc': 11.50, 'moe_expert': 7.95,
+           'norm_elem': 5.32, 'gdn': 4.26, 'attention': 2.75, 'other': 0.83,
+           'fill': 0.62, 'moe_route': 0.38, 'ple': 0.04},
+}
+
+print("\ncollective ceilings (un-fused chain kept): trace vs transfer-floor")
 for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
                    ('c8-multivec', b8_mv, 8)):
-    print(f"  {lab:12s}{ms(b):5.2f}+{AR[s_]:.2f} = {ms(b)+AR[s_]:5.2f} ms -> "
-          f"{s_/(ms(b)+AR[s_])*1e3:6.1f} tok/s")
+    print(f"  {lab:12s} HBM {ms(b):5.2f} | +trace {COL_TRACE[s_]:5.2f} = {ms(b)+COL_TRACE[s_]:5.2f} ms "
+          f"-> {s_/(ms(b)+COL_TRACE[s_])*1e3:6.1f} tok/s | +floor {COL_FLOOR[s_]:4.2f} = "
+          f"{ms(b)+COL_FLOOR[s_]:5.2f} ms -> {s_/(ms(b)+COL_FLOOR[s_])*1e3:6.1f} tok/s")
 
-# ---- measured vs roofline (rev 4: canonical kfusion-gdn: c1 21.433 / c8 55.58 / 143.94) ----
-# c4 is not in the canonical row; last measured on reval2 at 34.53 (pre-GDN-grouped).
-MEAS = {'c1': 21.433, 'c4': 34.53, 'c8': 55.58}
-BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}
+print("\nbatch-8 ceilings:")
+print("  HBM-only (dense+HC once, 74 routes, act x8): 8/%.2f ms = %.0f tok/s" % (ms(b8_ideal), 8/ms(b8_ideal)*1e3))
+print("  + trace collective 11.51 ms:               8/%.2f ms = %.0f tok/s" % (ms(b8_ideal)+11.51, 8/(ms(b8_ideal)+11.51)*1e3))
+for pen in (3.6, 4.1):
+    print("  + measured dense floor (+%.1f ms) + trace:  8/%.2f ms = %.0f tok/s"
+          % (pen, ms(b8_ideal)+pen+11.51, 8/(ms(b8_ideal)+pen+11.51)*1e3))
+print("  full weight sharing (not physical):        8/%.2f ms = %.0f tok/s" % (ms(b8_ub), 8/ms(b8_ub)*1e3))
+
 print("\nmeasured vs roofline (canonical kfusion-gdn; c4 = reval2):")
 for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     m, b = MEAS[lab], BYTES[lab]
-    resid = m - AR[s_] - ms(b) - NODE[s_]
-    print(f"  {lab}: measured {m:6.3f} ms | bytes {b/GB:5.3f} GB | roof {ms(b):5.2f} | "
-          f"collectives {AR[s_]:.2f} ({AR[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
-          f"kernel residual {resid:5.2f} ms ({b/(resid/1e3)/1e9:.0f} GB/s effective)")
+    resid = m - COL_TRACE[s_] - ms(b)
+    kern = resid - NODE[s_]
+    print(f"  {lab}: measured {m:6.3f} ms | bytes {b/GB:5.3f} GB | HBM roof {ms(b):5.2f} | "
+          f"collectives {COL_TRACE[s_]:5.2f} ({COL_TRACE[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
+          f"residual {resid:5.2f} -> kernel block {kern:5.2f} ms ({b/(kern/1e3)/1e9:.0f} GB/s)")
 print(f"  canonical aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s")
 
+print("\ntrace family map (ms, provisional; sums ~ busy_adj 22.83 / 58.73):")
+for lab in ('c1', 'c8'):
+    f = TRACE[lab]
+    print(f"  {lab}: " + "  ".join(f"{k}={v:.2f}" for k, v in f.items()) + f"  (sum={sum(f.values()):.2f})")
+print("  ratios: HC 3.18 vs 1.694 ms roof = 1.9x (c1); routed experts 1.27 vs 0.489 = 2.6x")
+print("  36-call fp16 rocBLAS Cijk: 3.78 / 3.77 / 3.97 ms fixed @c1/c4/c8 (attribution pending)")
+
 # ---- measured L1 anchors folded in rev 3 (notes/43 §9, notes/42 §5, hc-opt) ----
-print("\nL1 anchors at c8 (rev 3):")
+print("\nL1 anchors at c8:")
 # note 43's dense component = GDN + QSA + shared expert + lm_head + PLE = 0.739 GB/token
 DENSE_COMP = sum(B[k] for k in ('shexp', 'gdn', 'gdn_extra', 'qsa', 'lm_head', 'ple'))
 print(f"  dense component ({DENSE_COMP/GB:.3f} GB/token): shipped 9.38 -> MULTIVEC 5.07 ms; "

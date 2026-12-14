@@ -34,6 +34,24 @@ Appendix A.5 for the folded table.
   e2e; L1 predicted −0.51/−1.93); grouping is otherwise exhausted (`notes/46`: only one dense
   group exists, MoE 144→96 dropped) — what remains is per-kernel execution efficiency.
 
+**Rev 5 — 2026-12-15 01:35 (final).** `profile-decode`'s **FULL-graph trace** (01:11;
+`/tmp/pd/adjust_B{1,4,8}.txt`; 99 nccl nodes/step; provisional family map) supersedes the 23:55
+96-AR chain L1 as the *real-step* collective budget:
+* collective bucket (skew-corrected): **6.07 ms @c1 (26.6 % of busy_adj), 7.23 @c4 (20.3 %),
+  11.51 @c8 (19.6 %)**; 99 nccl nodes (98 untagged + the logits AG, last node 87.7/158.4/275.4 µs),
+  per-node median **46.6 / 58.1 / 97.9 µs**; early nodes inflated, steady c1 42–50 µs.
+* the chain L1 (3.53/4.63/7.57 ms) is the **transfer-only lower bound**; the real step adds
+  ~10–19 µs/call of peer-arrival/compute skew. "The original 6.5 ms was close at c1 and
+  understated c8." **AR-constrained ceilings: c1 103 t/s, c8 427 t/s aggregate** (was 140 / 540
+  on the chain).
+* **§5 is rewritten around the trace family map** (c1/c4/c8): collective 6.07 / gemm_dense 6.09 /
+  norm_elem 3.42 / hc 3.18 / moe_expert 1.27 / gdn 0.69 / attention 0.93 / other 0.84 / fill
+  0.24 / ple 0.03 at c1; c8: collective 11.51 / gemm_dense 12.44 / hc 11.50 / moe_expert 7.95 /
+  norm_elem 5.32 / gdn 4.26 / attention 2.75. HC is **1.9×** its c1 byte roof (not 7–9×); routed
+  experts 2.6×. A **36-call fp16 rocBLAS `Cijk` GEMM at 3.78–3.97 ms fixed across batch** is the
+  largest non-collective kernel at c1/c4 — attribution pending, flagged as the top ② candidate.
+  The c8 "~38.7 ms unknown" is resolved into families.
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
@@ -75,14 +93,13 @@ Evidence base:
    — because at TP8 the HC projections are *replicated in fp16 on every rank*
    (`ReplicatedLinear` / `disable_tp=True`), not Q8 and not TP-sharded. The old ledger counted
    163 MiB for HC; the truth is 1243 MiB. The routed MoE experts are only 13.6 %.
-3. **The 21.43 ms step decomposes as ≈ 3.6 ms collectives + 3.6 ms HBM-at-roof + ~2.6 ms
-   HIP-graph node floor + ~11.6 ms of inefficient kernels** (the kernel block runs at
-   **~186–238 GB/s effective** at c4/c8/c1 — 24–31 % of the read roof; the node cost is measured
-   at 1.26–1.41 µs/node on MI50, and the smallest real GEMV node at 3.74 µs). The engine is
-   **kernel-execution-bound, not launch-bound**: launch count is ≈1.2–1.5 k, and fusing launches
-   can recover only the node floor. (Collectives = **97** ARs: 96 + 1 PLE AR, 3.53 ms @c1 base
-   chain from `ar-fuse`'s in-graph L1, §A.4, + logits all-gather outside the graph; c8 = 7.57 ms
-   for the 96-chain — *larger* than the old 6.5 ms.)
+3. **The 21.43 ms step decomposes (FULL-graph trace, `profile-decode` 01:11) as ≈ 6.07 ms
+   collectives + 3.60 ms HBM-at-roof + ~2.6 ms HIP-graph node floor + ~9.2 ms of inefficient
+   kernels** (kernel block at **~209–302 GB/s effective**, 27–39 % of the read roof). The engine
+   is **kernel-execution- and collective-bound, not launch-bound**: 99 nccl nodes and ≈1.2–1.5 k
+   kernel launches. The 23:55 96-AR chain L1 (3.53 ms @c1 / 7.57 @c8) is the **transfer-only
+   floor**; the real step pays 46.6 / 58.1 / 97.9 µs per collective node (6.07 / 7.23 / 11.51 ms
+   at c1/c4/c8) because of peer-arrival skew and inflated early nodes.
 4. **The batch-5–8 weight-sharing family is closed — all of it.** Dense: `Q8_MULTIVEC=1` is
    shipped (L1 c8 **9.38 → 5.07 ms**, best wide 4.78, fork 4.60; ≤0.5 ms e2e left, 82 % of bytes
    in N ≤ 1536 shards at 192–384 waves). HC: `hc-opt`'s final Q8 chain is **−0.10 ms at M=4 /
@@ -91,20 +108,26 @@ Evidence base:
    Shipped today: **c1 21.433 ms, c8 55.58 ms, agg 143.9 tok/s** (`kfusion-gdn`: MULTIVEC +
    `GDN_GROUPED_MMVQ=1`; the GDN group is the one banked kernel-fusion win, −0.54/−1.29 ms).
 5. **Honest HBM-only ceiling at batch 8 = 1105 tok/s aggregate** (all dense weights read once,
-   74 distinct expert routes, activations ×8), and **540 tok/s** with the current collective
-   chain (7.8 ms @c8 incl. PLE AR + logits AG). The *weights-fully-shared* upper bound
-   (1948 tok/s) is not physical for top-10 routing. Measured today: **143.9 tok/s at 8 streams**
-   (55.58 ms, canonical `kfusion-gdn`), 45.6 at 1.
+   74 distinct expert routes, activations ×8), **427 tok/s** with the real-step collective line
+   (trace 11.51 ms @c8; the 96-chain transfer floor 7.57 ms would say 540, which is not the
+   real-step cost), and **~350–360 tok/s** once the dense term is charged at its measured kernel
+   floor (4.6–5.1 ms). The *weights-fully-shared* upper bound (1948 tok/s) is not physical for
+   top-10 routing. Measured today: **143.9 tok/s at 8 streams** (55.58 ms, canonical
+   `kfusion-gdn`), 45.6 at 1 (AR-constrained c1 ceiling **103 tok/s**).
 6. **Ranked levers** (§7, rev 4 — nothing large left, and the report should say so):
    ① **closed** (HC Q8 below gate/default-OFF; dense banked by MULTIVEC; wide kernel negative;
    fp16 ROWS8 slower) ② **per-kernel execution efficiency** — the only multi-ms decode headroom:
    the 11.6 ms (c1) / 35.8 ms (c8) residual block at 84–359 GB/s; grouping is now largely
    exhausted (GDN grouped adopted; MoE dropped; only one dense group exists), so the remaining
-   work is kernel geometry (HC up-gate, small shards, MoE at ≥5 rows on the grouped-MMQ path —
-   the unshipped `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is the one cheap test, and the QSA native path
-   needs its own phase); a realistic remaining 1–3 ms @c1 gives **50–54 tok/s** ③ **all-reduce**
-   3.6 ms @c1 / 7.8 ms @c8 — concat dead, Tree closed; the **push-8 custom AR is pending** (L1
-   invalid, env-ON boot is the decider) ④ **prefill**: measured ledger — expert MoE 601 ms
+   work is kernel geometry. The trace names the targets: **gemm_dense 6.09 ms @c1** (incl. the
+   **36-call fp16 rocBLAS `Cijk` at 3.78 ms fixed across batch** — attribution pending, top
+   candidate), **norm_elem 3.42 ms** (811 latency-floor nodes), **hc 3.18 ms** (1.9× its roof),
+   plus the unshipped `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` (MoE at ≥5 rows = 7.95 ms @c8) and the
+   QSA native path (own phase); a realistic remaining 1–3 ms @c1 gives **50–54 tok/s**
+   ③ **collectives** **6.07 ms @c1 / 7.23 @c4 / 11.51 @c8** (trace; chain floor 3.53/4.63/7.57)
+   — concat dead, Tree closed, a faster collective removes only the transfer part (~2.2 ms @c1 /
+   ~5.3 ms @c8 ceiling); the **push-8 custom AR is pending** (L1 invalid, env-ON boot is the
+   decider) ④ **prefill**: measured ledger — expert MoE 601 ms
    (24.5 %, wide tile negative), HC fp16 336 ms (13.7 %, stays fp16), dense 240 ms (9.8 %),
    fills 15 ms (0.6 %), **residual ~51 % pending P4**; levers = dense repack **+3.5 % available
    but default-OFF**, P4 residual, MoE bandwidth recovery ≤+14 % not attempted
@@ -183,11 +206,24 @@ cannot be closed by bandwidth work, only by fewer/better kernels (§7 lever ②)
 "furthest from its own roof" ranking is therefore **HC ≫ routed experts > router > shared
 expert**, and *not* GDN/QSA despite their scary rows.
 
-**Collective count:** the FULL decode graph contains **97** all-reduces — the 96 above **plus
-1 PLE AR at layer 0** (`common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) — and there is
-**1 logits all-gather per step outside the graph** (62 KB/rank in, 496 KB out @c1,
-`logits_processor.py:134`; `notes/45` §0.1). The AR line in §5 is therefore the 96-chain plus
-~0.04–0.08 ms (PLE) plus ~0.06–0.15 ms (logits AG): **3.6 / 4.8 / 7.8 ms** at c1/c4/c8.
+**Collective count:** the FULL decode graph has **99 nccl nodes** (`profile-decode` trace):
+98 untagged all-reduces/A Rs — the 96 above **plus 1 PLE AR at layer 0**
+(`common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) — **plus the logits all-gather** (the
+single grid-tagged node, `[2,1,1]`; 62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`;
+`notes/45` §0.1). The 99-node breakdown is being confirmed by `ar-fuse`/`profile-decode`; the
+trace's skew-corrected collective bucket is **6.07 / 7.23 / 11.51 ms** at c1/c4/c8 (§5), and
+the 96-AR chain L1 (3.53 / 4.63 / 7.57 ms) is the transfer-only floor.
+
+**FULL-graph trace update (supersedes the eager column as a ratio basis).** `profile-decode`'s
+trace gives real graph-mode per-family time at c1/c4/c8 (§5.1). Mapped to this table:
+* **HC = 3.18 ms vs 1.694 ms → 1.9×**, not the 7–9× the eager segment suggested; **routed
+  experts = 1.27 ms vs 0.489 ms → 2.6×**; the eager ratios were launch overhead.
+* `gemm_dense` 6.09 ms bundles GDN in-proj grouped (0.62), the Q8 GEMVs (QSA/lm_head/shexp/…),
+  and a **36-call fp16 rocBLAS `Cijk` GEMM at 3.78 ms** (attribution pending — see §5.1).
+* `norm_elem` 3.42 ms (811 calls × 4.2 µs), `gdn` 0.69, `attention` 0.93, `other` 0.84 (incl.
+  router top-k 0.76), `fill` 0.24, `ple` 0.03, `moe_route` — at c8.
+The measured/roof ratios for the *weight-traffic* components are therefore **HC 1.9×, routed
+experts 2.6×**, and the remaining gaps are kernel-execution families, not bandwidth.
 
 ---
 
@@ -259,39 +295,71 @@ Only two terms in the ledger grow with context depth `D`:
 
 ---
 
-## 5. Reality check — where the 21.43 ms really goes
+## 5. Reality check — where the 21.43 ms really goes (FULL-graph trace, rev 5)
 
-| budget line | batch 1 (c1) | batch 4 (c4) | batch 8 (c8) | how measured |
+**The real-step split now exists.** `profile-decode`'s FULL-graph trace (rank 0, 15 graph
+launches each, 01:11; `/tmp/pd/adjust_B{1,4,8}.txt` + `.json`, `scratch/pd_adjust.py`; family
+map **provisional** — the 99-node breakdown is being confirmed with `ar-fuse`) gives per-family
+device time at c1/c4/c8. It supersedes the 23:55 96-AR chain L1 as the *real-step* collective
+budget: the chain (96 back-to-back ARs in one graph: 36.8 / 48.2 / 78.9 µs → 3.53 / 4.63 /
+7.57 ms) is the **pure-transfer lower bound**; in the real step each AR pays peer-arrival /
+compute skew (+10–19 µs/call) and the early nodes are inflated (80–160 µs @c1, 140–200 µs @c8)
+by residual replay skew.
+
+| budget line | c1 | c4 | c8 | source |
 |---|---:|---:|---:|---|
-| **measured step** (canonical `kfusion-gdn`) | **21.433** | **34.53**\* | **55.58** | `results/scoreboard.csv`; \*c4 last measured on reval2, pre-GDN-grouped (not in the canonical row) |
-| collectives: 97 ARs + logits all-gather | **3.6** | **4.8** | **7.8** | 96-chain 3.53/4.63/7.57 ms (`ar-fuse` L1, §A.4) + PLE AR (+0.04/0.05/0.08) + logits AG (~0.06/0.10/0.15) |
-| HBM at roof for the shipped byte set | 3.60 | 5.28 | 9.22 (MULTIVEC set, 7.094 GB) | §2 / §3 |
-| HIP-graph node floor | **2.5–2.6** | 2.5–2.6 | **2.8** | 1.26–1.41 µs/node; ≈1.2–1.5 k nodes @c1 / 1.5–1.8 k @c8 (`notes/46`); smallest real GEMV node 3.74 µs |
-| **residual = inefficient kernels** | **11.6** | **21.9** | **35.8** | difference |
-| implied effective bandwidth of the kernel block | **238 GB/s** | 186 GB/s | **198 GB/s** | bytes / residual |
+| **unprofiled step** (canonical) | **21.433** | **34.53** | **55.58** | `kfusion-gdn`; c4 = reval2 |
+| trace `busy_adj` (profiler on) | 22.83 | 35.56 | 58.73 | trace, median steady step (≈3–6 % above unprofiled) |
+| **collective bucket, skew-corrected** | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %) | 99 nccl nodes; per-node median **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; last node = logits AG 87.7 / 158.4 / 275.4 µs |
+| — 96-AR chain L1 (transfer-only floor) | 3.53 | 4.63 | 7.57 | `ar-fuse` 23:55, §A.4 |
+| HBM at roof for the shipped byte set | 3.60 | 5.28 | 9.22 (MULTIVEC 7.094 GB) | §2 / §3 |
+| HIP-graph node floor | 2.5–2.6 | 2.5–2.6 | 2.8 | 1.26–1.41 µs/node; ≈1.2–1.5 k / 1.5–1.8 k nodes; smallest real GEMV node 3.74 µs |
+| **residual = unprofiled − trace collective − HBM roof** | **11.77** | **22.02** | **34.85** | ar-fuse's rev-5 table, re-based on the shipped byte set |
+| …of which node floor | 2.6 | 2.6 | 2.8 | |
+| **kernel block** | **9.17** | **19.42** | **32.05** | |
+| implied effective bandwidth of the kernel block | **302 GB/s** | 209 GB/s | **221 GB/s** | bytes / kernel block |
 
-Consistency checks that make this budget trustworthy:
+*No byte-set ambiguity at c8:* ar-fuse's revised table charges the **pre-MULTIVEC 12.545 GB set
+(16.31 ms)** and gets 27.76 ms residual; the shipped config reads 7.094 GB (9.22 ms), so the
+residual is 34.85 ms — the extra 7.1 ms is exactly the dense kernel inefficiency the trace shows
+in `gemm_dense` (12.44 ms vs 5.07 ms L1 read-once).
 
-* The eager c4 trace sums **57.1 ms of marked segments** and the graph c4 step is **34.4 ms**:
-  the *difference* (22.7 ms) is eager launch/gap cost, and the c4 residual above (21.9 ms)
-  reproduces it to within 4 % independently. Two unrelated measurements, same number.
-* The residual is **not** launch overhead: the current-tree inventory is **≈1.2–1.5 k launches
-  at c1 / 1.5–1.8 k at c8** (`notes/46` §0.5), the smallest real GEMV node measures **3.74 µs
-  in-graph** (not the 1.26 µs `fill_` floor), and the node floor is **2.5–2.8 ms**. The other
-  **~11.6 ms @c1 / 35.8 ms @c8** is per-kernel execution: HC at 176–385 GB/s, the 768–1536-row
-  dense shards at 84–158 GB/s (192–384 waves), the MoE at ≥5 rows on the grouped-MMQ path, and
-  the QSA chain. **"Fuse launches" is bounded by the node floor.**
-* The kernel-block effective bandwidth is **~186–238 GB/s at every batch size** — a coherent
-  24–31 % of the read roof, which is what the shard-mix L1 explains.
-* Measured L1 anchors at c8: dense (MULTIVEC, pre-GDN-grouped) **5.07 ms** vs a 4.60–5.10 ms
-  read-once kernel floor (its 0.96 ms byte roof is unreachable — occupancy); HC **11.837 ms =
-  29 % of its 3.39 ms byte roof**; GDN grouping −1.29 ms e2e. Dense+HC = 16.9 ms of the
-  55.58 ms; **~38.7 ms is MoE + attention + node floor + engine**, the largest open measurement
-  gap (P4/profile-decode).
+### 5.1 The trace family map (skew-corrected median step; provisional)
 
-**The one-line diagnosis: at batch 1 the step is 17 % collectives + 17 % HBM + 12 % graph nodes +
-54 % kernel execution; at batch 8 it is 14 % collectives + 17 % HBM + 5 % nodes + 64 % kernel
-execution (HC's 2-pass and the MoE grouped path the worst offenders).**
+| family | c1 ms (%) | c4 ms (%) | c8 ms (%) | calls c1→c8 | read |
+|---|---:|---:|---:|---:|---|
+| collective | 6.07 (26.6) | 7.23 (20.3) | 11.51 (19.6) | 99 | 97 ARs (96 + PLE) + logits AG; §5 row above |
+| gemm_dense | 6.09 (26.7) | 8.28 (23.3) | 12.44 (21.2) | 352→352 | GDN in-proj grouped (0.62→1.83), QSA/lm_head/shexp Q8 GEMVs, **+ 36-call fp16 rocBLAS `Cijk…HHS` at 105–110 µs = 3.78 / 3.77 / 3.97 ms (fixed across batch; attribution pending)**; c8 also 12-call `triton_matmul` 1.35 ms |
+| hc | 3.18 (13.9) | 5.76 (16.2) | 11.50 (19.6) | 292→580 | HC mixes: **1.9×** its c1 byte roof (1.694 ms), **3.4×** at c8 (3.39 ms fp16 2-pass); 11.50 ms = the HC L1 11.837 ms ✓ |
+| norm_elem | 3.42 (15.0) | 4.09 (11.5) | 5.32 (9.1) | 811→1171 | RMSNorm/residual/quantize elementwise; **4.2–4.5 µs/call = latency floor** |
+| moe_expert | 1.27 (5.6) | 3.48 (9.8) | 7.95 (13.5) | 144 | routed experts: **2.6×** c1 roof (0.489 ms), **2.0×** c8 roof (3.91 ms for 80 routes); c8 `moe_q8_0` (48+48 calls) + weighted sum |
+| gdn | 0.69 (3.0) | 3.99 (11.2) | 4.26 (7.3) | 72 | GDN core (conv/scan/recurrence) |
+| attention | 0.93 (4.1) | 1.70 (4.8) | 2.75 (4.7) | 98 | QSA sparse attend + indexer |
+| other | 0.84 (3.7) | 0.79 (2.2) | 0.83 (1.4) | 66 | incl. `topkRank` 0.759 ms (48 calls) |
+| fill | 0.24 (1.0) | 0.23 (0.7) | 0.62 (1.1) | 57→152 | confirms fills negligible on decode |
+| moe_route | — | — | 0.38 (0.7) | 48 | routing at c8 |
+| ple | 0.03 | 0.04 | 0.04 | 5 | |
+| **busy_adj total** | **22.83** | **35.56** | **58.73** | 1996→2787 kernels | trace ≈3–6 % above unprofiled step |
+
+What the family map changes vs the eager wedge trace (§2):
+* **HC is 1.9× its byte roof, not 7–9×** (3.18 vs 1.694 ms at c1); routed experts **2.6×** (1.27
+  vs 0.489). The scary eager ratios were launch overhead.
+* **The largest non-collective kernel at c1/c4 is a 36-call fp16 rocBLAS GEMM**
+  (`Cijk_Alik_Bljk_HHS_BH_MT64x64x16…`, 105 µs/call: **3.78 / 3.77 / 3.97 ms @c1/c4/c8** —
+  batch-independent) and at c8 a 12-call `triton_matmul` (1.35 ms). 36 = GDN layers, 12 = QSA
+  layers, so these are almost certainly the two **o_proj/out_proj** projections running fp16
+  rocBLAS instead of a Q8 GEMV — **an attribution question for `profile-decode`, not a claimed
+  lever here**: if confirmed it is ~3.8–4.0 ms fixed at every batch (18 % of c1) and the top
+  target for lever ②.
+* `norm_elem` (3.42 ms over 811 calls at 4.2 µs) is the clearest *count* target left: 811
+  latency-floor nodes, no weight traffic.
+* The c8 step is **not** dominated by an unknown MoE block: MoE is 7.95 ms, HC 11.50, gemm_dense
+  12.44, norm_elem 5.32, gdn 4.26, attention 2.75, collective 11.51.
+
+**The one-line diagnosis (trace): at c1 the step is 28 % collectives + 17 % HBM + 12 % nodes +
+43 % kernel execution (gemm_dense 27 %, norm_elem 15 %, hc 14 %, moe 6 % …); at c8 it is 21 %
+collectives + 17 % HBM + 5 % nodes + 58 % kernel execution (gemm_dense 21 %, hc 20 %, moe 14 %,
+norm_elem 9 %, gdn 7 %).**
 
 ---
 
@@ -339,44 +407,60 @@ The family's last candidate was the HC Q8 chain. `hc-opt`'s final L1 (`notes/42`
 * **No lever ① remains to budget.** The HC fp16 2-pass at c8 (2.606 GB, 582 launches, 11.84 ms
   = 29 % of its roof) is a known *cost*, not an open lever: its Q8 fix measured below gate.
 
-### ② Per-kernel execution efficiency in the residual block — **the only multi-ms decode headroom left**
-The c1 residual after collectives (3.6) and HBM (3.60) is **11.6 ms**; at c8 **35.8 ms**. What
-the 00:00 phase settled:
+### ② Per-kernel execution efficiency in the kernel block — **the only multi-ms decode headroom left**
+The trace (rev 5) puts the kernel block at **9.17 ms @c1 / 19.4 @c4 / 32.1 @c8** (after trace
+collectives, HBM roof and node floor). What the 00:00 phase settled and what the trace adds:
 * **Launch count / grouping is largely exhausted** (`notes/46` §0.5): the current tree has
-  **≈1.2–1.5 k launches at c1 / 1.5–1.8 k at c8** (not ~2000), and the smallest real GEMV node
-  measures **3.74 µs in-graph**, not the 1.26 µs `fill_` floor. Grouping pays **only where it
-  raises waves or removes latency-floor launches**: the four same-activation GDN in-projections
-  are the **only** dense group left (`qkv`/`gate_up`/`out`/`o`/`down` are already one launch per
-  layer); grouping them + the 6-row `b`/`a` guard measured **−0.51 ms @c1 / −1.93 ms @c8** L1 and
-  **−0.54 / −1.29 ms e2e** — **adopted** (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, `kfusion-gdn`).
-  MoE 144→96 was **dropped** (waves already large, 0.06–0.18 ms); expert de-dup dropped
-  (0.41 ms).
-* **What is left is per-kernel execution at 84–359 GB/s**: HC (176–385 GB/s in isolation; the
-  up-gate geometry), the 768–1536-row dense shards (84–151 GB/s at c8, 192–384 waves), the MoE
-  at ≥5 rows on the grouped-MMQ path (128-row tile ≈ 6 % row-utilised;
-  `VLLM_GGUF_MOE_MMQ_MIN_TOKENS` is **not overridden** in the canonical env — one-line test,
-  re-price on the current tree), and the QSA native fused path (retracted as a c8 fallback,
-  `notes/46` §0.7; needs its own phase: `QSA_FUSED_PREPARE=1` + guard + capture safety).
-* Arithmetic: a 25 % improvement in the dominant kernels → **−3 ms @c1 → 18.4 ms (54 tok/s)**;
-  a 50 % c8 improvement → 37.8 ms (212 t/s agg). **No single known fusion is worth >1.5 ms @c1
-  any more**; this lever is now a set of medium kernel-efficiency projects, not one switch.
+  **≈1.2–1.5 k launches at c1 / 1.5–1.8 k at c8**; the smallest real GEMV node is **3.74 µs**;
+  grouping pays only where it raises waves or removes latency-floor nodes. The four
+  same-activation GDN in-projections are the **only** dense group left; grouping them + the
+  6-row `b`/`a` guard measured **−0.51 / −1.93 ms** L1 and **−0.54 / −1.29 ms e2e** — **adopted**
+  (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, `kfusion-gdn`). MoE 144→96 dropped (0.06–0.18 ms);
+  expert de-dup dropped (0.41 ms).
+* **Where the kernel block actually is (trace, c1 → c8; §5.1):**
+  * **gemm_dense 6.09 → 12.44 ms** — includes the **36-call fp16 rocBLAS `Cijk…HHS` at
+    3.78 → 3.97 ms, fixed across batch** (≈18 % of c1) and at c8 a 12-call `triton_matmul`
+    (1.35 ms). 36 = GDN layers, 12 = QSA layers, so these are almost certainly the two
+    **o_proj/out_proj** projections running on fp16 rocBLAS rather than a Q8 GEMV. **Top
+    attribution question for `profile-decode`** — if confirmed, it is ~3.8–4.0 ms fixed at every
+    batch size and the first >1.5 ms single-stream candidate left.
+  * **hc 3.18 → 11.50 ms** — 1.9× its c1 byte roof (1.694 ms), 3.4× at c8 (fp16 2-pass); the Q8
+    fix measured below gate (lever ①), so this is geometry (down 176–385 GB/s; up-gate
+    2560 CTAs × 1 output column).
+  * **norm_elem 3.42 → 5.32 ms** — 811 → 1171 calls at 4.2–4.5 µs = **latency-floor nodes**; the
+    clearest count/fusion target with no weight traffic.
+  * **moe_expert 1.27 → 7.95 ms** — 2.6× / 2.0× its byte roof; at c8 `moe_q8_0` (48+48 calls) +
+    weighted sum. `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` (route ≥5 rows to the per-route path) is
+    **not overridden** in the canonical env — cheap test, re-price on the current tree.
+  * **gdn 0.69 → 4.26 ms** (core), **attention 0.93 → 2.75 ms**, **other 0.84** (top-k 0.76),
+    **moe_route 0.38** @c8. QSA native fused path: retracted as a c8 fallback (`notes/46` §0.7);
+    needs its own phase.
+* Arithmetic: halving gemm_dense + norm_elem at c1 = **−4.8 ms → 16.6 ms (60 tok/s)**; a 25 %
+  improvement across the whole block = **−2.3 ms → 19.1 ms (52 tok/s)**. **No single known fusion
+  is worth >1.5 ms @c1 any more**; the `Cijk` attribution is the one item that could still be
+  large.
 
-### ③ All-reduce — **3.6 ms @c1 (17 %), 4.8 @c4, 7.8 @c8 (14 %); no lever landed; push-8 pending**
-`ar-fuse`'s in-graph L1 (`notes/45` §0.3, §A.4): **97** ARs in the FULL decode graph — the 96
-(2 per layer) **plus 1 PLE AR at layer 0** (5 KB @c1 / 40 KB @c8, `common/ngram_embedding.py:182`)
-— and **1 logits all-gather per step outside the graph** (62 KB/rank in, 496 KB out @c1,
-`logits_processor.py:134`). The 96-chain is 3.53 / 4.63 / 7.57 ms; + PLE AR (+0.04 / +0.05 / +0.08)
-+ logits AG (~0.06 / 0.10 / 0.15) → **3.6 / 4.8 / 7.8 ms** on the budget line.
+### ③ Collectives — **6.07 ms @c1 (28 %), 7.23 @c4 (21 %), 11.51 @c8 (21 %); transfer floor 3.53/4.63/7.57; no lever landed; push-8 pending**
+`profile-decode`'s FULL-graph trace (rev 5, §5): **99 nccl nodes/step** — 98 untagged (96 ARs +
+1 PLE AR at layer 0, `common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) **plus the logits
+all-gather** (grid `[2,1,1]`; 62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`). Per-node
+median **46.6 / 58.1 / 97.9 µs**, steady c1 nodes 42–50 µs, early nodes inflated 80–160 µs @c1 /
+140–200 µs @c8 by residual replay skew; skew-corrected bucket **6.07 / 7.23 / 11.51 ms**
+(26.6 / 20.3 / 19.6 % of `busy_adj`). The 23:55 96-AR chain L1 (3.53 / 4.63 / 7.57 ms) is the
+**pure-transfer floor**: the real step adds ~10–19 µs/call of peer-arrival/compute skew plus the
+early-node inflation. "The original 6.5 ms was close at c1 and understated c8."
 * 96→48 concat: **dead** — attn AR → HC `combine_and_mix` → MoE AR is strictly serial, so the
   payloads are not independent; concatenating would feed the MoE an unreduced attention output
-  (different math). `NCCL_ALGO=Tree` closed (83.5 vs 83.8 µs @5 KB; worse ≥10 KB); `Simple`
-  137 µs @5 KB.
-* **The real candidate is the push-based one-shot custom AR** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`,
-  extended from TP2 to 4/6/8 PCIe ranks, default-OFF, `notes/45` §5; 13.2 µs vs 66 µs RCCL eager
-  at 10 KiB on the TP2 kernel). **Status: pending** — the push-8 L1 was **invalid** (5 KB eager
-  RCCL jumped 95.9 µs → 851 ms after `import vllm`; the in-graph run had a one-rank spin), so
-  the **env-ON engine boot is the decider**; `notes/45` §7/§8 are marked pending. Until that
-  lands, 3.6 ms @c1 / 7.8 ms @c8 is a floor.
+  (different math). Its hypothetical price at the real per-node cost: 48 × 46.6 ≈ **2.2 ms @c1**
+  / 48 × 97.9 ≈ **4.7 ms @c8** — still not implementable. `NCCL_ALGO=Tree` closed (83.5 vs
+  83.8 µs @5 KB; worse ≥10 KB); `Simple` 137 µs @5 KB.
+* **A faster collective removes only the transfer part**: 99 × (36.8 → ~15 µs) ≈ **2.2 ms @c1**,
+  99 × (78.9 → ~25 µs) ≈ **5.3 ms @c8** — the arrival-wait/skew is not transport and stays.
+* **Push-8 custom AR is pending** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, extended to 4/6/8 PCIe ranks,
+  default-OFF, `notes/45` §5): its L1 was **invalid** (5 KB eager RCCL jumped 95.9 µs → 851 ms
+  after `import vllm`; the in-graph run had a one-rank spin), so the **env-ON engine boot is the
+  decider** (retry after mtp, ~01:55–02:00); `notes/45` §7/§8 are marked pending. Until then
+  6.07 / 11.51 ms is the device's real collective floor.
 
 ### ④ Prefill — the measured ledger, and the only levers left
 **Canonical 4096-token prefill: 2457.8 ms (1666.5 t/s)** (`kfusion-gdn`; llama.cpp 2190 t/s ⇒
@@ -418,8 +502,9 @@ buffers, and the **real-model traces on disk (`/tmp/prof`, TP1×PP8, 48-layer co
 `FillFunc` kernels** (`notes/33` §5).
 * **Real-path fills are ~15 ms = 0.6 %** of the 2455 ms prefill step: L1 measurement of the two
   `Y.zero_()` in the MoE op plus static pricing (`notes/33` §3.4/§8.4).
-* On decode the in-model fill sites are ≤150 small per-token bookkeeping fills; at most
-  ~0.1–0.3 ms. **Not a lever at either stage; do not fund.**
+* On decode the FULL-graph trace measures **fill = 0.24 / 0.23 / 0.62 ms** (57 → 152 calls at
+  4.1 µs) — ~1 % of the step, confirming the estimate. **Not a lever at either stage; do not
+  fund.**
 
 ### ⑥ Concurrency plateau / prefill admission — **not a hardware lever; it is ② + scheduler**
 * The **4-stream point is expected**: c4 = 34.5 ms vs 5.28 ms byte-roof + 4.8 ms collective =
@@ -443,30 +528,31 @@ throughput if only HBM bandwidth mattered?*
 
 | assumption | bytes/step/rank | ms | aggregate tok/s | attainability |
 |---|---:|---:|---:|---|
-| all dense weights + HC read once, **74 distinct expert routes**, activations ×8 | 5.570 GB | 7.24 | **1105** | **partly unreachable**: the dense term is charged at 0.96 ms but the measured kernel floor is 4.6–5.1 ms (+3.6–4.1 ms/step, `notes/43` §9.4); HC-once needs a Q8 8-row kernel (fp16 spills) |
-| + the current 96-AR chain at its in-graph c8 cost (7.57 ms) | 5.570 GB | 14.81 | **540** | the wall of this structure at HBM-only rates; with the measured dense floor (+3.6–4.1 ms) it is ~430–450 |
-| + read-once dense only, HC still ×2 (today's byte set), + AR | 7.094 GB | 16.79 | 476 | today's kernel set, byte-roof only |
+| all dense weights + HC read once, **74 distinct expert routes**, activations ×8 | 5.570 GB | 7.24 | **1105** | **partly unreachable**: dense charged at 0.96 ms vs 4.6–5.1 ms measured floor (+3.6–4.1 ms); HC-once needs an 8-row Q8 kernel (fp16 spills; the Q8 fix measured below gate) |
+| + 96-AR chain transfer floor (7.57 ms) | 5.570 GB | 14.81 | 540 | transfer-only lower bound — not the real-step cost |
+| + **real-step trace collective** (11.51 ms) | 5.570 GB | 18.75 | **427** | the wall of the current collective structure |
+| + read-once dense only, HC ×2 (today's byte set), trace collective | 7.094 GB | 20.73 | 386 | today's kernel set, byte-roof only |
 | weights *fully* shared incl. experts (not physical for top-10) | 3.159 GB | 4.11 | 1948 | not reachable (see below) |
-| batch 1 equivalent (the "≈ theoretical" stream rate) | 2.766 GB | 3.60 | 278 | + AR chain = 140 |
+| batch 1 equivalent | 2.766 GB | 3.60 | 278 | + trace collective 6.07 → **103** |
 
 So the project's "接近理论上限" target should be stated as: **≈1.1 ktok/s aggregate at batch 8 is
-the HBM-only wall; ≈540 tok/s with the current 96-AR chain (≈530 if the PLE AR and logits AG are
-charged); ≈430–450 tok/s once the dense term is charged at its *measured* kernel floor
-(4.6–5.1 ms) instead of the 0.96 ms byte roof; 143.9 tok/s is where we are** (55.58 ms, canonical
-`kfusion-gdn`). The **~3.0× between ~430–450 and 144** is the 35.8 ms kernel block (lever ②; HC's
-2-pass and the MoE/SMALL-shard execution are the bulk), the ~14 % collective share that ③ cannot
-remove, and the fact that the dense byte-roof term is unreachable (the 1105/540 rows charge
-0.96 ms where 4.6–5.1 ms is measured). Note that even a perfect engine cannot reach the 1948
+the HBM-only wall; 427 tok/s with the real-step collective line** (540 is the 96-chain transfer
+floor; the trace shows the device actually spends 6.07 / 7.23 / 11.51 ms on collectives);
+**~350–360 tok/s** once the dense term is charged at its measured kernel floor (4.6–5.1 ms);
+**143.9 tok/s is where we are** (55.58 ms, canonical `kfusion-gdn`). The **~2.5× between
+~350–360 and 144** is the 32 ms kernel block (gemm_dense 12.44 incl. the 36-call `Cijk` 3.97,
+HC 11.50, moe 7.95, norm_elem 5.32, gdn 4.26, attention 2.75), the 21 % collective share, and
+the unreachable dense byte-roof term. Note that even a perfect engine cannot reach the 1948
 figure, because top-10 routing makes expert reads per-token; any plan quoting 1948 as "the
 ceiling" would be wrong.
 
-For reference, the same ledger at **batch 1** says 278 tok/s HBM-only, **~140 tok/s** with the
-collective chain (3.60 + 3.6 = 7.2 ms), **45.6 tok/s** measured — a 3.1× gap. With ① closed and
-②'s grouping banked, the realistic remaining ② gain (1–3 ms of kernel efficiency) is **50–54
-tok/s** (1.1–1.2× llama.cpp's 46.2); the rev-3 "59–62" assumed the HC Q8 win, which measured
-below gate. Only a successful push-8 AR or a new kernel-efficiency phase moves it further. At
-**batch 4** the arithmetic gives 4.06 GB → 5.28 ms + 4.8 ms collectives = 10.1 ms → **~400 tok/s**
-roof vs 116 measured.
+For reference, the same ledger at **batch 1** says 278 tok/s HBM-only, **103 tok/s** with the
+trace collective (3.60 + 6.07 = 9.67 ms; the 96-chain floor would say 140), **45.6 tok/s**
+measured — a 2.3× gap. With the trace families the c1 step is 6.07 collective + 3.60 HBM +
+2.6 nodes + 9.17 kernels; halving gemm_dense + norm_elem would give **~−4.8 ms → 16.6 ms
+(60 tok/s)** — the largest single-stream opportunity left, with the `Cijk` attribution as the
+first test. At **batch 4** the arithmetic gives 4.06 GB → 5.28 ms + 7.23 ms trace collective =
+12.5 ms → **~320 tok/s** roof vs 116 measured.
 
 ---
 
@@ -482,9 +568,11 @@ roof vs 116 measured.
 | prefill ledger (4096 tok, 2457.8 ms) | **medium-high** — expert 601 (24.5 %), HC 335.9 (13.7 %), dense ~240 (9.8 %), fills ~15 (0.6 %) measured; **residual ~1260 (51 %) unattributed** | residual split unknown: if GDN chunked/collectives are big, the P4 trace changes the ranking of prefill levers | **P4** profile (one 4096-token prefill, all 8 ranks; `bench/analyze_prefill_profile.py`) |
 | dense repack is available, +3.57 %, default-OFF | **high** — arm measured (`notes/29` §5.2); flag absent from canonical env (`bench/quick_probe.py`, scoreboard env_sha) | a newer build could have changed the kernel; re-check `VLLM_GFX906_Q8_REPACK_MMQ` default | one `quick_probe` boot with the flag |
 | MoE bandwidth recovery ≤ +14 % prefill | **medium** — 601 ms at 45–48 % of roof; the wide tile was negative, a two-phase load is untested | the PR #21698 pattern may not transfer to the MoE kernel | L1 probe of `load_tiles_q8_0` on `w1`/`w2` |
-| AR = 3.6 / 4.8 / 7.8 ms incl. PLE AR + logits AG | **medium** — 96-chain in-graph L1 (err=0) + estimated PLE/AG terms; push-8 pending | in-graph chain ≠ real step; push-8 could cut it (env-ON boot pending, L1 invalid) | env-ON push-8 boot; `profile-decode` graph trace |
-| the c8 step's ~38.7 ms outside dense+HC | **low** — no per-component c8 trace on the current tree; the MoE at 8 rows and QSA are unmeasured | the MoE grouped path at 8 rows may be 20–30 ms of it (would make the env knob a top lever) | `profile-decode`: kernel table at c8 + one boot with `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` |
-| fills = ~15 ms = 0.6 % prefill, closed | **high** — L1 of the two `Y.zero_()` + static pricing; real trace has zero FillFunc | a future kernel might add a large fill | P4 trace counts FillFunc bytes |
+| collective line = **trace 6.07 / 7.23 / 11.51 ms** (99 nccl nodes; per-node median 46.6/58.1/97.9 µs); 96-chain L1 3.53/4.63/7.57 = transfer floor | **medium** — FULL-graph trace 01:11 (`/tmp/pd/adjust_B{1,4,8}.txt`), skew-corrected; family map provisional, 99-node breakdown being confirmed with `ar-fuse`; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step | the 99-node census (98 untagged + AG) could still hide one non-AR node; the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends | confirm node census + PLE/AG counts; env-ON push-8 boot |
+| trace family map (c1: gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03) | **medium-high** — sums to busy_adj; HC 11.50 @c8 matches the HC L1 11.837; routed experts 1.27 vs 0.489 roof; **provisional** classification | family boundaries are heuristic (`_hc_gemv` lands in gemm_dense, `hc` includes hc_norm; `Cijk` could be another projection set) | `profile-decode` confirms family mapping; kernel-name gate list |
+| **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8, fixed across batch** (+ 12-call `triton_matmul` 1.35 ms @c8) | **medium** (observed timing) / **low** (attribution): 36 = GDN layers, 12 = QSA layers → likely o_proj/out_proj running fp16 rocBLAS instead of a Q8 GEMV | could be a different per-layer fp16 matmul (e.g. a dequantized projection or a workspace path); a fix may not be a simple flag | `profile-decode` stack/tree attribution, or a probe of `VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV` / a Q8-MMVQ route on out_proj; if confirmed it is the top ② item |
+| the c8 step outside dense+HC (~32 ms kernel block) | **medium** — trace families: gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83 | **MoE at 8 rows is 7.95 ms, not 20–30 ms** — so `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is worth ≤~2 ms at c8, not a top lever; the real weight is gemm_dense/HC/norm_elem | one boot with `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` to price it; `Cijk` attribution |
+| fills closed | **high** — real-path ~15 ms = 0.6 % prefill (L1 of two `Y.zero_()`); decode trace fill = 0.24 / 0.23 / 0.62 ms (57→152 calls) | a future kernel might add a large fill | P4 trace counts FillFunc bytes |
 
 
 ---
@@ -566,22 +654,34 @@ in-graph chain (96 back-to-back ARs = the 48-layer × 2 decode count; fp16 sum e
   **closed dead ends, do not re-test**;
 * remaining AR levers: multi-stream overlap (≤3.5 ms @c1, untested) or a faster transport
   (none demonstrated).
-**Collective count (`ar-fuse`, 00:50).** The FULL decode graph contains **97** all-reduces — the
-96-chain **plus 1 PLE AR at layer 0** (5 KB @c1 / 40 KB @c8, `common/ngram_embedding.py:182`) —
-and there is **1 logits all-gather per step outside the graph** (62 KB/rank in, 496 KB out @c1,
-`logits_processor.py:134`; `notes/45` §0.1). The budget line in §5 is therefore 96-chain
-(3.53/4.63/7.57) + PLE AR (+0.04/0.05/0.08) + logits AG (~0.06/0.10/0.15) =
-**3.6 / 4.8 / 7.8 ms** at c1/c4/c8; the "AR line is 1–2 % higher than the 96-only L1 chain"
-(`ar-fuse` 23:57), negligible at c1 and ~0.5 ms at c8 if the PLE AR is 40 KB.
+**Collective count and real-step budget (`profile-decode` FULL trace, 01:11; `ar-fuse`).**
+The graph has **99 nccl nodes**: 98 untagged (96 ARs + 1 PLE AR at layer 0, 5 KB @c1 / 40 KB
+@c8, `common/ngram_embedding.py:182`; the exact 99-node breakdown is being confirmed) **plus the
+logits all-gather** (the one grid-tagged node, `[2,1,1]`, last node 87.7 / 158.4 / 275.4 µs;
+62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`). **The trace supersedes the chain L1
+as the real-step AR budget**: skew-corrected collective bucket **6.07 / 7.23 / 11.51 ms** at
+c1/c4/c8 (26.6 / 20.3 / 19.6 % of `busy_adj` 22.83 / 35.56 / 58.73), per-node median
+**46.6 / 58.1 / 97.9 µs** (steady c1 42–50 µs; early nodes inflated 80–160 µs @c1 / 140–200 µs
+@c8 by residual peer-arrival / replay skew after the first node's 17–19 ms skew is removed).
+The 23:55 chain L1 (3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 / 78.9 µs) is therefore the **pure-transfer
+lower bound**, not the real-step cost: the real step adds ~10–19 µs/call of peer-arrival /
+compute skew plus the early-step inflation. "The original 6.5 ms was close at c1 and understated
+c8 (11.5 ms)." Consequences: §5 budget line = 6.07 / 7.23 / 11.51 ms; AR-constrained ceilings
+**103 / 320 / 427 tok/s** (c1/c4/c8); a faster collective can remove only the transfer part:
+99 × (36.8 → ~15 µs) ≈ 2.2 ms @c1, 99 × (78.9 → ~25 µs) ≈ 5.3 ms @c8 — not the arrival wait. The
+concat idea's hypothetical price at real per-node cost is 48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈
+4.7 ms @c8 — still dead (serial chain).
 
 **Push-8 custom AR — pending (do not quote a number).** `notes/45` §5 extends the TP2 push
 one-shot to 4/6/8 PCIe ranks behind `VLLM_GFX906_CUSTOM_AR_PUSH=1` (default OFF; 13.2 µs vs
 66 µs RCCL eager at 10 KiB on the TP2 kernel). Its L1 was **invalid** — 5 KB eager RCCL jumped
 95.9 µs → 851 ms after `import vllm`, and the in-graph run had a one-rank spin — so the
-**env-ON engine boot is the decider**; `notes/45` §7/§8 are marked pending as of 01:00.
+**env-ON engine boot is the decider** (retry after mtp, ~01:55–02:00); `notes/45` §7/§8 are
+marked pending as of 01:30.
 
-Caveat: the in-graph chain is the best available L1; `profile-decode` is being asked to confirm
-the AR node time inside the real step trace.
+Caveat: the trace's collective bucket includes some non-transfer wait (peer-arrival skew), so
+"6.07 / 11.51 ms" overstates pure kernel transfer but is what rank 0's device actually spends;
+the family map is provisional until `ar-fuse`/`profile-decode` confirm the 99-node census.
 
 ### A.3 Reproduce
 
@@ -625,3 +725,20 @@ the measured constants at the top of this note. No GPU needed.
 | fills | real-path **~15 ms = 0.6 %**; retraction: `/tmp/p8d` "220 fills × 0.326 ms" is the 2-layer dummy (`qwen4exp-dummy`), the real 48-layer trace has zero `FillFunc` | `notes/33` §3.4/§5/§8.4; `notes/27` §6 |
 | collectives | **97 ARs** (96 + PLE at layer 0) + **1 logits all-gather** outside → **3.6/4.8/7.8 ms** | `notes/45` §0.1 |
 | push-8 custom AR | **pending**; L1 invalid (eager 5 KB RCCL 95.9 µs → 851 ms after `import vllm`; in-graph one-rank spin); env-ON boot decides | `notes/45` §7/§8; lead hand-off 01:00 |
+
+#### Rev 5 (2026-12-15 01:35) — FULL-graph trace supersedes the chain L1 as the real-step collective budget
+
+| measurement | value | source |
+|---|---|---|
+| nccl nodes/step | **99** (98 untagged + 1 logits all-gather, grid `[2,1,1]`, last node 87.7 / 158.4 / 275.4 µs @c1/c4/c8) | `profile-decode` trace 01:11, `/tmp/pd/adjust_B{1,4,8}.txt`; `ar-fuse` 01:16 |
+| skew-corrected collective bucket | **6.07 ms @c1 (26.6 % of busy_adj 22.83 ms), 7.23 @c4 (20.3 %), 11.51 @c8 (19.6 %)** | same |
+| per-node median / steady nodes | **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; early nodes 80–160 µs @c1 / 140–200 µs @c8 inflated (first-node 17–19 ms skew removed) | same |
+| chain L1 (96 ARs in one graph) | 3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 / 78.9 µs — **transfer-only lower bound**, not the real-step cost | `ar-fuse` 23:55, §A.4 |
+| trace family map @c1 | collective 6.07, gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe_expert 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03 (sum 22.76 ≈ 22.83; 1996 kernels) | trace; provisional |
+| trace family map @c4 | collective 7.23, gemm_dense 8.28, hc 5.76, norm_elem 4.09, gdn 3.99, moe_expert 3.48, attention 1.70, other 0.79, fill 0.23, ple 0.04 (2236 kernels) | trace; provisional |
+| trace family map @c8 | collective 11.51, gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83, fill 0.62, moe_route 0.38, ple 0.04 (2787 kernels) | trace; provisional |
+| component ratios vs byte roof (trace, c1) | **HC 3.18 vs 1.694 = 1.9×**; **routed experts 1.27 vs 0.489 = 2.6×** — the eager 7–9× ratios were launch overhead | this note, §5.1 |
+| 36-call fp16 rocBLAS `Cijk…HHS` | **3.78 / 3.77 / 3.97 ms** fixed across c1/c4/c8 (105–110 µs/call); + 12-call `triton_matmul` 1.35 ms @c8; 36/12 = GDN/QSA layer counts → likely o_proj/out_proj on fp16 rocBLAS; **attribution pending** | trace; `profile-decode` |
+| revised budget | c1 21.433 = 6.07 + 3.60 + 2.6 + **9.17** (302 GB/s); c4 34.53 = 7.23 + 5.28 + 2.6 + **19.42** (209 GB/s); c8 55.58 = 11.51 + 9.22 + 2.8 + **32.05** (221 GB/s). ar-fuse's 27.76 c8 residual charges the pre-MULTIVEC 16.31 ms byte set; the shipped 7.094 GB → 9.22 ms → residual 34.85 | this note, §5 |
+| AR-constrained ceilings | **c1 103 tok/s, c4 320, c8 427** (chain floor would say 140 / 404 / 540) | this note, §8 |
+| push-8 custom AR | **pending**; L1 invalid (5 KB eager RCCL 95.9 µs → 851 ms after `import vllm`; in-graph one-rank spin); env-ON boot retry after mtp (~01:55–02:00) is the decider | `notes/45`; lead hand-off 01:00 |
