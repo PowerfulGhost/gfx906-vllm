@@ -218,11 +218,12 @@ print(f"    +dense repack -88 -> {anchor-88:.0f} ms ({4096/((anchor-88)/1e3):.0f
       f"+GDN -190 +repack -88 -> {anchor-278:.0f} ms ({4096/((anchor-278)/1e3):.0f} t/s, 1.07x)")
 print("  push-8: NOT viable as-is (flag slows host load ~6x even warm; no A/B row) - AR line stays")
 print("    trace-based; potential ceilings only")
-print("  GDN out_proj L1 (gdn-outproj 02:25): rocBLAS 3.571 -> _hc_gemv 1-warp 0.325 ms c1; "
-      "3.573 -> 0.565 ms c8")
-print("    model -3.45 c1 / -3.40 c8 -> c1 17.98 ms (%.1f t/s), c8 52.18 ms (%.1f t/s); e2e pending"
-      % (1/0.01798, 8/0.05218))
-print("    projected kernel block after fix: c1 9.17-3.45 = 5.72 ms; c8 32.05-3.40 = 28.65 ms")
+print("  GDN out_proj e2e MEASURED (gdn-outproj; HEAD 08cccc14e9, env_sha 935ef39f, dirty 0):")
+print("    c1 17.952 ms (-3.48, -16.2 %), c8 52.314 ms (-3.27, -5.9 %), agg 152.92 t/s (+9.0, +6.2 %)")
+print("    attach 17.954 / 52.292; prefill 1664.6, TTFT 493.5 unchanged; PPL/NLL bit-identical")
+print("    L1->e2e mask 1.01 @c1 / 0.96 @c8; kernel block c1 9.17->5.69 (486 GB/s), c8 32.05->28.78 (246 GB/s)")
+print("    practical: c1 %.1f t/s, c8 %.1f t/s aggregate; base row stays kfusion-gdn (adopt recommended)"
+      % (1/0.017952, 8/0.052314))
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
