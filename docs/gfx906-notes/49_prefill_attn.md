@@ -57,10 +57,16 @@ launch-config / register-allocation problem recoverable without a new kernel?
    its L1 implies ~1765–1775 t/s alone, i.e. the 1800 target is a combined-lever
    target, not a QSA-launch-config one: the launch-config ceiling is **1.99×**
    (295.8 → ~143 ms; the remaining ~100–190 ms needs a new kernel, §7).
+   **Final adopted bundle `tp8final`** (the FINAL_ENV ships `VLLM_GFX906_QSA_PREFILL_NARROW=1`;
+   §6.2): prefill_4096 **2004.7 t/s / TTFT@4096 2043.2 ms** vs fixed control
+   `iso-revert` 1668.3 t/s / 2455.2 ms = **−412.0 ms (−16.8 %, +336.4 t/s)**;
+   TTFT@512 491.3 → 462.0 ms (−29.3 ms); c1 21.484 → 17.867, c8 56.642 → 52.195 (the
+   decode deltas are GDN out_proj + SMALL_M, not QSA/HC/FLA); batch-8 numerics gate
+   GREEN on the fixed binary.
    Decode: the QSA flag is **inert** for `base_programs ≤ 512` (c1/c8 ≤ 8 at TP8,
-   T=512 prefill = exactly 512); the combined boot's c1 +1.78 ms / TTFT@512 +36 ms
-   regressions are therefore from the other combined flags/E grid, attributed by
-   exclusion and isolated separately (§6.1).
+   T=512 prefill = exactly 512); the combined `hc-mmq` boot's c1 +1.78 ms /
+   TTFT@512 +36 ms anomalies were resolved on the fixed binary (the build#2 `.so`
+   batch-8 defect, notes/33 §13 / notes/99 §19), not the prefill flags (§6.1, §6.2).
 6. **Closed lead — the remaining headroom is a denser multi-row masked attention
    kernel.** Per-row top-k indices are independent, so the current kernel loads a K/V
    tile for only 3 Q heads. Rows 0–2046 are dense causal; rows 2047–4095 select 50 %
@@ -411,21 +417,67 @@ agree within 0.2 %.) `sha` of the row is `77f688818c` (HEAD at boot; the QSA com
   ms, notes/35 §10 — so the extra 29–37 ms is HC/FLA/QSA being slightly conservative
   or interacting, not the MMQ arm). Prefill_4096 **2017.1 t/s ≥ 1800** → the mission
   acceptance is met by the combined arm; QSA alone would be ~1765–1775 t/s.
-  **The combined arm is not adopted as the shipped base** (decode c1 regression);
-  the shipped base stays `kfusion-gdn` pending isolation.
+  The `hc-mmq` boot's c1 regression was later resolved as the **build#2 `.so`
+  batch-8 defect** (notes/33 §13, notes/99 §19), not the prefill flags; the adopted
+  config is the final bundle `tp8final`, which keeps `VLLM_GFX906_QSA_PREFILL_NARROW=1`
+  (§6.2).
 * **Decode is not QSA**: the combined boot's c1 **+1.78 ms**, c8 **+0.27 ms**,
   TTFT@512 **+36.3 ms** cannot come from the QSA flag (`base_programs ≤ 512` → the
   helper returns `None`; c1/c8/T=512 execute the same launch config and the same
-  kernel as before). They belong to the other combined flags / E grid
-  (`HC_PREFILL_LAYOUT`, `FLA_CHUNK_H_TILE`, `MMQ_MIN_TOKENS=64`,
-  `decode_cudagraph_capture_request_sizes=[1..8]`) and are being isolated by
-  QM/lead (the MMQ arm cannot affect c1: 1 < 64; it measured no-gain at c8, notes/35
-  §10); QSA-alone expects c1/c8/TTFT@512 identical to control. *(If the isolation
-  boot changes the row, update this table with the isolated row.)*
-* **Isolation caveat**: QSA was folded into the combined boot (one boot instead of
-  two); the −427 ms prefill delta is the combined HC+QSA+FLA(+MMQ) number. QSA's
-  −141…−149 ms share rests on the L1 + dispatch check + the additive sum being a
-  lower bound on the measured delta (measured −427 < predicted −390…−398).
+  kernel as before). **Resolved on the fixed binary**: the batch-8 decode corruption
+  of build#2 `.so` `b4fe2226cb37` (notes/33 §13, notes/99 §19) explained the c1/TTFT
+  anomalies of the `hc-mmq` row; the final matrix on `.so ff25938d2c7d` measures c1
+  **17.867** / c8 **52.195** vs fixed control 21.484 / 56.642, with the decode
+  deltas attributed to GDN `out_proj` (−3.48 c1 / ≈−3.4 c8) and `SMALL_M` (≈−1.05
+  c8), not to the prefill-only QSA/HC/FLA flags (notes/37 rev 5.14).
+* **Attribution caveat**: QSA was folded into the combined prefill boot (one boot
+  instead of two); the −427 ms (§6.1, pre-fix binary) and −412 ms (§6.2, fixed
+  binary) prefill deltas are combined HC+QSA+FLA numbers. QSA's −141…−149 ms share
+  rests on the L1 + dispatch check + the additive sum being a lower bound on the
+  measured delta (measured −427 < predicted −390…−398 in `hc-mmq`; final binary
+  −412.0 vs −390…−398 = 14–22 ms better than the sum).
+
+### 6.2 Final matrix row `tp8final` (adopted; the QSA flag is in the shipped env)
+
+Final matrix boot `qwen38-ab-tp8final-8100` on the fixed binary; attach 04:12:17
+(+08): HEAD `551bce3909b0`, **`env_sha a9cee315`**, **`.so ff25938d2c7d`** (engine
+`d8c175c0f0` + Python `95bee55420`), `dirty=0`, `bin_stale=0`, KV 589,491, capture
+`[1..8]`, allreduce `[]`. **FINAL_ENV** = two-flag base (`Q8_MULTIVEC=1`,
+`GDN_GROUPED_MMVQ=1`) + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` +
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + **`VLLM_GFX906_QSA_PREFILL_NARROW=1`** +
+`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` + `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`, flags
+`--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
+-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`. Fixed control
+`iso-revert` attach (03:16:12; HEAD `60e6e66ce5`, `env_sha 9f208440`, **same
+`.so ff25938d2c7d`**): two-flag base + `[1..8]`, no levers, KV 584,168.
+
+| row (fixed binary, attach) | c1 ms | c8 ms | agg c8 t/s | prefill_4096 t/s | TTFT@4096 ms | TTFT@512 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| control `iso-revert` | 21.484 | 56.642 | 141.238 | 1668.265 | 2455.246 | 491.314 |
+| **final bundle `tp8final`** | **17.867** | **52.195** | **153.271** | **2004.677** | **2043.222** | **462.017** |
+| **Δ** | **−3.617 (−16.8 %)** | **−4.447 (−7.9 %)** | **+12.03 (+8.5 %)** | **+336.4 (+20.2 %)** | **−412.02 (−16.8 %)** | **−29.3 (−6.0 %)** |
+
+* **Attribution** (notes/37 rev 5.14, notes/33 §14, notes/99 §17–§22):
+  prefill/TTFT deltas = **HC_PREFILL + QSA_PREFILL + FLA** (not out_proj/SMALL_M);
+  decode deltas = GDN `out_proj` (c1 −3.48, c8 ≈−3.4) + `SMALL_M` (c8 ≈−1.05), with
+  the prefill-only QSA/HC/FLA rules inert for decode by construction.
+* **QSA consistency**: fixed control 1668.3 → 2004.7 t/s = −412.0 ms; additive
+  HC −124 (A/B) + QSA −141…−149 (L1) + FLA −125 (A/B) = −390…−398 ms → measured is
+  14–22 ms better than the sum, **no masking**; QSA's share stays **−141…−149 ms
+  (5.7–6.1 % of the 2457.8 ms baseline / 5.8–6.1 % of the 2444 ms honest device
+  time)**. The pre-fix-binary combined `hc-mmq` row (§6.1) was −427.2 ms / 2017.1
+  t/s; the final binary is −412.0 ms / 2004.7 t/s — the ~15 ms difference is the
+  fixed binary + HC M-gate (`M ≥ 2048`), with the QSA flag identical in both rows.
+* **Numerics**: batch-8 gate **GREEN** on the fixed binary (`logs/tp8final/numerics_gate-final.json`,
+  `logs/reval2/numerics-final.json`): prompt_ppl 1.231880, b1 1.1195, b8
+  **1.072–1.251** (coherent), 8/8 coherent texts. Post-matrix trace: c1 1,996
+  kernels/step, c8 3,003 kernels/step (the reverted csrc arm added +216 at c8),
+  c8 kernel block 26.24 ms / 270 GB/s (notes/99 §18, notes/37 rev 5.14).
+* **Mission acceptance**: prefill_4096 **2004.7 t/s ≥ 1800** and TTFT@4096
+  **2043.2 ms** on the shipped bundle; the QSA flag is part of the adopted
+  FINAL_ENV (11-flag final config, `bench/quick_probe.py` defaults = `probe-final`).
+  QSA alone would be ~1765–1775 t/s, so the prefill target is cleared by the
+  combined HC+QSA+FLA bundle, not by QSA alone.
 
 ---
 
@@ -488,7 +540,9 @@ limit**, not a dispatch limit:
   `prefill-l1-20261215-0151.csv` (+ log), `prefill-l1-20261215-0154-2.csv` (+ log),
   `prefill-l1-20261215-0156-3.csv` (+ log),
   `prefill-dispatch-20261215-0215.csv` (+ log); e2e rows in `results/scoreboard.csv`
-  (`kfusion-gdn`, `hc-mmq`) and `logs/ab/server-hc-mmq-8100.log*`.
+  (`kfusion-gdn`, `hc-mmq` → final `iso-revert`, `tp8final`) and
+  `logs/ab/server-hc-mmq-8100.log*`, `logs/ab/server-tp8final-8100.log*`,
+  `logs/tp8final/`, `logs/reval2/numerics-final.json`.
 * **Code**: commit **`9cad80af02`** on `gfx906-opt` (parent `319ea3b612`): 4 files —
   `vllm/models/qwen4_exp/amd/ops/qsa.py` (`_qsa_prefill_narrow_tile` + env-gated
   branch + ilp; also `not is_int8 and not is_int4` so only fp16 caches take it),
@@ -502,5 +556,7 @@ limit**, not a dispatch limit:
   (notes/35 §10), lead; notes/37's "QSA headroom up to 2×" now reads "1.99×
   launch-config ceiling, ~1.99× achieved on the kernel; QSA-alone e2e not separately
   booted; combined-boot prefill −427 ms with additive attribution".
-* **Commits**: `9cad80af02` (code+test+gitignore+note, parent `319ea3b612`) and
-  `bb56248d27` (docs-only: note 49 §5 dispatch check + §6.1 e2e) on `gfx906-opt`.
+* **Commits**: `9cad80af02` (code+test+gitignore+note, parent `319ea3b612`),
+  `bb56248d27` + `e49d5de655` (docs-only: note 49 §5 dispatch check + §6.1 e2e) and
+  the final docs-only note-49 commit that adds §6.2 (`tp8final`; parent `4557b46617`)
+  on `gfx906-opt`. QSA flag in FINAL_ENV: `VLLM_GFX906_QSA_PREFILL_NARROW=1`.
