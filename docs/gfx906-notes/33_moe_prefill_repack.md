@@ -549,3 +549,51 @@ BV=32, w=2. Outputs: ms/layer, TFLOPS, % roof, CTAs/waves, x36 extrapolation vs
 the trace's 149.0 / 213.2 ms. Wrapper `run_gdn_probe.sh` (1 GPU, lease,
 `TRITON_LIBHIP_PATH` set like the engine launcher). Results appended below
 when run (see s10.4).
+
+### 9.5 HC down+inject / up GEMM call-form A/B — measured (the 147 ms fix is real; mechanism pinned)
+
+Probe `kernels/gfx906_moe/hc_down_gemm_probe.py` (1 GPU, 01:46:05-01:46:10,
+M=4096, 5 reps, 12 arms; raw `results/kernel/moe/hc-gemm-ab-0146/hc_down_gemm_probe.csv`).
+Each arm also records the rocBLAS/Tensile `Cijk_*` kernel the profiler sees.
+
+| arm | ms/mix | TF | % fp16 roof | Cijk kernel selected |
+|---|---:|---:|---:|---|
+| **D_linear_336** `F.linear(x, W[336,10240])` = engine today | **3.768** | 7.5 | 28 % | `Alik_Bljk_HHS_BH_MT128x64x16_SE` |
+| D_matmul_T_336 `torch.matmul(x, W.T)` (non-contiguous B) | 3.778 | 7.5 | 28 % | same slow `Alik_Bljk...MT128x64x16_SE` |
+| D_tcontig_336 `x @ W.t().contiguous()` | 2.477 | 11.4 | 43 % | `Ailk_Bljk_HHS_BH_MT128x128x16_SE` |
+| **D_preWT_336** `x @ WT` (pre-allocated row-major `[10240,336]`) | **2.133** | **13.2** | **50 %** | `Ailk_Bljk_HHS_BH_MT128x128x16_SE` |
+| D_linear_324 / D_preWT_324 (no padding) | 3.740 / 2.125 | 7.3 / 12.8 | — | padding 324->336 costs nothing |
+| D_copy_WT `W.t().contiguous()` alone | **0.362** | — | — | torch strided transpose copy ~38 GB/s |
+| **U_linear** `F.linear(lowrank, Wup[10240,320])` = engine today | **1.544** | 17.4 | 66 % | `Alik_Bljk_HHS_BH_MT128x128x32_SN` |
+| U_matmul_T `torch.matmul(lowrank, Wup.T)` | 1.643 | 16.3 | 62 % | same `Alik_Bljk...MT128x128x32_SN` |
+| U_tcontig `lowrank @ Wup.t().contiguous()` | 1.571 | 17.1 | 65 % | `Ailk_Bljk...MT64x64x16_SN` |
+| **U_preWT** `lowrank @ WupT` row-major `[320,10240]` | **1.433** | **18.7** | **71 %** | `Ailk_Bljk...MT64x64x16_SN` |
+| U_copy_WT alone | **0.167** | — | — | |
+
+**Mechanism pinned:** it is the **B-operand memory layout / rocBLAS transpose
+selection** — not M, not the 336 padding, not `F.linear` per se. Both
+`F.linear(x, W)` and `torch.matmul(x, W.T)` present a non-contiguous `[K,N]`
+operand and rocBLAS picks the `MT128x64x16` tile (7.5 TF); a contiguous
+row-major `[K,N]` operand picks `MT128x128x16` (13.2 TF, 1.77x). 324 vs 336
+changes nothing (3.740/2.125 vs 3.768/2.133).
+
+**Per-mix pair (x96 = prefill):** engine today 5.312 ms -> **509.9 ms**;
+pre-transposed both 3.566 ms -> **342.3 ms (saving 167.6 ms = 6.8 %)**;
+per-call tcontig both 4.048 ms -> 388.6 ms (saving 121.3 ms; copy cost
+0.529 ms/mix = 50.8 ms/prefill).
+
+**Options handed to hc-opt (owner of `hyperconnection.py`; Python-only, default-OFF flag):**
+* **(A) per-call `x @ W.t().contiguous()` for down only, up stays `F.linear`**:
+  **net -123.9 ms (5.0 % prefill), zero extra memory, one expression** — the
+  recommendation for the first patch (per-call tcontig makes up slightly
+  slower: 1.571 vs 1.544).
+* **(B) cached pre-transposed WT for down only** (+661 MB/rank replicated:
+  6.88 MB x 96 mixes): **-157.0 ms (6.4 %)**; cached up WT adds +629 MB for only
+  -10.7 ms (skip). Needs the memory check against the KV pool.
+* (C) both cached: -167.6 ms (6.8 %) for +1.29 GB/rank — not worth it vs (B).
+* Do not use non-contiguous `torch.matmul(x, W.T)` — same slow tile as
+  `F.linear`; the fix needs a *contiguous row-major* `[K,N]` operand.
+* L1 vs P4 consistency: trace down 3.66 / up 1.51 = 5.17 ms/mix vs L1 control
+  3.768/1.544 = 5.31 (+2.7 % contention/profiler), so in-engine saving from (A)
+  ~ (3.66 - 2.4) x 96 ~ 120 ms. Acceptance prefill_4096 >= 1700 t/s needs
+  only -49 ms, so (A) should clear it.
