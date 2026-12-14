@@ -390,8 +390,10 @@ the committed kernel that emits fp32 for the scalar-reference check) and **`C_WI
 ```bash
 DEV=2 OUTDIR=results/kernel/wide8 \
   ./kernels/gfx906_q8/bench/run_l1.sh --dense \
-  --shapes lm_head,attn_qkv,attn_gate,ssm_out,shexp_up,shexp_down --m 8
+  --shapes lm_head,attn_qkv,attn_gate,ssm_out,shexp_up,shexp_down,tp8_gdn_qkv,tp8_768,tp8_ple --m 8
 # arms per shape: T_MMVQ | T_RT4/T_RT2 | F_GEMV | C_MULTIVEC8/R2 | C_WIDE8/R2
+# the tp8_* shapes are the actual per-rank TP8 shards (1280x2560 in_proj_qkv, 768x2560 out_proj/z/o,
+# 12800x2560 PLE) so the L1 GB/s map onto the c8 e2e arithmetic in §4.2
 ```
 
 Reference for the numerical gate is the harness's scalar `ref_gemv_q8_0` (same as every other Q8
