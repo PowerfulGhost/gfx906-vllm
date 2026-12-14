@@ -61,6 +61,15 @@ aggregate), and the whole comparison is re-run after `moerepack`'s prefill kerne
 Source: `results/2026-12-14/l3/<run>/requests.jsonl` rep 0 (`final` arm, shipped config:
 TP8×PP1, chunk 4096, max_num_seqs 8, cudagraph FULL_DECODE_ONLY, prefix cache off).
 
+**These cells are pre-decode-fix history.** The current tree carries `15199cfa` ("widen
+the small-row MMVQ band to the decode graph width": 8-stream step 128 → **57 ms**,
+`notes/52970c9e70`), `2e7b285`/`7931337` (HC >4-row decode), plus opt-in default-OFF
+`d45376ad` (wide GEMV) and `4a2a5b8f`/`da501167` (HC Q8). So the decode engine is now
+faster than the 131 ms / 61.1 tok/s in the table, and `reval2` is re-measuring M2/M4/M8 on
+the current tree. **Arm A's own numbers on the current tree are the reference for every
+comparison**; the frozen values here are only the historical evidence for the admission
+mechanism (ladder, 2.5 s stalls, stall counts), which is independent of decode speed.
+
 | run | wall | per-stream TTFT ladder (s) | stalls >200 ms per stream | steady ITL | pure agg |
 |---|---:|---|---:|---:|---:|
 | M8 `20261214T015939Z-final-m8` | 178.6 s | 20.5 / 43.5 / 64.1 / 84.8 / 105.4 / 126.0 / 146.7 / 165.2 | 57, 48, 40, 32, 24, 16, 8, 0 | **130.6–131.4 ms** | **61.1 tok/s** |
@@ -167,13 +176,15 @@ S2 single-stream 4096-token TTFT 2455 ms gives 1668 t/s, S1 512 tokens 494 ms gi
 1037 t/s ⇒ fixed per-step cost ≈ 0.21 s + tokens/1830 t/s — which is why *smaller* chunks
 lose prefill throughput and why `threshold=512` is a bad choice on M4).
 
-| cell | prefill work | measured wall | floor if decode fully overlaps | scheduler headroom |
+| cell | prefill work | frozen wall (pre-decode-fix) | floor if decode fully overlaps | scheduler headroom |
 |---|---:|---:|---:|---:|
-| M8 (8×32 768, 128 out) | 262 144 tok / 1606 t/s = **163.2 s** | 178.6 s | ≈ 163.2 s (all 1024 output tokens can ride the 64 chunk steps) | 1024/178.6 = 5.73 → **≈ 6.1 tok/s (+7 %)** |
-| M4 (4×131 072, 256 out) | 524 288 / 1524 t/s = **344.0 s** (depth-limited: 131 k prefill is 1524 t/s) | 357.8 s | ≈ 344 + ~9 s tail | 2.855 → **≈ 2.90 tok/s (+1.6 %)** |
+| M8 (8×32 768, 128 out) | 262 144 tok / 1606 t/s = **163.2 s** | 178.6 s | ≈ 163.2 + ~7 s tail (128 × 57 ms, current decode) | frozen 5.73 → **≤ 6.0 tok/s**; on current tree the wall is ~170–175 s ⇒ **2–4 %** |
+| M4 (4×131 072, 256 out) | 524 288 / 1524 t/s = **344.0 s** (depth-limited: 131 k prefill is 1524 t/s) | 357.8 s | ≈ 344 + ~10 s tail | frozen 2.855 → **≤ 2.90 tok/s (+1.2 %)** |
 
-**Wall aggregate in the long-burst cells is ~98 % unavoidable prefill work**; no scheduler
-policy can move it much. Only cheaper prefill can (§4, §7).
+**Wall aggregate in the long-burst cells is ~96–98 % unavoidable prefill work**, and with
+the current faster decode the prefill share only rises (the decode tail shrinks toward
+7–10 s while the prefill work is unchanged). No scheduler policy can move it much. Only
+cheaper prefill can (§4, §7).
 
 Model predictions for the arms (event-driven step model calibrated on the numbers above:
 `t_step(T) = 0.21 + T/1786` s, pure-decode step 0.131 s; no depth-dependence, no graph
@@ -231,10 +242,21 @@ Reading of the table (this is the experiment's hypothesis):
   all 4096-token prefill chunks would still run eager.
 * Mixing the legacy flag with the new split flags raises `ValueError` (`:3059-3070`).
 * **Arm E (sizes-only)** = shipped `mode=none` + `FULL_DECODE_ONLY` + the split decode
-  list `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]`. That is the
-  `decode_cudagraph_capture_grid(8)` grid, so batches of 3, 5, 6 and 7 requests get FULL
-  graphs where the legacy `[1,2,4,8]` list leaves them **eager today**. Code-free; this
-  is the arm that must be priced *before* attributing anything to piecewise.
+  list `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` (the
+  `decode_cudagraph_capture_grid(8)` grid). What does that change? A uniform decode
+  batch is dispatched to **the smallest captured graph that covers it**
+  (`cudagraph_utils.py:560-596`; `_is_compatible` accepts `desc.num_reqs >= num_reqs`
+  and `desc.num_tokens >= num_tokens`, `:104-136`), so the legacy `[1,2,4,8]` does *not*
+  leave batches 3/5/6/7 eager — it **pads** batch 3 to the 4-request graph and batches
+  5/6/7 to the 8-request graph, paying the wider graph's compute for padded rows (and,
+  on the current tree, the >4-row HC/MMVQ path). Arm E captures exact-size graphs for
+  3 and 5/6/7, so it is expected to lower the decode step **at batches 3, 5, 6, 7 only**,
+  leaving b8/b4/b2/b1 unchanged. That is why the driver has a `churn` scenario (§5):
+  streams with outputs 32,64,…,256 make the active batch sweep 8→1 and report
+  `itl_by_batch`. Code-free; the arm that must be priced *before* attributing anything
+  to piecewise — and note it **cannot** change `chunk_step_ms` (mixed steps are eager
+  under FULL_DECODE_ONLY), so the A→E cut rule must be read on the churn steps and the
+  decode ITL, not on `chunk_step_ms`.
 * **Arm B** = arm E plus `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
   `-cc.cudagraph_mode=FULL_AND_PIECEWISE`, and an **explicit coarse prefill token grid**
   `-cc.prefill_cudagraph_capture_token_sizes=[1,2,4,8,16,32,64,128,256,512,1024,2048,4096]`
@@ -286,7 +308,11 @@ server-side tokenisation is identical to the matrix):
   `--mixed-long 2` (saturated: interval inert, cap engaged) and `--mixed-long 1`
   (unsaturated: interval engages).
 * `long-burst` — M8 analog: 8 × 32 768, 128 out, 1 s arrivals (cold cell, compare with the
-  frozen 5.73 tok/s).
+  frozen 5.73 tok/s and with arm A on the same tree).
+* `churn` — 8 × 512-token prompts arriving together with outputs 32, 64, …, 256: streams
+  finish one at a time and the active decode batch sweeps 8→7→…→1. `itl_by_batch` reports
+  the median decode step per active batch size — the arm-E probe (legacy capture pads
+  b3→4 and b5/b6/b7→8; the split grid runs exact sizes).
 
 JSON with every per-token ITL goes to `results/mixed/<run-id>/results.json`;
 `--self-test` runs against an in-process mock SSE server and checks TTFT, decode step,
@@ -355,11 +381,15 @@ resolves and require the same code identity + binary hash in every arm; if the t
 `_C.abi3.so` is older than the last code commit, say so in the arm record (the binary is
 the measured code, the tree is not).
 
-**Pre-registered cut rule (lead, 2026-12-14):** after arms **A and E**, if
-`chunk_step_ms` and the mixed-2 ITL p90/p99 are within 2 % of each other, the
-graph-coverage hypothesis is dead — stop, report the null, and do not spend the slot on
-B/D (the arm C/F policy axis is then only worth running if the slot has ≥ 25 min left and
-lead approves). `bench/m36_report.py` evaluates and prints this verdict automatically.
+**Pre-registered cut rule (lead, 2026-12-14, refined after reading the dispatch code):**
+arm E only touches FULL *decode* capture grids, so by construction it **cannot** change
+`chunk_step_ms` (mixed/prefill steps are eager under FULL_DECODE_ONLY). Its real signal is
+`churn` `itl_by_batch` at the padded sizes **b5/b6/b7/b3** plus the decode ITL p90/p99.
+Cut rule: after arms **A and E**, if churn b6 and b5 and mixed-2 p99 are each within 3 %
+of A (i.e. E's exact-size graphs buy nothing), the graph-coverage hypothesis is dead —
+stop, report the null, and do not spend the slot on B/D (the C/F policy axis is then only
+worth running if the slot has ≥ 25 min left and lead approves). `bench/m36_report.py`
+evaluates and prints this verdict automatically.
 
 **Report order:** every arm report leads with `chunk_step_ms` (the prefill-step cost that
 ties the policy axis to `moerepack`'s kernel axis), then mixed-2/mixed-1 ITL p50/p90/p99,
@@ -378,7 +408,7 @@ same order is printed by `bench/m36_report.py`.
   axis is null.
 
 **Expected cost in this slot** (`notes/38_cheap_validation.md`: the unit is boots; warm
-boot ~75–120 s): arm = boot (~2 min) + `measure` (~7 min) → **A/E/B/C/F ≈ 45 min**; D/G
+boot ~75–120 s): arm = boot (~2 min) + `measure` (~8 min incl. churn) → **A/E/B/C/F ≈ 50 min**; D/G
 add ~10 min each. The T+15-minute rule is respected: a boot that has not produced its
 first mixed-2 numbers within 15 min of health is killed and reported as a failed arm.
 
@@ -458,6 +488,8 @@ python bench/mixed_load.py --base-url $B --scenario mixed --mixed-long 1 --reps 
 python bench/mixed_load.py --base-url $B --scenario long-burst --reps 1 --tag m36-A-base
 # decode guard + pure_decode_agg
 python bench/mixed_load.py --base-url $B --scenario chat-burst --reps 1 --tag m36-A-base
+# arm-E probe: decode step at active batch 8,7,...,1 (b3/b5/b6/b7 are the padded ones)
+python bench/mixed_load.py --base-url $B --scenario churn --reps 2 --tag m36-A-base
 # prefill-step cost witness (single-stream 32k: TTFT / 8 chunks)
 python bench/l3_e2e.py --cell S3 --arm m36-A-base --reps 1 --warmup 0 --driver raw \
   --base-url $B --model-name qwen38-flash-next --tp 8 --pp 1 \
@@ -469,22 +501,28 @@ on the same boot.
 
 ### Scoring sheet (filled per arm; lead with the first three columns)
 
-| arm | mixed-2 p99 ITL | mixed-2 p50 ITL | chunk step | serial ratio (ladder) | mixed-1 p99/p50 | long-burst ladder ratio | long-burst wall agg | S3 TTFT | pure_decode_agg | window_agg |
-|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
-| A base | 2504 ms pred | ~131 ms | 2.5 s | 2.0× | 2504/131 | 8.1× | 5.73 | 20.5 s | 61.1 | ~29 (mixed-2) |
-| E sizes | ≈ A (decode coverage helps only batch 3–7 steps) | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A | 61.1 | ≈ A |
-| B breakable | target < A | ≈ A | **target −(3–10 %)** | ≈ A | ≈ A | ≈ A | **target ≥ 5.73** | **target ≤ 20.5 s** | 61.1 guard | target ≥ A |
-| C lpt-1024 | **~1361 ms** | ~700 ms | **~1.36 s** | **1.0×** | **788/700** | 2.0× | 5.78 ±2 % | 20.5 s | 61.1 guard | 27.7 |
-| F int2 | ≈ A (inert, saturated) | **~70 ms** (deferred steps) | ≈ A | ≈ A | **2504/~70** | 8.1× (inert cold) | 5.74 | 20.5 s | 61.1 guard | ≈ A (mixed-1: p50 halves) |
-| D B+C *(cond.)* | C-like | C-like | C-like − B gain | 1.0× | C-like | 2.0× | B gain | B gain | 61.1 guard | C-like |
-| G C+F *(cond.)* | **~1361 ms** | **~700 ms** | ~1.36 s | 1.0× | ~788/~700 | 2.0× | ~5.78 | 20.5 s | 61.1 guard | ~27 |
+| arm | chunk step (m2) | mixed-2 p99/p50 ITL | serial ratio | churn b8/b6/b5/b3 | mixed-1 p99/p50 | long-burst ladder | long-burst wall agg | S3 TTFT | pure_decode / window_agg |
+|---|---:|---|---:|---|---:|---:|---:|---:|---|
+| A base | ~2.5 s (record) | record (A's own baseline) | 2.0× | record | record | 8.1× | record (expect ~6.0 on current tree; frozen 5.73) | record (expect ~20.5 s) | record (expect ~140 / ~29 on current tree) |
+| E sizes | **≈ A** (cannot change: eager mixed step) | ≈ A | ≈ A | **b6/b5/b3 drop, b8≈A** (target ≥ 5 % at b5/b6) | ≈ A | ≈ A | ≈ A | ≈ A | ≈ A |
+| B breakable | **target −(3–10 %)** | target < A | ≈ A | ≈ E | ≈ A | ≈ A | **target > A** | **target < A** | ≈ A guard |
+| C lpt-1024 | **~1.36 s** (2 longs) | **~1361 / ~700** | **1.0×** | ≈ A | **~788 / ~700** | 2.0× | A ±2 % | ≈ A | A guard; window_agg ~−5 % |
+| F int2 | ≈ A (inert, saturated) | ≈ A p99, **p50 ~70 ms** | ≈ A | ≈ A | **p99≈A / p50 ~70** | 8.1× (inert cold) | ≈ A | ≈ A | A guard |
+| D B+C *(cond.)* | C-like − B gain | C-like | 1.0× | B-like | C-like | 2.0× | B gain | B gain | A guard |
+| G C+F *(cond.)* | ~1.36 s | **~1361 / ~700** | 1.0× | ≈ A | ~788 / ~700 | 2.0× | ~A | ≈ A | A guard |
+
+Predictions above are the event-driven model of §3 (**relative** directions); absolute
+values for every cell are recorded from arm A on the current tree, not taken from the
+frozen matrix (which is pre-decode-fix, §1). The serial ratio for long-burst is
+`max/min TTFT`; `churn b*` is `itl_by_batch` from the `churn` scenario.
 
 Decision rules:
 
 * **Headline wins are p99/p50 ITL + ladder ratio + chunk step**, with `window_agg` and
   `long-burst wall agg` reported and guarded against regressions (> 2 % on 2 reps = fail).
-* Keep **E** iff mixed-2/mixed-1 decode ITL or `pure_decode_agg` improves repeatably
-  (this is the code-free graph-coverage win; also adopt it for B's baseline).
+* Keep **E** iff `churn` b5/b6/b7/b3 drops ≥ 3–5 % while b8/b4/b2/b1 stay put (the
+  exact-size graph win; code-free, and it also becomes B's baseline). Use churn, not
+  `chunk_step_ms`, for this decision.
 * Keep **B** iff `chunk_step_ms` or `S3 TTFT` improves ≥ 2 % over **E** (that is the
   piecewise effect) with no decode regression.
 * Keep **C** iff p99 ITL drops ≥ 1.5× with prefill rate cost ≤ 10 % (measured as
