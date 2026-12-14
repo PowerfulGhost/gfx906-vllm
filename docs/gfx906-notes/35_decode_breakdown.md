@@ -419,13 +419,13 @@ Reading:
 
 | # | fix | scope | expected gain | evidence / status |
 |---|---|---|---|---|
-| ① | **GDN `out_proj`: stop running it as fp16 rocblas.** Requantize the permuted `ssm_out` to Q8_0 (768 % 32 == 0; valid GGUF qweight) and use MMVQ/multivec, or add a fast fp16 skinny GEMV | decode c1 **and** c8 (prefill already fine at 0.85 ms/call) | **−3.3…−3.5 ms** → c1 21.9→~18.5 (−16 %), c8 ~55.6→~52 (−6 %) | trace: 36×104–105 µs c1, 36×110 µs c8; root cause adapter `qwen4_exp.py:325-344`. Needs adapter/quant change + numeric gate; priceable with quick_probe (c1/c8 only) |
-| ② | **MoE at 8 rows: `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`** (force c5–c8 onto the small-row vec path; c1 & prefill unchanged) | c8 only (c5–c8) | **≈ −2…3.5 ms** c8 | trace: `moe_q8_0` 7.57 ms + route vs `moe_vec_q` 96×34 µs at c4 = 3.27 ms; default min=5 confirmed. One-line env, 40 s `quick_probe --attach` prices it |
+| ① | **GDN `out_proj`: stop running it as fp16 rocblas.** Fast fp16 row-GEMV (notes/47 L1: 3.78→0.33 ms c1, 3.97→0.57 ms c8); Q8 requant after permutation rejected on numerics (notes/47) | decode c1 **and** c8 (prefill already fine at 0.85 ms/call) | **−3.3…−3.5 ms** → c1 21.9→~18.5 (−16 %), c8 ~55.6→~52 (−6 %); L1 model −3.45/−3.40, **e2e pending** | trace: 36×104–105 µs c1, 36×110 µs c8; attribution confirmed by `gdn-outproj` (notes/47); see §10 |
+| ② | **MoE at 8 rows: `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`** (force c5–c8 onto the small-row vec path; c1 & prefill unchanged) | c8 only (c5–c8) | **predicted −2…3.5 ms; MEASURED: no gain** — combined `hc-mmq` boot c8 55.847 vs control 55.580 (+0.27, within band) | trace: `moe_q8_0` 7.57 ms + route vs `moe_vec_q` 96×34 µs at c4 = 3.27 ms; default min=5 confirmed. The per-route vec path scales ~per-row (c4 34 µs vs c1 11.4 µs), so at 8 rows it lands ≈7–7.5 ms — no better than MMQ. **Estimate retracted**; see §10 |
 | ③ | **custom push all-reduce at 8 ranks** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, ar-fuse) — 2-hop ring → one-shot tree/push | c1 + c8 (+C4) | **−2.2…3.1 ms c1 / −5.3…7.7 ms c8** (transfer-only vs transfer+early-skew) | trace AR 6.07/11.51 vs L1 floor 3.53/7.57; steady node 46/97 µs vs 36.8/78.9. **Blocked**: env-ON boot load ran 15–20× slower and an 8-rank in-graph spin was seen → fix load/in-graph deadlock first |
 | ④ | **QSA indexer projection at 8 rows**: keep `_small_m_gemv`/LLMM1 for n=5..8 instead of `triton_matmul` | c8 only | **≈ −1.1 ms** c8 | trace: 12×112.3 µs triton vs 12×13.3 µs `_small_m_gemv` at c4; dispatch guard in `layers/utils.py:679-722` (`n == 1`, `2 <= n <= 4`) |
 | ⑤ | **HC at c8**: (a) a single 8-row `<8>` chunk kernel instead of 2×`<4>` (calls 580→~294); (b) HC-Q8 (hc-opt, default-OFF, L1 −1.9 ms c8) | c8 (a); c1+c8 (b) | (a) ≈ −1.5…2.5 ms c8 (halves 580→~294 calls' dispatch + one chunk of work; execution of 8-row mix may not halve); (b) L1 −0.1 c1 / −1.9 c8, e2e unmeasured | trace HC 13.4 ms c8 (up_gate<4> 4.62 + down_vec<4> 5.11 + norm 1.75 + hc_gemv_wide 1.91); c1 3.68. HC-Q8 needs both weight sets (+0.61 GiB/rank) or mode-keyed dispatch (prefill Q8 1.77× slower) |
 | ⑥ | **glue fusion** (811 calls / 3.42 ms c1; 1171 / 5.32 c8): quantize_q8_1 158, copyBuffer 113, CUDA-add 96, silu_quant 96, ⊂ HC/norm/activation pairs | c1 + c8 | ≈ −0.8…1.5 ms c1, ≈ −1.5…2.5 ms c8 (upper bounded by 2.51/3.51 ms node floor + glue time) | trace: 41 % of c1 launches for 15 % of time; each 4.1 µs kernel is mostly dispatch |
-| ⑦ | **prefill: fix the HC down+inject call/tile** (`MT128x64x16_SN` 354.7 ms at 7.7 TF vs L1 2.12 ms/mix at 13.3 TF; transposed-weight `F.linear` call-form hypothesis → `hc-opt`), and **probe `_qsa_sparse_paged_gqa_splitk`** (12×24.65 ms = 295.8 ms at ~0.5 TF/GPU) | prefill | HC call form ≈ **−147 ms (6.0 %)** if the L1 tile is reachable; QSA unknown (top kernel target; 296 ms, 12 layers) | P4 trace §6; HC split resolved with moerepack; QSA needs an L1 probe of the exact kernel/shape |
+| ⑦ | **prefill: fix the HC down+inject call/tile** (`MT128x64x16_SN` 354.7 ms at 7.7 TF vs L1 2.12 ms/mix) and **`_qsa_sparse_paged_gqa_splitk`** (12×24.65 ms = 295.8 ms) | prefill | **measured in `hc-mmq` combined boot: prefill TTFT@4096 2457.8 → 2030.6 ms (−427 ms, +21.0 %)** = HC prefill layout −124 + QSA narrow tile −141…−149 + FLA chunk_h −125 (additive); QSA-alone e2e not separately booted | outcome: notes/49 (QSA spill-bound; narrow tile `block_n=16,num_warps=1` 24.65→11.92 ms/layer L1 = 1.99×), notes/33 HC A/B; see §10 |
 | ⑧ | **GDN core multi-row path** (`packed_decode` 36×111 µs c8 vs `mtp_v2` 36×12.8 µs c1; 4.01 ms at c4) | c4–c8 | ≈ −1.5…2 ms c4/c8 if 8 rows reaches c1-like per-row efficiency | trace: 12.8 µs@1 row, 55 µs@4 rows, 111 µs@8 rows; likely chunked 2×4 or per-row scaling — a kernel-efficiency target, not a gain already demonstrated |
 | — | **NOT levers:** QSA ≤4→≤8 guard (path off at all M, uncapturable); logits AG (0.09/0.28 ms decode, 0.31 ms prefill); fills (1 %, 0.7 % prefill); NCCL_ALGO/Tree (closed); node count per se (2.5/3.5 ms floor) | | | §2–§6 |
 
@@ -456,11 +456,65 @@ Reading:
 * **Other raw results**: `results/2026-12-14/decode_profile/graphbench*.json|log`,
   `ar_*.json|txt`, `adjust_B*.txt|json`, `breakdown_B*.txt|json`, `qsa_c1c4c8.txt`,
   `prefill_reconcile.txt`, `B1/B4/B8/P4/T1/T4/T8/V1_client.json`, `boot_provenance.txt`.
-* **Not covered / next**: (i) `VLLM_QWEN4EXP_HC_Q8`/`CUSTOM_AR_PUSH` env-ON e2e rows are
-  owned by their agents; (ii) the c8 MoE `MIN_TOKENS=64` arm and the QSA indexer n=8
-  dispatch are one-line/cheap arms not yet run; (iii) the HC prefill 500 vs 336 ms
-  discrepancy needs an L1 re-probe; (iv) a CPU-activity trace (`["CPU","CUDA"]`) was not
-  taken — per-session activities cannot be changed through `profiler_kwargs` (torch
-  enums), and the decode graph replay launches everything under one `hipGraphLaunch`,
-  so per-op host attribution would need a separate boot and would not decompose the
-  graph beyond `busy` vs `span`.
+* **Not covered by this note** (status after the session, see §10): (i) the
+  `VLLM_QWEN4EXP_HC_Q8` / `CUSTOM_AR_PUSH` env-ON e2e rows are owned by their agents;
+  (ii) c8 MoE `MIN_TOKENS=64` and prefill HC/QSA arms were subsequently measured in the
+  combined `hc-mmq` boot (§10); the QSA indexer n=8 dispatch is still unarmed;
+  (iii) a CPU-activity trace (`["CPU","CUDA"]`) was not taken — per-session activities
+  cannot be changed through `profiler_kwargs` (torch enums), and the decode graph replay
+  launches everything under one `hipGraphLaunch`, so per-op host attribution would need
+  a separate boot and would not decompose the graph beyond `busy` vs `span`.
+
+
+---
+
+## 10. Post-note follow-ups (2026-12-15 02:00–03:00; not part of the trace work)
+
+This note is the trace record for boot HEAD `f8aaab7400` (two-flag base, non-MTP).
+Later work by other owners changed some forward-looking statuses; they are recorded here
+so the note and `notes/37`/`notes/49`/`notes/45`/`notes/33` agree. Numbers of §4–§6 are
+unchanged.
+
+* **① GDN `out_proj` — attribution confirmed, L1 fix measured, e2e pending.**
+  `gdn-outproj` (notes/47, draft) independently attributed the 36-call `Cijk…HHS` to
+  `linear_attn.out_proj` and L1-tested a fast fp16 row-GEMV: **3.78 → 0.33 ms c1,
+  3.97 → 0.57 ms c8** → model **−3.45 / −3.40 ms** → c1 ~17.98 ms, c8 ~52.18 ms;
+  e2e gate c1 ≤18.5, c8 ≤52.5. Q8 requant after permutation was rejected on numerics
+  (M=8 relL2 26× worse); prefill GDN out_proj stays rocblas fp16 (40.8 ms = 1.7 % of
+  prefill). My trace number (3.78/3.97 ms, 36×105/110 µs) stands.
+* **② MoE `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` — measured, no gain; prediction retracted.**
+  The combined `hc-mmq` boot (sha `77f688818c`, env_sha `0f74af27`; two-flag base +
+  `QSA_PREFILL_NARROW=1` + `HC_PREFILL_LAYOUT=1` + `FLA_CHUNK_H_TILE=16x4` +
+  `MOE_MMQ_MIN_TOKENS=64`) measured **c8 55.847 ms vs control 55.580 (+0.27 ms, within
+  band)**; c1 23.213 (+1.78) is attributed by exclusion to non-QSA combined flags
+  (isolation pending; MIN_TOKENS cannot affect c1, 1 < 64). So the −2…3.5 ms c8 estimate
+  in §8 is **retracted**: at 8 rows the per-route `moe_vec_q` path scales ~per-row
+  (c4 34 µs vs c1 11.4 µs → ~7–7.5 ms at 8 rows) and lands no better than MMQ. 8-row
+  MoE is 7.95 ms, so the ceiling for this lever was ≤~2 ms; it is worth ~0.
+* **④ QSA indexer n=8 (`triton_matmul` 1.35 ms c8) — still open**; no dispatch change
+  landed in the tree as of 03:00. Keep as the cheap c8 arm (extend `_small_m_gemv` to
+  n=5..8 in `layers/utils.py:679-722`).
+* **⑦ Prefill HC + QSA — both measured in the combined `hc-mmq` boot.** `hc-mmq`:
+  **prefill_4096 1666.5 → 2017.1 t/s; TTFT@4096 2457.8 → 2030.6 ms (−427.2 ms, +21.0 %)**.
+  Additive attribution: HC prefill layout **−124 ms** A/B (my estimate −147 ms from the
+  down+inject tile; same order), QSA narrow tile **−141…−149 ms** e2e (note 49: the
+  24.65 ms/layer is spill-bound in the generic gfx906 arm — 256 VGPR + 952 B scratch,
+  20 % issue efficiency; TP8 `group_size=3` was not covered by the old narrow rule;
+  `block_n=16, num_warps=1` + `iterative-ilp` = 11.92 ms/layer L1 = 1.99×, spills
+  474→0), FLA chunk_h −125 ms; measured −427 = 29–37 ms better than the sum → no
+  masking. QSA-alone e2e was not separately booted. Combined arm is not adopted as base
+  (decode c1 +1.78 attributed by exclusion, isolation pending). So the note's two
+  ">300 ms" prefill targets were both real: HC down+inject tile gap (notes/33/49) and
+  QSA split-k spill (notes/49).
+* **③ push-8 custom AR — e2e NOT measured; not viable as-is.** Two warm retries
+  (02:02, 02:16–02:21; cache confirmed 196–197 GB) engaged the push path at init but
+  never finished loading: first weight-load phase **178–185 s vs 30–31 s** in
+  flag-OFF warm boots (`kfusion-gdn`, `pdprof`, `hc-mmq`), 0/8 `Model loading took` at
+  the 5-min cut, second pass stalled. No AR runs during weight loading, so the push
+  kernel never launched — the flag itself slows the host load, mechanism open. **No
+  `['CUSTOM']` node data exists**; the AR budget in §4/§7 stays the trace
+  **6.07 / 7.23 / 11.51 ms**; the transfer-only ceiling (−2.2 / −5.3 ms) and optimistic
+  ceiling (−3.1 / −6.5…−7.7 ms) remain unmeasured. Status: notes/45 §8 (`d01ec75b65`).
+* **MTP**: notes/41/09 now carry measured MTP results (c1 +43.4 %/+77.6 %, c5–c8 ~−55 %,
+  single-stream only). That is a different decode regime; all §4–§7 numbers here are the
+  non-MTP shipped base at `f8aaab7400`.
