@@ -239,3 +239,20 @@ prefill **1039 vs 857 t/s at 512 (1.21x)**, 1669 vs 2190 at 4096 (0.76x), 1531 v
 
 Remaining decode budget at 22 ms: ~6.5 ms is the 96 all-reduces (30 %), ~15 ms is graph replay plus
 engine per-step CPU. That is the next round (AR probe on this exact config + a replay/CPU split).
+
+### 10:15 — arm-B serving ladder: 1/2/8 streams
+| streams | pure step | per-stream | **aggregate** | vs llama.cpp 46.2 |
+|---:|---:|---:|---:|---:|
+| 1 | 22.0 ms | 45.6 t/s | **45.6** | 0.99x |
+| 2 | 30.0 ms | 33.3 t/s | **67.0** | 1.45x |
+| 8 | 131 ms | 7.6 t/s | **61.1** | 1.32x |
+
+Two findings:
+1. **The protocol cells' mean TPOT overstates decode badly** (651 ms mean vs 131 ms median ITL at M8): ~30 tokens
+   per stream are emitted one-per-4096-token chunk while another stream prefills (2.5 s each). The
+   scheduler admits prefills serially, so wall-clock aggregate (5.73 t/s) must not be read as serving
+   throughput. That is a scheduler-policy finding in its own right.
+2. **Per-step cost grows 22 -> 30 -> 131 ms from batch 1 to 8**, so aggregate peaks at 2 streams. Weights are
+   shared across the batch, so this is *not* bandwidth — it is a per-sequence cost inside the step
+   (host-side loop or per-sequence ops outside the graph). If the step stayed at ~22-30 ms at batch 8,
+   aggregate would be ~360 t/s. **This is now the largest single opportunity left.**
