@@ -538,3 +538,27 @@ Canonical config blocks (`notes/29` Appendix B, `notes/99` §16.1/§16.6) update
 * One measurement was intentionally invalidated: the `b8mmq` c8 cell was killed when that
   engine was removed after the c5 result had answered the question; its run dir is
   `status=partial` and must not be quoted.
+
+### 9.8 Final ladder on the venue config: split decode grid `[1..8]` + GDN-outproj/prefill wins (2026-12-15 03:26–04:12)
+
+The venue canonical config (`notes/29` §Q; old env block + `MULTIVEC` + `GDN_GROUPED` (M=1 only) + `GDN_OUTPROJ_GEMV` + `HC_PREFILL_LAYOUT` (M-gated) + `QSA_PREFILL_NARROW` + `FLA_CHUNK_H_TILE=16x4` + `SMALL_M_GEMV_MAX_M=8` + split decode grid `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`) re-measures the full 1–8-stream ladder on one boot, after the batch-8 numerics gate passed GREEN (batch8 decode PPL 1.07–1.25, first-div 4–61, 8/8 coherent). The split grid gives **exact-size** decode graphs for 3, 5, 6 and 7 (legacy `[1,2,4,8]` padded 5–7 onto the 8-graph and 3 onto the 4-graph):
+
+| streams | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| final pure step (ms) | **17.9** | **24.3** | **27.5** | **30.9** | **41.2** | **43.6** | **50.6** | **53.0** |
+| final aggregate (t/s) | **55.9** | **82.3** | **109.1** | **129.2** | **121.4** | **137.6** | **138.4** | **151.0** |
+| reval2 [1,2,4,8] pure step (ms) | 22.0 | 27.8 | 33.9 | 34.4 | 57.8 | 58.4 | — | 60.0 |
+
+Churn b1..b8 (decode step by active batch, 2 reps; legacy-A and E-split are build#2 rows — **void**, shown only as the historical record, not as deltas):
+
+| active batch | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| legacy A† `[1,2,4,8]` | 21.65 | 28.0 | 33.95 | 34.45 | 54.45 | 54.65 | 55.35 | 55.55 |
+| E split† `[1,2,3,4,5,6,8]` | 21.2 | 27.6 | 30.6 | 34.0 | 43.35 | 45.3 | 53.75 | 55.8 |
+| **final `[1..8]`** | **17.9** | **24.3** | **27.5** | **31.0** | **41.25** | **43.65** | **49.55** | **50.7** |
+
+**b7 = 49.5 ms** vs b8 50.7 (ladder c7 50.58 vs c8 52.97): the exact 7-graph dispatches (capture `FULL 2/2 then 8/8`), but the gain is only 1.2 ms in churn / 2.4 ms in the ladder — the 7-row step behaves close to the 8-row step, consistent with 8-row padding remaining in the MoE/GDN kernels at 7 active streams. E's 53.8†/A's 55.4† are void.
+
+**c8 is the ladder/attach cell, not churn b8:** ladder c8 pure 53.0 / TPOT 52.89 (reps 52.86–52.92), attach row 52.20; churn b8 50.7 is the short-prompt churn bucket.
+
+Full tables, provenance, numerics and the scoreboard row: `notes/29` §Q and `logs/tp8final/{venue_note.md,tables.txt,metrics.json}`.

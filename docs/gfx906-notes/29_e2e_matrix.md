@@ -230,6 +230,46 @@ the 5–8-stream ladder points, both re-measured on arm 3 above.
 
 ---
 
+### P.8 Mandatory batch-8 decode-output numerics gate (added 2026-12-15 03:10; first measurement on every boot)
+
+**Rule: every boot's first measurement is the batch-8 decode-output gate; if RED, stop, tear
+the server down, and trust no timing from that boot.** Prompt-PPL, teacher-forced NLL,
+batch-1 PPL and `quick_probe`'s c1/c8 step gates cannot see token corruption. On 2026-12-15
+00:27-03:06 five boots on the build#2 `.so` (`b4fe2226cb37`) had clean prompt PPL (1.2319),
+clean batch-1 decode (1.1679) and plausible c8 step times while their rows-5-8 decode output
+was garbage (per-stream decode PPL 2.5-93, loops like "leLe/kkkk/vrvrvr", first divergence
+1-3 tokens).
+
+**Root cause (confirmed 03:06 by bisect + code inspection):** build#2 carried a csrc "grouped
+Q8_0 multivec" arm (`f81b1bc04b`) inside `ggml_mul_mat_vec_q8_grouped_dispatch`, which is
+shared by the **sharded** Q8_0 dispatch. For `type==8` and vecs 5..8 it ignored the sharded
+`dst_stride`/row offset and wrote matrix-major segments from `dst`, so every sharded dense
+Q8_0 GEMV at vecs 5..8 was corrupted, **env-independently**: `iso-legacy` (legacy `[1,2,4,8]`),
+`iso-fix` (Python grouped path M=1-only), `iso-nogdn` (`GDN_GROUPED_MMVQ=0`) and the three
+lever boots (`hc-mmq`, `gdn-outproj`, `qsa-maxm`) all show the same corrupt rows
+(`logs/reval2/numerics-iso-*.json`). `MULTIVEC=1` only reused the same broken branch; the
+`row>=128` tiny-row guard and the GDN grouped Python path were red herrings. Batch 1-4 and
+prompt prefill were clean; only 5..8 rows were bad. Fix: revert the csrc arm (`d8c175c0f0`)
+and rebuild `.so`; `iso-fix2` on the rebuilt `.so` is the clean-control boot.
+
+**Consequence for build#2 rows:** c5-c8 ladder and M8 decode outputs are void, and their step
+times are routing-affected garbage-token timings, so they are void as timings too; c1-c4, M2,
+M4 (<=4 rows) and all prompt/prefill/TTFT numbers are unaffected. The `kfusion-gdn` c8 row
+(55.58) and every c8 arm on build#2 are void; the c1 grouped win (21.433) stands.
+
+**Gate criteria** (`scratch/numerics_gate.py --dir <dir> --tag <tag>`; exits 0 GREEN / 2 RED;
+writes `numerics_gate-<tag>.json`):
+A prompt PPL 1.15-1.32 (healthy 1.2319) - B batch-1 decode PPL 1.05-1.30 (1.1679) -
+C **every batch-8 decode PPL 1.00-1.35** (healthy 1.07-1.31; corrupt 2.5-93) -
+D **every batch-8 first divergence 3-64** (healthy 4-51; corrupt 1-3) -
+E coherence: 8 streams over 4 prompts, no char run >10, no 6-gram x20, no same word x6,
+unique-word ratio >=0.35, len >=60 - F optional `bench/ppl.py`: b1 1.30-1.38, every b8
+1.25-1.42, max(b8) <= b1+0.05 - G optional c8 token dump 8x128 ids.
+Validated: arm-2/arm-3 dumps GREEN; `iso-legacy`, `iso-fix`, `iso-nogdn`, `qsa-maxm`,
+`hc-mmq` RED. The final-matrix orchestrator (`scratch/tp8final_matrix.sh`) runs this
+immediately after boot provenance and **tears down + exits 2 on RED**. Report text:
+`notes/99` §19.3/§21.6.
+
 ## A. The pre-fix historical matrix — arm B (cudagraph) at `85873c9833`
 
 **Quote this section.** The only difference from the eager baseline in §0–§3 is the decode
@@ -1090,3 +1130,143 @@ Provenance: FULL 2/2 + 7/7 graphs, KV 585,499 (−0.30 % vs A, explained by the 
 **Canonical config (venue for the final matrix):** old block + `VLLM_GFX906_Q8_MULTIVEC=1` +
 `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` + the E split grid (plus any of hc-opt/gdn-outproj/qsa-indexer
 that win afterwards). Open: whether `7` joins the grid (`[1..8]`) — sched checking capture cost.
+
+---
+
+## Q. FINAL TP8 matrix — venue canonical config (label `tp8final`)
+
+Measured 2026-12-15 03:26:28 CST → 04:12:17 (last attach; board-free after teardown 04:12:45; planned slot end 2026-12-15 04:15:28 CST) on one boot (label `tp8final`, port 8100), all 8 GPUs exclusive. Sources: `logs/tp8final/metrics.json`, `tables.txt`, `logs/ab/server-tp8final-8100.log*`, `results/2026-12-1(4, 5)/l3/*-tp8final-*`, `results/mixed/tp8final-churn/*/results.json`, `results/scoreboard.csv`.
+
+### Q. Canonical config (verbatim)
+
+```bash
+export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8'
+export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]'
+```
+
+| field | value |
+|---|---|
+| model / shape | Qwen3.8-Flash-Next Q8_0 GGUF, TP8 × PP1, 20.31 GiB/rank, zero expert offload, PLE on host |
+| **tree HEAD at boot** | `551bce3909b09b6ead0963af8285d42f5805d225` (short `551bce3909`, docs-only) — docs: 99 report re-based to coherent fixed binary — before=iso-revert 21.48/56.65/141.2, all build#2 c8 rows marked void, c1/prefill valid; §17 rewritten (17.1-17.6 incl. batch-8 gate), §18 c8 timing-only, §19.3 defect history/fix, §20/§21.6/§22 updated; final matrix booted on .so ff25938d; numeric placeholders remain |
+| HEAD movement during the run (docs-only) | `06e489a47b` (03:27:47) → `0ce991b29c` (03:29:09) → `5e1af75f42` (03:38:23) → `98ab805454` (04:13:50) → `9af9aa1094` (04:15:16) → `e886c52b5d` (04:16:01) → `76ad79490c` (04:16:12); final HEAD at analysis `76ad79490c0674eee290ea870f74088ecf630a90` (short `76ad79490c`) — docs: gfx906-notes 42 §11.6 — final-matrix validation of the HC prefill M-gate |
+| engine sources | last commit touching `csrc/ vllm/ tests/` = `95bee55420` — gfx906: fix batch-8 corruption — revert grouped-op matrix-major split, keep grouped GDN in-proj at M=1 only; build commit (last `csrc` commit, the `.so` anchor) = `d8c175c0f0` — gfx906: revert KERNEL-FUSION csrc grouped-multivec arm (+row>=128 guard); `git diff d8c175c0f0..HEAD -- csrc vllm tests` = **empty** (no engine change after the build; every commit above is docs-only) |
+| HEAD when provenance printed (03:30:25) | `0ce991b29cbe84e57c23c68542968072b529720b` — two docs commits (`06e489a47b` 03:27:47, `0ce991b29c` 03:29:09) landed between boot start and the provenance print; the boot's `.meta` and the scoreboard `sha` are the boot HEAD above |
+| `_C.abi3.so` | sha256 `ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50` (mtime 2026-12-15 03:11, 131145368 B) |
+| `_rocm_C.abi3.so` | sha256 `6997287e09254105dc8b3817e89db5ea1604e13a7c509b82c3da1d5d546991ac` (mtime 2026-12-15 03:08, 40685960 B) |
+| binary staleness | `csrc_dirty_since_build = 0` (csrc files newer than `.so`), `bin_stale = 0`; tree dirty at boot `[]`; at end: csrc newer than `.so` = 0, tree dirty = `[]`; `git diff d8c175c0f0..HEAD -- csrc vllm tests` empty |
+| image | `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f` |
+| boot witnesses | `Model loading took 20.31 GiB memory and 158.709891 s` (slowest of 8 ranks; fastest 76.984517 s); **no** `Estimated … offload` line; `GPU KV cache size: 589491 tokens` (2.25× @262144); capture `FULL 2/2 then 8/8`; `Using []` all-reduce tp:0 + ep:0 |
+| boot / probe time | boot 237 s (boot_start_epoch→ready); quick_probe probe `14.19` s |
+| env witness | `VLLM_DISABLE_PYNCCL=1 ; VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400 ; VLLM_GFX906_FLA_CHUNK_H_TILE=16x4 ; VLLM_GFX906_MOE_PAD_INTER=1 ; VLLM_GFX906_Q8_MULTIVEC=1 ; VLLM_GFX906_QSA_FUSED_PREPARE=0 ; VLLM_GFX906_QSA_KV_REPLICATE=1 ; VLLM_GFX906_QSA_PREFILL_NARROW=1 ; VLLM_GFX906_UNMAP_CHECKPOINT=1 ; VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1 ; VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1 ; VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1 ; VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8` |
+
+### Q. Venue scoreboard row (`results/scoreboard.csv`, label `tp8final`)
+
+| c1 step ms | c8 step ms | agg t/s | prefill_4096 t/s | TTFT@512 ms | KV | capture | `sha` | `env_sha` | `binary_c` | `bin_stale` |
+|---:|---:|---:|---:|---:|---:|---|---|---|---|---|
+| **17.867** | **52.195** | **153.271** | 2004.677 | 462.017 | 589491 | `[1,2,3,4,5,6,7,8]` | `551bce3909b09b6ead0963af8285d42f5805d225` | `a9cee315` | `ff25938d2c7d` | 0 |
+
+Row `utc=2026-12-14T20:12:17+00:00`, mode `attach`, `ok=1`, `boot_s=`, `bin_stale=0`, `csrc_dirty_since_build=0`, `note=final TP8 matrix venue config (two-flag base + adopted wins; split [1..8] grid; 95bee55420 M=1-only grouped GDN)`.
+
+**Delta vs the fixed-binary control row** (label `iso-revert`, utc 2026-12-14T19:16:12+00:00, same `.so` `ff25938d2c7d`, env = two-flag base, flags `[1..8]`): c1 **17.867 vs 21.484 (−16.8 %)**, c8 **52.195 vs 56.642 (−7.9 %)**, agg **153.27 vs 141.24 (+8.5 %)**, prefill **2004.7 vs 1668.3 (+20.2 %)**, TTFT **462.0 vs 491.3 (−6.0 %)**.
+
+| control row | c1 ms | c8 ms | agg t/s | prefill_4096 t/s | TTFT@512 ms | env |
+|---|---:|---:|---:|---:|---:|---|
+| **fixed-binary control** `iso-revert` (utc 2026-12-14T19:16:12+00:00, sha `60e6e66ce5cd0468791ff37e06376b4fe970c445`) | 21.484 | 56.642 | 141.238 | 1668.265 | 491.314 | `VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` |
+| **final** `tp8final` | **17.867** | **52.195** | **153.271** | **2004.677** | **462.017** | see above |
+
+Old `kfusion-gdn` row (c1 21.433 / c8 55.580 / agg 143.94 / prefill 1666.5 / TTFT 492.6) was measured on the **old `.so`** (pre-rebuild); its c8 cell came from corrupt rows and is **void**, so the fixed-binary control above is the re-based before-row.
+
+### Q. Fine ladder, 1–8 streams (S1 prompt 512 in / 256 out; 2 reps + 1 warmup; pure step = median ITL after last >200 ms stall)
+
+| streams | graph (split grid) | pure step ms | harness TPOT ms | per-stream t/s | aggregate t/s | reval2 [1,2,4,8] ms | Δ vs reval2 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | [1] | **17.9** | 17.93 | 55.9 | **55.9** | 22.0 | −18.7 % |
+| 2 | [2] | **24.3** | 25.2 | 41.2 | **82.3** | 27.8 | −12.6 % |
+| 3 | [3] | **27.5** | 27.57 | 36.4 | **109.1** | 33.9 | −18.9 % |
+| 4 | [4] | **30.9** | 30.96 | 32.3 | **129.2** | 34.4 | −10.0 % |
+| 5 | [5] | **41.2** | 41.11 | 24.3 | **121.4** | 57.8 | −28.8 % |
+| 6 | [6] | **43.6** | 43.46 | 22.9 | **137.6** | 58.4 | −25.3 % |
+| 7 | [7] | **50.6** | 50.27 | 19.8 | **138.4** | — | new (c7) |
+| 8 | [8] | **53.0** | 52.89 | 18.9 | **151.0** | 60.0 | −11.7 % |
+
+**c8 cell:** ladder pure step 53.0 ms (tail-med) / TPOT mean 52.89 ms (reps 52.86–52.92); the quick_probe attach row and the scoreboard are the canonical c8 probe values. **c7:** 50.6 ms on the exact 7-graph — only 2.4 ms below c8, i.e. less than the padded→exact graph alone would suggest, because 8-row padding remains in the MoE/GDN kernels at 7 active streams (churn b7 49.5 vs b8 50.7: 1.2 ms).
+
+### Q. Full matrix
+
+| cell | TTFT ms | TPOT ms | decode t/s | prefill t/s | vs §16 |
+|---|---:|---:|---:|---:|---|
+| S1 | 464.5 | 17.90 | **56.07** | 1102.2 | TTFT −5.8 % · TPOT −18.8 % · decode +23.2 % · prefill +6.1 % |
+| S2 | 2039.0 | 18.41 | **54.53** | 2008.8 | TTFT −17.0 % · TPOT −18.2 % · decode +22.2 % · prefill +20.5 % |
+| S3 | 16798.4 | 18.77 | **53.48** | 1950.7 | TTFT −17.9 % · TPOT −18.0 % · decode +21.9 % · prefill +21.8 % |
+| S4 | 70665.8 | 19.96 | **50.29** | 1854.8 | TTFT −17.5 % · TPOT −17.2 % · decode +20.8 % · prefill +21.2 % |
+| P1 131072/1 | 70887 | — | — | 1849.0 | TTFT −17.3 % · prefill +21.0 % |
+
+| cell | TTFT ms | cell TPOT mean ms* | per-stream t/s | wall agg t/s | **pure step ms (pooled median)** | pure agg t/s | tail-med step ms | reps (pooled) | old pooled step / pure agg / wall | step Δ | pure agg Δ | wall Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| M2 | 107493 | 167.4 | 21.28 | 3.402 | **26.40** | **75.8** | 26.4 | 3 (26.45/26.4/26.4) | 29.92 / 66.85 / 2.833 | −11.8 % | +13.4 % | +20.1 % |
+| M4 | 183454 | 451.9 | 2.47 | 3.416 | **33.47** | **119.5** | 33.44 | 2 (33.5/33.44) | 36.97 / 108.2 / 2.872 | −9.5 % | +10.4 % | +18.9 % |
+| M8 | 78768 | 500.2 | 2.05 | 7.156 | **56.54** | **141.5** | 55.97 | 3 (56.41/56.54/56.65) | 60.3 / 132.67 / 5.859 | −6.2 % | +6.7 % | +22.1 % |
+
+*`cell TPOT mean` is the runner's prefill-interleaved cell mean (M2 167–174 ms, M4 ~450 ms while the pooled pure step is 26.4 / 33.5 ms); it is **not** the pure decode step. **Pure step = median of all `itl_ms` values pooled across streams in each rep (`sorted(all)[n//2]`), median across reps** (lead's 04:04 definition; M2 26.40–26.45, M4, M8 56.41–56.65). The tail-med column is the earlier `notes/29` §A.4 definition (per-stream median after the last >200 ms stall, then median) for reference. Old pooled refs: M2/M4 = `reval2-conc` arm 2 (old `.so`; MULTIVEC is a no-op at ≤4 streams), M8 = `reval2mv-m8` (old `.so` + MULTIVEC): 60.30 / 132.67 / 5.859 (its tail-med was 59.7 / 133.9); §16 arm-2 tail-med M8 was 63.0 / 127.0 — the 60.30 pooled number is the like-for-like old baseline.
+
+Wall aggregates are prefill-admission-bound and are **not** serving throughput (`notes/29` §P.6); the decode engine capability is the pure-step/pure-agg column. M2/M4 TTFTs are admissions-ladder medians (M4 streams start at 71/146/221/293 s); M8 TTFT is the median of 8 staggered admissions.
+
+### Q. Churn b1..b8 — decode step by active batch (split grid verification)
+
+| active batch | n (expected) | legacy A† `[1,2,4,8]` ms | E split† `[1,2,3,4,5,6,8]` ms | **FINAL `[1..8]` ms** |
+|---:|---:|---:|---:|---:|
+| b8 | ~256 | 55.55 | 55.8 | **50.7** |
+| b7 | 224 | 55.35 | 53.75 | **49.55** |
+| b6 | 192 | 54.65 | 45.3 | **43.65** |
+| b5 | 160 | 54.45 | 43.35 | **41.25** |
+| b4 | 128 | 34.45 | 34.0 | **31.0** |
+| b3 | 96 | 33.95 | 30.6 | **27.5** |
+| b2 | 64 | 28.0 | 27.6 | **24.3** |
+| b1 | 32 | 21.65 | 21.2 | **17.9** |
+
+† **A/E are build#2 rows: batch-8 outputs corrupt and their step times are routing-affected garbage-token timings — void; shown only as the historical record, NOT as valid deltas.**
+
+**Do not read churn b8 as the c8 cell.** Churn uses short prompts (128 in / 256 out, same mix as the sched-throughput protocol), so its ITLs sit ~2.3 ms below the S1 512/256 ladder: churn b8 **50.7 ms** vs ladder c8 pure **53.0 ms** / TPOT mean **52.89 ms** (reps 52.86–52.92) and the quick_probe attach c8 row. Report **c8 from the ladder / attach row**; the churn row is the batch scaling of the same-mix churn load (and churn b7 49.5 vs b8 50.7 shows the 7-graph gain in that mix).
+Runs: `results/mixed/tp8final-churn/<ts>/results.json`; 2 churn reps (2 × ~13 s). Legacy-A and E-split medians are recomputed from `results/mixed/m36-A/20261214T172007Z` and `m36-E/20261214T173656Z` (churn records only).
+
+**b7 check:** final **49.5 ms** (ladder c7 50.58 pure / 50.27 TPOT) with capture `FULL 2/2 then 8/8` and decode grid `[1,2,3,4,5,6,7,8]`: the exact 7-graph dispatches. But the gain is small — churn b7 is only **1.2 ms** below b8 50.7 ms, and ladder c7 only 2.4 ms below c8 — far less than the 6–8 ms a padded→exact graph alone would give. The 7-row step behaves close to the 8-row step, consistent with **8-row padding remaining in the MoE / GDN kernels at 7 active streams** (the decode graph is exact; the row-tiled kernels are not). This is a measured finding, not a dispatch failure; E's 53.8† / A's 55.4† are void and not used as deltas.
+
+### Q. Numerics gate
+
+* **Single-stream canary:** **differs** from reval2 arm 2: first_div 49, match 51/128; repeat-identical within boot = True. vs reval2 arm 3: differs.
+* **Coherence at batch 8:** 8 concurrent streams over 4 distinct prompts — all coherent/on-topic continuations (texts in `logs/tp8final/numerics-final.json`).
+* **PPL (`bench/ppl.py`, 8 KB corpus, 2169 scored tokens):** batch 1 **1.3732**; batch 8 (8 concurrent): 1.3119–1.3732 — no regression (b8 ≤ b1). `ppl.py`'s printed `gate=FAIL` is its stale llama.cpp-own-corpus 4.22–4.25 band — not a vLLM gate.
+* **Decode-token NLL** (greedy 128-tok continuation): batch 1 **1.1195** vs batch 8 **1.1646**.
+* **Batch-1 vs batch-8 first divergence:** tokens [4, 24, 27, 61] — expected accumulation order + staggered admission (pre-existing; same spread in pre-fix dumps, `notes/29` §P.4); continuations coherent.
+
+### Q. Scorecard vs the llama.cpp yardstick (Q4_K_XL, same box)
+
+| dimension | vLLM final | llama.cpp | ratio |
+|---|---:|---:|---:|
+| prefill pp512 | 1102.2 t/s | 857 | **1.29×** |
+| prefill pp4096 | 2008.8 t/s | 2190 | 0.92× |
+| prefill pp131072 | 1854.8 t/s | 1728 | 1.07× |
+| decode depth 0 | 56.07 t/s | 46.2 | 1.21× |
+| decode depth 32k | 53.48 t/s | 41.5 | 1.29× |
+| decode depth 128k | 50.29 t/s | 35.3 | 1.42× |
+| aggregate 2 streams (pure) | 75.8 t/s | — | — |
+| aggregate 4 streams (pure) | 119.5 t/s | — | — |
+| aggregate 8 streams (pure) | 141.5 t/s | — | — |
+| churn b7 decode step | 49.55 ms | — | — |
+
+### Q. Protocol deviations / notes
+
+One boot (`tp8final`, 03:2x-04:0x), board free. Order: boot -> provenance -> **batch-8 decode numerics gate first** (GREEN required; RED -> stop, teardown, report) -> smoke -> ladder N=1..8 (c7 added; 2 reps + 1 discarded warmup) -> churn b1..b8 (2 reps) -> S1-S4 (warmup 1 + 3 reps) -> P1 (warmup 0 + 3 reps) -> M2 (warmup 0 + 2 reps; 3rd only if schedule allows) -> M8 (warmup 0 + 3 reps) -> M4 (warmup 0 + 1-2 reps, adaptive) -> quick_probe --attach row -> teardown. Deviations from the reval2 protocol: warmup=0 for P1/M2/M4/M8 (engine hot from gate+ladder+churn+S1-S4; reval2 M2 warmup 180.70 s == reps 180.73/180.75/180.75 s); M2/M4 single-rep runner invocations merged as reps; no `--check`; MTP excluded; config differs from reval2 arm 2 (new build + split grid + six e2e levers), so the re-based before-row is `iso-revert` (same .so, two-flag base, flags [1..8]: c1 21.484 / c8 56.642 / agg 141.24 / prefill 1668.3 / TTFT 491.3); old-build kfusion-gdn c8 55.58 is void.
+
+### Q. Adopted levers in this config / arms not included
+
+* **Adopted:** split decode grid `[1,2,3,4,5,6,7,8]` (vs legacy `[1,2,4,8]`); `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (GDN out_proj fp16 -> `_hc_gemv`); `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated, >=2048 rows); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`; `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (now M=1-only after 95bee55420; c1 -0.54 ms win retained); `VLLM_GFX906_Q8_MULTIVEC=1` (vecs 5-8, retained from reval2)
+* **Not in config (unmeasured/cut at GO):** `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` dropped (no-win in combined boot); MTP excluded (separate single-stream serving mode; c5-c8 loses); no `--check` (bands pinned to kfusion-gdn, whose c8 cell is void on the old build); no separate boot for other candidate arms at GO (only the levers in the verbatim env are in this config).
+
+### Q. Artifacts
+
+* `logs/tp8final/metrics.json`, `tables.txt`, `numerics-final.json`, `tokens-final-c{1,8}.json`, `ppl-b{1,8}.log`, `churn.log`, `run.log`
+* `results/2026-12-14/l3/*-tp8final-*` and `results/2026-12-15/l3/*-tp8final-*`; `results/mixed/tp8final-churn/<ts>/results.json`; `results/scoreboard.csv` row `tp8final`; `results/quick_probe/20261214T201217816499-attach-551bce3909b0.json`
+* `logs/ab/server-tp8final-8100.log{,.meta.txt,.kv.txt}`; `logs/tp8final/teardown.txt` (manual teardown 04:12:45; containers [], rocm 0 %, 0 live leases, port 8100 closed)
+* `logs/tp8final/quick_probe.log`, `logs/tp8final/analyze.out`; `results/quick_probe/20261214T201217816499-attach-551bce3909b0.json`
+* Generated 2026-12-15 04:17 CST from `logs/tp8final/metrics.json`.
