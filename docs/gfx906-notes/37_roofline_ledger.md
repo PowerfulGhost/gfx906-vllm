@@ -53,6 +53,14 @@ Appendix A.5 for the folded table.
   largest non-collective kernel at c1/c4 — attribution pending, flagged as the top ② candidate.
   The c8 "~38.7 ms unknown" is resolved into families.
 
+**Rev 5.1 — 2026-12-15 02:05.** 99-node read aligned with `ar-fuse`/`profile-decode`:
+**96 ARs + PLE AR + logits all-gather (last, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs) + 1 more
+post-model collective** (to be named from the trace). Transport-vs-skew split added (§5/§7③):
+trace collective = transfer floor 3.53 / 4.63 / 7.57 + **skew 2.54 / 2.60 / 3.94 ms**; a faster
+collective removes only ~2.2 ms @c1 / ~5.3 ms @c8 of transfer — the skew is a separate
+stream-ordering / replay-alignment lever, not transport. `ar-fuse`'s `notes/45` (`dda4abc71b`)
+agrees on the c8 byte set (9.22 ms), so both notes now carry the same budget (34.85 residual).
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
@@ -100,7 +108,9 @@ Evidence base:
    is **kernel-execution- and collective-bound, not launch-bound**: 99 nccl nodes and ≈1.2–1.5 k
    kernel launches. The 23:55 96-AR chain L1 (3.53 ms @c1 / 7.57 @c8) is the **transfer-only
    floor**; the real step pays 46.6 / 58.1 / 97.9 µs per collective node (6.07 / 7.23 / 11.51 ms
-   at c1/c4/c8) because of peer-arrival skew and inflated early nodes.
+   at c1/c4/c8) because of peer-arrival skew and inflated early nodes. Split: trace = transfer
+   floor (3.53 / 4.63 / 7.57) + **skew 2.54 / 2.60 / 3.94 ms**; a faster collective removes only
+   ~2.2 / ~5.3 ms of transfer, the skew is a stream-ordering/replay-alignment lever.
 4. **The batch-5–8 weight-sharing family is closed — all of it.** Dense: `Q8_MULTIVEC=1` is
    shipped (L1 c8 **9.38 → 5.07 ms**, best wide 4.78, fork 4.60; ≤0.5 ms e2e left, 82 % of bytes
    in N ≤ 1536 shards at 192–384 waves). HC: `hc-opt`'s final Q8 chain is **−0.10 ms at M=4 /
@@ -207,13 +217,13 @@ cannot be closed by bandwidth work, only by fewer/better kernels (§7 lever ②)
 "furthest from its own roof" ranking is therefore **HC ≫ routed experts > router > shared
 expert**, and *not* GDN/QSA despite their scary rows.
 
-**Collective count:** the FULL decode graph has **99 nccl nodes** (`profile-decode` trace):
-98 untagged all-reduces/A Rs — the 96 above **plus 1 PLE AR at layer 0**
-(`common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) — **plus the logits all-gather** (the
-single grid-tagged node, `[2,1,1]`; 62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`;
-`notes/45` §0.1). The 99-node breakdown is being confirmed by `ar-fuse`/`profile-decode`; the
-trace's skew-corrected collective bucket is **6.07 / 7.23 / 11.51 ms** at c1/c4/c8 (§5), and
-the 96-AR chain L1 (3.53 / 4.63 / 7.57 ms) is the transfer-only floor.
+**Collective count:** the FULL decode graph has **99 nccl nodes** (`profile-decode` trace),
+aligned with `ar-fuse` (`notes/45` `dda4abc71b`): **96 ARs** (2 per layer) + **1 PLE AR** at
+layer 0 (`common/ngram_embedding.py:182`; 5 KB @c1 / 40 KB @c8) + **1 logits all-gather** (last
+node, grid `[2,1,1]`; 87.8 / 159.5 / 273.6 µs; 62 KB/rank in, 496 KB out @c1,
+`logits_processor.py:134`) + **1 more post-model collective** (`profile-decode` to name the
+last). The trace's skew-corrected collective bucket is **6.07 / 7.23 / 11.51 ms** at c1/c4/c8
+(§5) = transfer floor (3.53 / 4.63 / 7.57) + skew (2.54 / 2.60 / 3.94).
 
 **FULL-graph trace update (supersedes the eager column as a ratio basis).** `profile-decode`'s
 trace gives real graph-mode per-family time at c1/c4/c8 (§5.1). Mapped to this table:
@@ -305,13 +315,14 @@ device time at c1/c4/c8. It supersedes the 23:55 96-AR chain L1 as the *real-ste
 budget: the chain (96 back-to-back ARs in one graph: 36.8 / 48.2 / 78.9 µs → 3.53 / 4.63 /
 7.57 ms) is the **pure-transfer lower bound**; in the real step each AR pays peer-arrival /
 compute skew (+10–19 µs/call) and the early nodes are inflated (80–160 µs @c1, 140–200 µs @c8)
-by residual replay skew.
+by residual replay skew. **Split of the bucket: transfer floor 3.53 / 4.63 / 7.57 + skew
+2.54 / 2.60 / 3.94 ms** — the skew is peer-arrival / replay alignment, *not* transport.
 
 | budget line | c1 | c4 | c8 | source |
 |---|---:|---:|---:|---|
 | **unprofiled step** (canonical) | **21.433** | **34.53** | **55.58** | `kfusion-gdn`; c4 = reval2 |
 | trace `busy_adj` (profiler on) | 22.83 | 35.56 | 58.73 | trace, median steady step (≈3–6 % above unprofiled) |
-| **collective bucket, skew-corrected** | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %) | 99 nccl nodes; per-node median **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; last node = logits AG 87.7 / 158.4 / 275.4 µs |
+| **collective bucket, skew-corrected** | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %) | 99 nccl nodes (96 AR + PLE + logits AG + 1 more post-model collective); per-node median **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; last node = logits AG 87.8 / 159.5 / 273.6 µs; = transfer floor + **skew 2.54 / 2.60 / 3.94 ms** |
 | — 96-AR chain L1 (transfer-only floor) | 3.53 | 4.63 | 7.57 | `ar-fuse` 23:55, §A.4 |
 | HBM at roof for the shipped byte set | 3.60 | 5.28 | 9.22 (MULTIVEC 7.094 GB) | §2 / §3 |
 | HIP-graph node floor | 2.5–2.6 | 2.5–2.6 | 2.8 | 1.26–1.41 µs/node; ≈1.2–1.5 k / 1.5–1.8 k nodes; smallest real GEMV node 3.74 µs |
@@ -455,8 +466,12 @@ early-node inflation. "The original 6.5 ms was close at c1 and understated c8."
   (different math). Its hypothetical price at the real per-node cost: 48 × 46.6 ≈ **2.2 ms @c1**
   / 48 × 97.9 ≈ **4.7 ms @c8** — still not implementable. `NCCL_ALGO=Tree` closed (83.5 vs
   83.8 µs @5 KB; worse ≥10 KB); `Simple` 137 µs @5 KB.
-* **A faster collective removes only the transfer part**: 99 × (36.8 → ~15 µs) ≈ **2.2 ms @c1**,
-  99 × (78.9 → ~25 µs) ≈ **5.3 ms @c8** — the arrival-wait/skew is not transport and stays.
+* **Transport vs skew** (as `ar-fuse`/`profile-decode` split it): the bucket = transfer floor
+  (3.53 / 4.63 / 7.57) + **skew 2.54 / 2.60 / 3.94 ms** (peer-arrival / replay alignment). A
+  faster collective removes only the transfer part — 99 × (36.8 → ~15 µs) ≈ **2.2 ms @c1**,
+  99 × (78.9 → ~25 µs) ≈ **5.3 ms @c8**; the skew is a **separate stream-ordering /
+  replay-alignment lever** (not transport; the prefill tail is the same story, per the lead's
+  P4). Chasing transport alone is therefore worth at most ~2.2 ms @c1.
 * **Push-8 custom AR is pending** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, extended to 4/6/8 PCIe ranks,
   default-OFF, `notes/45` §5): its L1 was **invalid** (5 KB eager RCCL jumped 95.9 µs → 851 ms
   after `import vllm`; the in-graph run had a one-rank spin), so the **env-ON engine boot is the
@@ -537,8 +552,10 @@ throughput if only HBM bandwidth mattered?*
 | batch 1 equivalent | 2.766 GB | 3.60 | 278 | + trace collective 6.07 → **103** |
 
 So the project's "接近理论上限" target should be stated as: **≈1.1 ktok/s aggregate at batch 8 is
-the HBM-only wall; 427 tok/s with the real-step collective line** (540 is the 96-chain transfer
-floor; the trace shows the device actually spends 6.07 / 7.23 / 11.51 ms on collectives);
+the HBM-only wall; 427 tok/s with the real-step collective line on the ideal byte set** (540 is
+the 96-chain transfer floor; the trace shows the device actually spends 6.07 / 7.23 / 11.51 ms
+on collectives; **386 tok/s on the shipped MULTIVEC dense set**, 8/(9.22+11.51) — the row
+below);
 **~350–360 tok/s** once the dense term is charged at its measured kernel floor (4.6–5.1 ms);
 **143.9 tok/s is where we are** (55.58 ms, canonical `kfusion-gdn`). The **~2.5× between
 ~350–360 and 144** is the 32 ms kernel block (gemm_dense 12.44 incl. the 36-call `Cijk` 3.97,
@@ -656,22 +673,24 @@ in-graph chain (96 back-to-back ARs = the 48-layer × 2 decode count; fp16 sum e
 * remaining AR levers: multi-stream overlap (≤3.5 ms @c1, untested) or a faster transport
   (none demonstrated).
 **Collective count and real-step budget (`profile-decode` FULL trace, 01:11; `ar-fuse`).**
-The graph has **99 nccl nodes**: 98 untagged (96 ARs + 1 PLE AR at layer 0, 5 KB @c1 / 40 KB
-@c8, `common/ngram_embedding.py:182`; the exact 99-node breakdown is being confirmed) **plus the
-logits all-gather** (the one grid-tagged node, `[2,1,1]`, last node 87.7 / 158.4 / 275.4 µs;
-62 KB/rank in, 496 KB out @c1, `logits_processor.py:134`). **The trace supersedes the chain L1
-as the real-step AR budget**: skew-corrected collective bucket **6.07 / 7.23 / 11.51 ms** at
-c1/c4/c8 (26.6 / 20.3 / 19.6 % of `busy_adj` 22.83 / 35.56 / 58.73), per-node median
-**46.6 / 58.1 / 97.9 µs** (steady c1 42–50 µs; early nodes inflated 80–160 µs @c1 / 140–200 µs
-@c8 by residual peer-arrival / replay skew after the first node's 17–19 ms skew is removed).
-The 23:55 chain L1 (3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 / 78.9 µs) is therefore the **pure-transfer
-lower bound**, not the real-step cost: the real step adds ~10–19 µs/call of peer-arrival /
-compute skew plus the early-step inflation. "The original 6.5 ms was close at c1 and understated
-c8 (11.5 ms)." Consequences: §5 budget line = 6.07 / 7.23 / 11.51 ms; AR-constrained ceilings
-**103 / 320 / 427 tok/s** (c1/c4/c8); a faster collective can remove only the transfer part:
-99 × (36.8 → ~15 µs) ≈ 2.2 ms @c1, 99 × (78.9 → ~25 µs) ≈ 5.3 ms @c8 — not the arrival wait. The
-concat idea's hypothetical price at real per-node cost is 48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈
-4.7 ms @c8 — still dead (serial chain).
+The graph has **99 nccl nodes**, aligned with `ar-fuse` (`notes/45` `dda4abc71b`): **96 ARs**
+(2 per layer) + **1 PLE AR** at layer 0 (5 KB @c1 / 40 KB @c8, `common/ngram_embedding.py:182`)
++ **1 logits all-gather** (last node, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs; 62 KB/rank in,
+496 KB out @c1, `logits_processor.py:134`) + **1 more post-model collective** (`profile-decode`
+to name it). **The trace supersedes the chain L1 as the real-step AR budget**: skew-corrected
+collective bucket **6.07 / 7.23 / 11.51 ms** at c1/c4/c8 (26.6 / 20.3 / 19.6 % of `busy_adj`
+22.83 / 35.56 / 58.73), per-node median **46.6 / 58.1 / 97.9 µs** (steady c1 42–50 µs; early
+nodes inflated 80–160 µs @c1 / 140–200 µs @c8 by residual peer-arrival / replay skew after the
+first node's 17–19 ms skew is removed). The 23:55 chain L1 (3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 /
+78.9 µs) is therefore the **pure-transfer lower bound**, not the real-step cost: the real step
+adds ~10–19 µs/call of peer-arrival / compute skew plus the early-step inflation. "The original
+6.5 ms was close at c1 and understated c8 (11.5 ms)." **Split: transfer floor + skew
+2.54 / 2.60 / 3.94 ms.** Consequences: §5 budget line = 6.07 / 7.23 / 11.51 ms; AR-constrained
+ceilings **103 / 320 / 427 tok/s** (c1/c4/c8; c8 386 on the shipped MULTIVEC dense set, and
+~350–360 with the measured dense floor); a faster collective can remove only the transfer part:
+99 × (36.8 → ~15 µs) ≈ 2.2 ms @c1, 99 × (78.9 → ~25 µs) ≈ 5.3 ms @c8 — the skew stays and is a
+stream-ordering / replay-alignment lever. The concat idea's hypothetical price at real per-node
+cost is 48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈ 4.7 ms @c8 — still dead (serial chain).
 
 **Push-8 custom AR — pending (do not quote a number).** `notes/45` §5 extends the TP2 push
 one-shot to 4/6/8 PCIe ranks behind `VLLM_GFX906_CUSTOM_AR_PUSH=1` (default OFF; 13.2 µs vs
@@ -731,15 +750,16 @@ the measured constants at the top of this note. No GPU needed.
 
 | measurement | value | source |
 |---|---|---|
-| nccl nodes/step | **99** (98 untagged + 1 logits all-gather, grid `[2,1,1]`, last node 87.7 / 158.4 / 275.4 µs @c1/c4/c8) | `profile-decode` trace 01:11, `/tmp/pd/adjust_B{1,4,8}.txt`; `ar-fuse` 01:16 |
+| nccl nodes/step | **99** = 96 ARs + PLE AR + logits all-gather (last, grid `[2,1,1]`, 87.8 / 159.5 / 273.6 µs @c1/c4/c8) + **1 more post-model collective** (to be named) | `profile-decode` trace 01:11, `/tmp/pd/adjust_B{1,4,8}.txt`; `ar-fuse` 01:16 + `notes/45` `dda4abc71b` |
 | skew-corrected collective bucket | **6.07 ms @c1 (26.6 % of busy_adj 22.83 ms), 7.23 @c4 (20.3 %), 11.51 @c8 (19.6 %)** | same |
 | per-node median / steady nodes | **46.6 / 58.1 / 97.9 µs**; steady c1 nodes 42–50 µs; early nodes 80–160 µs @c1 / 140–200 µs @c8 inflated (first-node 17–19 ms skew removed) | same |
 | chain L1 (96 ARs in one graph) | 3.53 / 4.63 / 7.57 ms; 36.8 / 48.2 / 78.9 µs — **transfer-only lower bound**, not the real-step cost | `ar-fuse` 23:55, §A.4 |
+| transport vs skew | trace = transfer floor + **skew 2.54 / 2.60 / 3.94 ms**; faster collective removes only ~2.2 ms @c1 / ~5.3 ms @c8 of transfer; skew = separate stream-ordering/replay-alignment lever | `ar-fuse` `notes/45` §4/§9; this note §5/§7③ |
 | trace family map @c1 | collective 6.07, gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe_expert 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03 (sum 22.76 ≈ 22.83; 1996 kernels) | trace; provisional |
 | trace family map @c4 | collective 7.23, gemm_dense 8.28, hc 5.76, norm_elem 4.09, gdn 3.99, moe_expert 3.48, attention 1.70, other 0.79, fill 0.23, ple 0.04 (2236 kernels) | trace; provisional |
 | trace family map @c8 | collective 11.51, gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83, fill 0.62, moe_route 0.38, ple 0.04 (2787 kernels) | trace; provisional |
 | component ratios vs byte roof (trace, c1) | **HC 3.18 vs 1.694 = 1.9×**; **routed experts 1.27 vs 0.489 = 2.6×** — the eager 7–9× ratios were launch overhead | this note, §5.1 |
 | 36-call fp16 rocBLAS `Cijk…HHS` | **3.78 / 3.77 / 3.97 ms** fixed across c1/c4/c8 (105–110 µs/call); + 12-call `triton_matmul` 1.35 ms @c8; 36/12 = GDN/QSA layer counts → likely o_proj/out_proj on fp16 rocBLAS; **attribution pending** | trace; `profile-decode` |
 | revised budget | c1 21.433 = 6.07 + 3.60 + 2.6 + **9.17** (302 GB/s); c4 34.53 = 7.23 + 5.28 + 2.6 + **19.42** (209 GB/s); c8 55.58 = 11.51 + 9.22 + 2.8 + **32.05** (221 GB/s). ar-fuse's 27.76 c8 residual charges the pre-MULTIVEC 16.31 ms byte set; the shipped 7.094 GB → 9.22 ms → residual 34.85 | this note, §5 |
-| AR-constrained ceilings | **c1 103 tok/s, c4 320, c8 427** (chain floor would say 140 / 404 / 540) | this note, §8 |
+| AR-constrained ceilings | **c1 103 tok/s, c4 320, c8 427** on the ideal byte set; **386** on the shipped MULTIVEC dense set (8/(9.22+11.51)); ~350–360 with the measured dense floor (chain floor would say 140 / 404 / 540) | this note, §8 |
 | push-8 custom AR | **pending**; L1 invalid (5 KB eager RCCL 95.9 µs → 851 ms after `import vllm`; in-graph one-rank spin); env-ON boot retry after mtp (~01:55–02:00) is the decider | `notes/45`; lead hand-off 01:00 |

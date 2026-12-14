@@ -104,9 +104,12 @@ show('c1 ledger', total, 1)
 # agg 143.94 tok/s.  c4 is not in the canonical row; last measured on reval2 at 34.53 ms.
 MEAS = {'c1': 21.433, 'c4': 34.53, 'c8': 55.58}
 BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}          # shipped byte sets (§2/§3)
-# FULL-graph trace (profile-decode, 01:11; /tmp/pd/adjust_B{1,4,8}.txt): 99 nccl nodes/step,
-# skew-corrected collective bucket 6.07 / 7.23 / 11.51 ms; per-node median 46.6 / 58.1 / 97.9 us.
-# This is the real-step cost; the 23:55 96-AR chain L1 is the transfer-only lower bound.
+# FULL-graph trace (profile-decode, 01:11; /tmp/pd/adjust_B{1,4,8}.txt): 99 nccl nodes/step
+# = 96 ARs + PLE AR + logits all-gather (last, grid [2,1,1], 87.8/159.5/273.6 us) + 1 more
+# post-model collective (to be named). Skew-corrected collective bucket 6.07 / 7.23 / 11.51 ms;
+# per-node median 46.6 / 58.1 / 97.9 us. Real-step cost; the 23:55 96-AR chain L1 is the
+# transfer-only lower bound. Split: trace = floor + skew (2.54 / 2.60 / 3.94 ms); a faster
+# collective removes only the transfer part (~2.2 ms @c1 / ~5.3 ms @c8).
 COL_TRACE = {1: 6.07, 4: 7.23, 8: 11.51}
 COL_FLOOR = {1: 3.53, 4: 4.63, 8: 7.57}   # 96-AR chain in one graph (ar-fuse L1)
 # HIP graph node cost on MI50 = 1.26 us/node (fill_) / 1.41 (add_); inventory ~1.2-1.5 k c1,
@@ -129,6 +132,12 @@ for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
     print(f"  {lab:12s} HBM {ms(b):5.2f} | +trace {COL_TRACE[s_]:5.2f} = {ms(b)+COL_TRACE[s_]:5.2f} ms "
           f"-> {s_/(ms(b)+COL_TRACE[s_])*1e3:6.1f} tok/s | +floor {COL_FLOOR[s_]:4.2f} = "
           f"{ms(b)+COL_FLOOR[s_]:5.2f} ms -> {s_/(ms(b)+COL_FLOOR[s_])*1e3:6.1f} tok/s")
+
+print("\ntransport-vs-skew split (trace - transfer floor):")
+for s_ in (1, 4, 8):
+    print(f"  c{s_}: trace {COL_TRACE[s_]:.2f} = floor {COL_FLOOR[s_]:.2f} + skew "
+          f"{COL_TRACE[s_]-COL_FLOOR[s_]:.2f} ms; transport saving ceiling ~"
+          f"{99*(36.8-15)/1000:.1f} (c1) / {99*(78.9-25)/1000:.1f} (c8) ms")
 
 print("\nbatch-8 ceilings:")
 print("  HBM-only (dense+HC once, 74 routes, act x8): 8/%.2f ms = %.0f tok/s" % (ms(b8_ideal), 8/ms(b8_ideal)*1e3))
