@@ -342,6 +342,12 @@ is a code-reading prediction, stated as such.
 5. One-flag secondary control: `--disable-custom-all-reduce` (B's TP groups selected the `CUSTOM`
    backend where A's use `[]`). Cheap to include in the same retry boot's flag set only if the
    first (skip-warmup) probe does not already identify the locus.
+6. Tooling traps for the retry (from `quick-probe`, 2026-12-15): (i) **do not pass `--check` on a
+   MULTIVEC-only A′/B′** — the 54.5–56.5 ms c8 reference band is pinned to the two-flag canonical
+   env, so a correctly measured MULTIVEC-only mirror (~56.7–56.9 ms) will intentionally read
+   out-of-band; compare A′ vs B′ rows directly (and their rep spread). (ii) `--no-gdn` gives the
+   one-boot MULTIVEC-only mirror and auto-labels the row `probe-mv`; with the rest of the env
+   identical its `env_sha` should equal this A row's `c35804da`.
 
 ### 4.5 Post-decision baseline update (00:51, after the B failure — does not change the verdict)
 
