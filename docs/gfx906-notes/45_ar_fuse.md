@@ -12,10 +12,19 @@ Evidence base:
   23:54–23:56, lease `20261214-235454-…`; data `results/2026-12-14/decode_profile/ar_fuse_l1.json`);
 * `profile-decode`'s eager RCCL sweep (`scratch/pd_ar_bench.py`, same window) — agrees
   with my eager control;
-* push-8 vs RCCL L1 (`scratch/ar_push_l1.py`) and the env-ON engine A/B
-  (`bench/quick_probe.py`) — sections §7/§8;
+* push-8 correctness + failed timing attempt (`scratch/ar_push_l1.py`,
+  `scratch/ar_push_quick.py`, `scratch/ar_push_l1b.py`, `/tmp/pd/ar_poison_probe.py`,
+  2026-12-15 00:32–00:46) and the env-ON engine boot attempt (`bench/quick_probe.py`,
+  label `arfuse-push`, 00:52–01:03; log `logs/ab/server-arfuse-push-8100.log`) —
+  sections §7/§8; the boot evidence is compared with `kfusion-gdn` and `pdprof`
+  (`logs/ab/server-kfusion-gdn-8100.log`, `logs/ab/pdprof-8100.log`);
 * notes/26 (§10), notes/30, notes/34, notes/38, notes/99 §14 (the PyNccl history: it is
   disabled by default for a measured reason and is **not** revived here).
+
+**Status of the lever:** the 96→48 concat is dead (§3); the ledger correction (§4)
+stands; the push-8 change is built, default-OFF, and its **L1 timing and e2e were not
+obtained tonight** (§7/§8: invalid harness and a cold-cache boot abort). No AR kernel
+was launched in-engine; the change must not be read as validated *or* as refuted.
 
 ---
 
@@ -44,14 +53,34 @@ Evidence base:
 4. **NCCL env-only is a dead end**: `NCCL_ALGO=Tree` is neutral at 5 KB (83.5 vs
    83.8 µs eager) and worse ≥10 KB; `NCCL_PROTO=Simple` is 137 µs at 5 KB; Tree+Simple
    120 µs. Matches `profile-decode`'s sweep.
-5. **The lever that is real: a faster collective — the push-based one-shot custom
-   all-reduce already in the tree for ROCm TP2** (commit `eacbf98b87`; 13.2 µs vs 66 µs
-   RCCL eager at 10 KiB; graph-capture wired). It is off at TP8 only because
-   `custom_all_reduce.py` disables `CustomAllreduce` on >2 non-fully-connected (PCIe)
-   ranks and the push kernel is hardcoded to 2 ranks. This note extends it to
-   **4/6/8 PCIe ranks** behind `VLLM_GFX906_CUSTOM_AR_PUSH=1` (default OFF, read at
-   boot), with the same all-to-all SYSTEM-scope barrier, rank-order identity, and
-   no peer data reads. **§7 has the L1 and §8 the e2e result.**
+5. **The lever that is real is a faster collective, not fewer collectives**: the
+   push-based one-shot custom all-reduce already in the tree for ROCm TP2 (commit
+   `eacbf98b87`; 13.2 µs vs 66 µs RCCL eager at 10 KiB; graph-capture wired). It was
+   off at TP8 only because `custom_all_reduce.py` disables `CustomAllreduce` on >2
+   non-fully-connected (PCIe) ranks and the push kernel is hardcoded to 2 ranks. This
+   note extends it to **4/6/8 PCIe ranks** behind `VLLM_GFX906_CUSTOM_AR_PUSH=1`
+   (default OFF, read at boot; commit `87b5262313`, built into `_C.abi3.so`
+   `b4fe2226cb37…`): same all-to-all SYSTEM-scope barrier, every rank pushes into every
+   rank's tmp slot, rank-order fp32-accumulate + one fp16 rounding, no peer data reads,
+   no graph-buffer IPC. **§5 is the design; §6 the numeric bound.**
+6. **Outcome of the measurement attempts: neither the push-8 per-call timing nor the
+   e2e was obtained; the change stays default-OFF.**
+   * **L1 timing is INVALID** (§7): in a standalone spawned process `import vllm…`
+     degrades the RCCL group 10–10,000× (5 KB AR: 87.5 µs before → 1.48 s after;
+     push-8 242–247 ms), independent of the flag and of import order. The 23:55 RCCL
+     L1 (§4) did not import vllm and is valid. **Correctness** from the poisoned runs
+     is valid and good: push-8 is bit-identical to the deterministic rank-order
+     fp32-accumulate reference (`torch.equal`), all 8 ranks are bit-identical, and it
+     differs from RCCL by ≤1 fp16 ULP (1322/2560 elems @5 KB; `max|push−ref|` 3.39e-3,
+     `max|push−RCCL|` 7.81e-3).
+   * **E2E is NOT MEASURED** (§8): the env-ON boot engaged the custom path at init
+     (`push-based one-shot on 8 PCIe ranks` 00:54:30, `Using ['CUSTOM']` for `tp:0`)
+     but never reached the forward pass: weight loading was **disk-bound on a cold
+     page cache** (PLE host phase 173 s vs 31 s warm; 30 % of weights in 7 min vs
+     119 s warm) and was aborted at 01:03. `VLLM_GFX906_UNMAP_CHECKPOINT=1` drops the
+     175 GB checkpoint from page cache at the end of every clean boot, and the
+     preceding `kfusion-gdn` boot had just done so. **No AR kernel ran in-engine; this
+     is not evidence of an AR defect.** A retry needs a pre-warmed checkpoint (§8.4).
 
 ---
 
@@ -65,10 +94,11 @@ shape/dtype → communicator). The count is cross-checked two ways: by construct
 `profile-decode` FULL-graph trace (§4).
 
 GPU use was coordinated through `quartermaster` and the `notes/34` lanes: one 8-GPU
-PROBE window for the in-graph RCCL L1 (23:54–23:56, after `profile-decode`'s sweep),
-one engine-free build window (combined with `hc-opt`'s dp4a build), one 8-GPU PROBE
-window for push-8 vs RCCL, and one env-ON ENGINE boot for the e2e A/B. No PyNccl work
-of any kind.
+PROBE window for the in-graph RCCL L1 (23:54–23:56, after `profile-decode`'s sweep —
+**valid**, §4), one engine-free build window (combined with `hc-opt`'s dp4a build and
+`kernel-fusion`'s GDN grouped kernels), two 8-GPU PROBE attempts at the push-8 L1
+(00:32–00:46 — **invalid harness**, §7), and one env-ON ENGINE boot attempt
+(00:53–01:03 — **aborted on a cold-cache load**, §8). No PyNccl work of any kind.
 
 ---
 
@@ -197,8 +227,11 @@ strengthens `kernel-fusion`'s target.
 
 Caveat: the in-graph chain is an L1 proxy. In the real step the ARs are interleaved
 with compute kernels, so each AR node is the same kernel plus the same stream ordering
-(no overlap on one stream), and `profile-decode`'s FULL-graph trace is the confirmation
-(per-node nccl kernel counts/durations). §7/§9 record what the trace shows.
+(no overlap on one stream); `profile-decode`'s FULL-graph trace was to be the
+independent confirmation (per-node nccl counts/durations). The profiler boot ran at
+01:02–01:07; its trace analysis was not available when this note was written, so the
+in-graph chain is the best available number and notes/37 already carries it (with the
+same caveat).
 
 **NCCL env sweep is closed** (my run + `profile-decode`, standalone 8 ranks):
 `NCCL_ALGO=Tree` 83.5 µs @5 KB (neutral) but 121.1 @10 KB and 1380 @10 MB (worse);
@@ -314,73 +347,170 @@ are unchanged and `CustomAllreduce` stays disabled for ws>2 on PCIe).
 
 ---
 
-## 7. L1 — push-8 vs RCCL
+## 7. L1 — push-8 vs RCCL: timing INVALID, correctness valid
 
-Status: **pending** (needs the combined build + the 8-GPU probe window; see §10 for the
-exact command and §9 for the go/no-go pre-registration).
+**Per-AR timing was not measured**: the standalone harness is invalid once
+`import vllm` happens in a worker process. The runs below are evidence, not a result.
 
-| case (8 ranks, in graph) | RCCL | push-8 | delta |
-|---|---:|---:|---:|
-| 96 × 5 KB (c1) | 3.53 ms (36.8 µs/AR) | TBD | TBD |
-| 96 × 40 KB (c8) | 7.57 ms (78.9 µs/AR) | TBD | TBD |
-| 48 × 10 KB | 1.81 ms | TBD | — |
-| 48 × 80 KB | 3.85 ms | TBD | — |
+### 7.1 What happened (00:32–00:46)
 
-Eager 5 KB / 10 KB / 20 KB / 40 KB / 80 KB, the fp32-reference / RCCL-delta bounds,
-8-rank agreement, replay determinism and the 128-call async stress: TBD.
+| run | harness | result |
+|---|---|---|
+| 00:32–00:38 | `scratch/ar_push_l1.py` (eager loop, then in-graph) | eager 5 KB: RCCL **739 ms**, push 245 ms; 10 KB: RCCL 968 ms, push 244 ms; never reached 20 KB; killed at 00:38 |
+| 00:40–00:42 | `scratch/ar_push_quick.py` | RCCL 5 KB **before** `import vllm`: **95.9 µs** (normal; matches 23:55's 88.9 µs); after `CustomAllreduce`: **851 ms**; push 5 KB 242 ms, 40 KB 245 ms; the in-graph RCCL arm then sat in its `_refs` all-gathers (96 × ~1.5 s), looking like a one-rank spin at 99 % GPU — that was the poisoned RCCL all-gather, **not** a push-kernel deadlock |
+| 00:43 | `/tmp/pd/ar_poison_probe.py` | RCCL 5 KB: pre-import **87.5 µs**; **post-import, before `CustomAllreduce` is constructed: 1.48 s**; post-CA 864 ms; 80 threads |
+| 00:44–00:46 | `scratch/ar_push_l1b.py` (`import vllm` at module top, before PG init) | still poisoned: RCCL 1.30 s, push 247 ms |
+| CPU-only | `drun --gpus none` | `import vllm…custom_all_reduce` = 1.9 s; 1 thread; **0.00 s CPU over 4 s idle**; no env added → not a busy thread |
+
+The poison is created by the `import vllm` chain in these standalone spawned workers:
+any 8-rank collective on the RCCL group becomes 10–10,000× slower, and our push kernel
+with it. It is **not** `VLLM_GFX906_CUSTOM_AR_PUSH` (the plain import without the flag
+poisons too), not `CustomAllreduce.__init__` (the post-import RCCL measurement precedes
+it), and not the push kernel's arithmetic. The engine is not affected: its in-graph
+RCCL is 36.8 µs @5 KB (23:55, no vllm import in that harness), and it has booted and
+served at ~22 ms with the flag OFF (custom AR active at TP2 in the TP2×PP4 boot). Why
+a standalone spawned process is poisoned by importing vllm, and why the engine is not,
+is **unresolved**; recorded as open.
+
+### 7.2 Correctness evidence (valid; independent of timing)
+
+From the poisoned runs (random fp16 inputs, 8 ranks; `ref` = fp32 sum of all ranks;
+`order_ref` = fp32 accumulate in absolute rank order 0..7 then one fp16 rounding —
+exactly the push kernel's arithmetic):
+
+| payload | order-exact vs `order_ref` | 8-rank agreement | max\|push − fp32 ref\| | max\|push − RCCL\| | elems differing (≤1 ULP) | RCCL order-exact |
+|---|---:|---:|---:|---:|---:|---:|
+| 5 KB (`[1,2560]`, c1) | **True** | **True** | 3.39e-3 | 7.81e-3 | 1322 / 2560 | False |
+| 10 KB (c2) | **True** | **True** | 3.88e-3 | 1.17e-2 | 2704 / 5120 | False |
+| 40 KB (c8) | not reached (same kernel) | not reached | — | — | — | — |
+
+The push kernel does exactly what it says: rank-order fp32 accumulate, one rounding,
+all ranks compute the same bits. RCCL uses a different summation order (ring
+rotation), so it is **not** bit-identical to the push result or to `order_ref`; the
+max difference is one fp16 ULP at these magnitudes, and both sit the same distance
+from the fp32 reference. That is the measured form of the §6 statement.
+
+### 7.3 What a valid L1 needs
+
+* do **not** `import vllm` in the worker: load `_C.abi3.so` directly (or only
+  `torch.ops._C_custom_ar.*`), create the two torch process groups, and replicate the
+  ~40 lines of `CustomAllreduce` (allocate/IPC-open the 8+16 MB buffers, `init_custom_ar`,
+  `register_buffer`, `all_reduce`); or
+* take the per-node time from an engine FULL-graph trace (push kernel node vs the
+  36.8/78.9 µs RCCL baselines).
+
+Expected scale (to be measured, not claimed): an 8-rank push moves 7 × payload per rank
+plus one local read of 8 × payload from uncached tmp memory; at 5 KB that is ~35 KB /
+27 GB/s ≈ 1.3 µs of link time and at 40 KB ~280 KB / 27 GB/s ≈ 10 µs, so the cost should
+be barrier + launch + local-read latency — the in-tree TP2 push kernel is 13.2 µs at
+10 KiB eager, and in-graph RCCL is 36.8 µs @5 KB / 78.9 µs @40 KB. The pre-registered
+go/no-go was in-graph c1 per-AR ≤ 25 µs with no rank divergence; **not measured**.
 
 ---
 
-## 8. E2E — `VLLM_GFX906_CUSTOM_AR_PUSH=1` boot vs the control
+## 8. E2E — `VLLM_GFX906_CUSTOM_AR_PUSH=1` boot: NOT MEASURED (aborted; cold cache)
 
-Status: **pending** (one env-ON boot; control = quick_probe calibration row on the same
-binary, `c1 21.97 ms / c8 56.87 ms / agg 140.7 t/s` at `.so` `7d9d98feac9d`).
+### 8.1 What was run
 
-| metric | control | push-8 | delta |
+One env-ON boot: label `arfuse-push`, port 8100, shipped env + `Q8_MULTIVEC=1` +
+`VLLM_GFX906_CUSTOM_AR_PUSH=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (the adopted
+two-flag base). A first attempt at 00:52:13 without the GDN flag was killed at 00:53:20
+and relaunched at 00:53:41 with both flags; same binary `b4fe2226cb37…`, HEAD
+`a154805d8d`, so the intended delta vs the `kfusion-gdn` row is exactly the push flag.
+No row was produced.
+
+### 8.2 What the log shows
+
+* **custom path engaged at init**, 00:54:30–31:
+  `Custom allreduce: push-based one-shot on 8 PCIe ranks (VLLM_GFX906_CUSTOM_AR_PUSH=1).`
+  and `Using ['CUSTOM'] all-reduce backends (in dispatch order) for group 'tp:0' …`.
+* then **weight loading ran disk-bound**: `Loading model from scratch` 00:54:32; PLE
+  host-table lock deferred at **00:57:25** (173 s later; 31 s in both `kfusion-gdn` and
+  `pdprof`); "Attempted to load weight" rate **4.4/s** (1,866 in ~7 min) vs **52/s** in
+  `kfusion-gdn` (6,224 in 119 s); all 8 workers ~200 % CPU; no `Model loading took`,
+  no capture, no KV line, no request. QM aborted at 01:03 with the lease expiring.
+* **No push kernel was launched in-engine** (the first forward pass never ran). The
+  next boot (`pdprof`, flag OFF) was warm again — PLE 31 s, TP7 load 51.6 s — because
+  the aborted boot was killed **before** `release_gguf_checkpoint_mappings()`.
+
+### 8.3 Why: `UNMAP_CHECKPOINT` drops the checkpoint at the end of every clean boot
+
+The shipped env sets `VLLM_GFX906_UNMAP_CHECKPOINT=1`; after all weights are copied out,
+`gguf_loader.py:330 release_gguf_checkpoint_mappings()` `munmap`s the GGUF and runs
+`posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` on the shards (`weight_utils.py:2130-2180`).
+`kfusion-gdn` logged `released 6 checkpoint mappings, VmSize 416.7 GB -> 240.7 GB` at
+16:50:20 — the 175 GB checkpoint was evicted from page cache right before the AR boot
+started. Evidence the slow load is cache, not the flag:
+
+| observation | `kfusion-gdn` (flag OFF) | AR boot (flag ON) | `pdprof` (flag OFF, right after) |
 |---|---:|---:|---:|
-| `step_c1_ms` | 21.97 | TBD | TBD |
-| `step_c8_ms` | 56.87 | TBD | TBD |
-| `agg_c8_tok_s` | 140.7 | TBD | TBD |
-| `prefill_4096_tok_s` | 1663 | TBD | TBD |
-| `ttft_512_ms` | 497 | TBD | TBD |
-| greedy-text coherence | — | TBD | — |
+| PLE host-table phase | 31 s | **173 s** | 31 s |
+| per-worker weight-assign rate | 52/s | **4.4/s** | — |
+| load → `Model loading took` | 165 s | not reached in >9 min | TP7 51.6 s |
+| `Cached` vs 175 GB checkpoint | — | 127 → 80 GB (`MemFree` 225–310 GB) | 177 GB after |
+
+`MemFree` was 225–310 GB throughout — no memory pressure, the file simply was not
+cached; throughput ~200–300 MB/s aggregate (disk) vs ~1.6 GB/s warm. The only in-engine
+delta before the forward pass is `CustomAllreduce.__init__` (two 8/16 MB buffer
+allocations + 8 IPC opens, immediate; no threads, no kernels; CPU-only import check:
+1 thread, 0.00 s CPU idle). **Verdict: e2e NOT MEASURED; no evidence of an AR defect.**
+Per-AR timing and the step delta both remain open; AR stays default-OFF.
+
+### 8.4 Retry protocol (one slot, ~8 min, if the schedule allows)
+
+1. **Pre-warm** the six shards into page cache (`cat Qwen3.8-…-0000{1..6}-of-00006.gguf
+   > /dev/null`, ~1–2 min on the NVMe, or `dd … of=/dev/null bs=4M`), then verify
+   `Cached` in `/proc/meminfo` ≥ ~170 GB. Equivalent: boot right after a
+   killed-before-release boot (the state `pdprof` enjoyed).
+2. **Flag-OFF control boot** on the warm cache (or a warm flag-OFF row) → record
+   `Model loading took`, c1/c8/agg/prefill/TTFT.
+3. **Flag-ON boot** on the same warm cache → expect load ≈ 50–165 s. If it is slow
+   again **on a warm cache**, the flag is implicated and AR stays default-OFF; if it is
+   fast, the cache explanation is confirmed and `--attach` + numerics follow.
+4. Gate for adoption: same binary, same warm cache, only the flag differs. The win, if
+   any, is bounded by the RCCL in-graph chain — 3.53 ms @c1, 7.57 ms @c8 — and must
+   come from the push-8 per-AR delta × 96; neutral or worse → default-OFF stays.
 
 ---
 
 ## 9. Residual, and what the result does not buy
 
-* **The concat is dead** (§3). The remaining AR cost is per-call latency on a serial
-  chain: 3.53 ms @c1 / 4.63 @c4 / 7.57 @c8 before push-8. Any further reduction needs
-  faster calls (this note), fewer/faster calls by changing the parallel layout
-  (TP2×PP4: 24 two-rank ARs per stage, `shard-strategy`), or fusing the AR into the
-  producer/consumer kernels (a custom epilogue that pushes partials; larger kernel work).
-* **c8 benefits more than c1** from a faster collective because 40 KB RCCL is 2.1× the
-  5 KB cost while a push kernel's write volume is 8×40 KB = 320 KB/rank at 27 GB/s ≈
-  12 µs of link time — so if the push-8 L1 lands where expected, the c8 delta is larger
-  and lands on the aggregate-throughput line.
-* **Overlap** is not attempted here: every AR in the chain is a true data dependency, so
-  there is nothing on the same stream to overlap it with at c1. At c8, splitting the
-  batch into microbatches to overlap one microbatch's AR with the other's compute would
-  re-stream weights twice at M=4 (the c8 re-streaming problem) and is not obviously a
-  win; recorded as untested.
-* **in-graph vs trace**: the in-graph chain is the best available L1 until
-  `profile-decode`'s FULL-graph trace reports the per-node nccl kernel cost and count
-  (96 + PLE? + logits AG outside). If the trace disagrees with 36.8 µs @5 KB / 78.9 µs
-  @40 KB, the §4 table moves and the ledger follows.
-* **PyNccl is not touched** (§notes/26 §10, notes/99 §14): it is off by default on
-  gfx906 for a measured 13.3 s/call engine-side pathology, and the push AR is a
-  different, default-off backend; no flag in this note re-enables PyNccl.
-* **`VLLM_GFX906_CUSTOM_AR_PUSH` is boot-time**: it cannot be toggled on an attached
-  client; the e2e is an env-ON boot (control = a same-binary row with the flag unset).
+* **The concat is dead** (§3): the remaining AR cost is per-call latency on a strict
+  serial chain. No pairing, cross-layer merge, or reordering of the 96 is legal without
+  changing the model maths.
+* **The in-graph AR baseline stands at 3.53 ms @c1 / 4.63 @c4 / 7.57 @c8** (§4) and is
+  in notes/37. Any AR lever must beat 36.8 µs (5 KB) / 78.9 µs (40 KB) per call.
+* **Push-8 is built, default-OFF, and unmeasured in-engine**: L1 timing invalid (§7),
+  e2e aborted on a cold-cache load (§8). Correctness is good at the operator level
+  (order-exact, 8-rank identical, ≤1 ULP from RCCL). It has **not** been shown to be
+  faster or slower in the engine.
+* **c8 is where a faster collective would pay most**: 40 KB RCCL is 78.9 µs vs 36.8 µs
+  at 5 KB, while a push kernel's link time is 8 × 40 KB ≈ 10 µs at 27 GB/s — so the c8
+  delta should exceed the c1 delta and land on the aggregate-throughput line. Unproven.
+* **Overlap** is not attempted: every AR in the chain is a true data dependency, so at
+  c1 there is nothing on the same stream to overlap it with. At c8, microbatched
+  AR/compute overlap would re-stream weights at M=4 and is not obviously a win; untested.
+* **L1 harness poison** (standalone `import vllm` → RCCL 10–10,000× slower) is
+  unresolved and harness-specific; the engine is unaffected. A valid L1 should avoid
+  importing vllm in the worker (§7.3) or read the engine's graph trace.
+* **Operational finding for the whole team**: `UNMAP_CHECKPOINT=1` makes every *clean*
+  boot cold for the next one (`posix_fadvise DONTNEED`), so the "75 s hot / 250 s cold"
+  rule in notes/34/38 really means "hot only if a previous boot was killed before
+  release or the shards were re-read". Any timing-sensitive boot should pre-warm the
+  shards and check `Cached` first.
+* **PyNccl is not touched** (notes/26 §10, notes/99 §14): it stays off by default on
+  gfx906 for a measured 13.3 s/call engine-side pathology; nothing here re-enables it.
+* **`VLLM_GFX906_CUSTOM_AR_PUSH` is boot-time** (module import), so an attached client
+  cannot toggle it; the e2e is an env-ON boot vs a same-cache env-OFF boot.
 
 ---
 
-## 10. Reproduce
+## 10. Reproduce / artefacts
 
 ```bash
 cd /home/powerfulghost/dsh_inference_optimize
 
-# 0) CPU-only: in-graph RCCL L1 (already run, 2026-12-14 23:54; lease + drun)
+# 0) valid in-graph RCCL L1 (2026-12-14 23:54; no vllm import; lease + drun)
 ./infra/gpu_alloc.sh acquire 8 ar-fuse-l1 12
 ./infra/drun.sh --gpus 0,1,2,3,4,5,6,7 -- \
     /opt/venv/bin/python scratch/ar_fuse_l1.py --out /tmp/pd/ar_fuse_l1.json
@@ -391,18 +521,36 @@ git -C gfx906-vllm worktree add -b gfx906-arfuse ../scratch/wt-arfuse gfx906-opt
 #   ... apply csrc/custom_all_reduce.{cu,cuh} + custom_all_reduce.py ...
 ./scratch/tu_check.sh "$PWD/scratch/wt-arfuse/csrc" _C custom_all_reduce.cu   # TU_CHECK_OK
 
-# 2) build (engine-free window; combined with hc-opt's dp4a build)
-#    apply/commit the 3 files into gfx906-vllm, then:
-./infra/build_vllm_gfx906.sh --build
+# 2) build (engine-free window; combined with hc-opt + kernel-fusion)
+#    commit 87b5262313 in gfx906-opt; ./infra/build_vllm_gfx906.sh --build
+#    binary: _C.abi3.so b4fe2226cb378aaf9c7eb32d6fdcb4404d23503d8db1099fbcbedc02c310f00a (00:27)
 
-# 3) push-8 vs RCCL L1 (8 GPUs, PROBE, ~2 min; after the build)
-#    drun only passes --env vars into the container; the venv's editable vllm
-#    finder already points at gfx906-vllm, so no PYTHONPATH is needed.
-./infra/drun.sh --gpus 0,1,2,3,4,5,6,7 --env VLLM_GFX906_CUSTOM_AR_PUSH=1 -- \
-    /opt/venv/bin/python scratch/ar_push_l1.py --out /tmp/pd/ar_push_l1.json
+# 3) push-8 L1 (INVALID as written: do NOT import vllm in the worker; see §7.3)
+#    scratch/ar_push_l1b.py is the import-at-top variant and was still poisoned.
+#    A valid harness must load _C_custom_ar directly or read the engine graph trace.
 
-# 4) env-ON engine boot + attach (ENGINE slot; own port/label)
-MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --label arfuse-push --port 8101 \
-    --extra-env 'VLLM_GFX906_CUSTOM_AR_PUSH=1'
-MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8101
+# 4) env-ON boot (aborted 01:03 on a cold-cache load; do the pre-warm first, §8.4)
+grep Cached /proc/meminfo     # pre-warm shards until this is ~170+ GB
+./infra/gpu_alloc.sh acquire 8 ar-env-on 14
+MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --label arfuse-push --port 8100 \
+    --extra-env 'VLLM_GFX906_CUSTOM_AR_PUSH=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1' \
+    --ready-timeout 260 --note 'push-8 custom AR on the two-flag base; control=kfusion-gdn warm'
+MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100
+bash bench/server_restart.sh stop --label arfuse-push --port 8100
+./infra/gpu_alloc.sh release <lease>
 ```
+
+Artefacts:
+* `results/2026-12-14/decode_profile/ar_fuse_l1.json` — the valid in-graph RCCL L1
+  (23:55); `ar_push_l1b.json` / `ar_push_l1.log` — the poisoned push run (timings
+  invalid, correctness rows valid);
+* `logs/ab/server-arfuse-push-8100.log` — env-ON boot; `logs/ab/server-kfusion-gdn-8100.log`
+  and `logs/ab/pdprof-8100.log` — the warm vs cold comparison (PLE phase, `released 6
+  checkpoint mappings`);
+* backends: `vllm/distributed/device_communicators/custom_all_reduce.py`,
+  `csrc/custom_all_reduce.{cuh,cu}`; commit `87b5262313` (worktree `4b10d6b79e`);
+* committed copies of the harnesses: `docs/gfx906-notes/45_ar_fuse_l1.py` (valid 23:55
+  in-graph RCCL L1), `docs/gfx906-notes/45_ar_push_l1b.py` (push-8 harness; timings
+  invalid per §7), `docs/gfx906-notes/45_ar_poison_probe.py` (import-poison
+  localisation); scratch originals `scratch/ar_fuse_l1.py`, `scratch/ar_push_l1b.py`,
+  `scratch/ar_push_quick.py`, `scratch/ar_poison_probe.py`.
