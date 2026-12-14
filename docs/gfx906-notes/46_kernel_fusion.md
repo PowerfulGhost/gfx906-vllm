@@ -7,10 +7,11 @@ commit docs-only. Lever: **④ of [`37_roofline_ledger.md`](37_roofline_ledger.m
 reduction), re-framed by lead 23:47 and by [`43_wide_gemv.md`](43_wide_gemv.md) §9: price candidates
 by **waves added / GB/s recovered**, not by `launches × 5.9 µs`.
 
-Status: L1 complete; decision tables complete; **implementation committed default-OFF on branch
-`gfx906-kfusion` @ `cd6e175e06`** (not yet built/attached — it needs its own build window, see §7).
-The shared tree stayed clean at `9aa65360bf` while the engine chain (`quick-probe` calibration →
-`shard-strategy` A/B) ran. Artifacts:
+Status: **complete and adopted.** L1 decision tables measured; implementation (GDN in-proj 4→1
+grouped + `row>=128` multivec guard) built into `_C.abi3.so` `b4fe2226cb37…` (engine `a154805d8d`),
+correctness-gated PASS 9/9, e2e A/B measured, and **adopted by lead into the shipped config**
+(`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`; reference row `kfusion-gdn` 21.433 / 55.580 ms / 143.94 t/s).
+See §7 for the measured result and the QSA retraction. Artifacts:
 `results/kernel/kfusion-occ/occ.log` (waves/occupancy/plans), `results/kernel/kfusion-2345/l1_m1.{csv,log}`
 (M=1 shipped-kernel map).
 
@@ -45,13 +46,18 @@ The shared tree stayed clean at `9aa65360bf` while the engine chain (`quick-prob
    *small-kernel execution/latency* (HC 176–359 GB/s, small dense shards 84–158 GB/s at c8), not
    dispatch. That is consistent with the lead's re-framing: **grouping pays only where it raises
    waves / removes latency-floor launches — here it is the GDN group and the 6-row bug.**
-6. **Lever ④ is real but bounded: ≈−0.5 ms c1 / ≈−1.9 ms c8 (≈−2.4 ms combined), not −2…4 ms.**
-   That is **≈2.4 ms of the 11.85 ms c1 residual (20 %), and HC ② (5–6 ms) + AR ③ (6.5 ms) remain the
-   larger terms** — this note must not be read as "④ closes the c1 gap". It does **not** deliver
-   `step_c1 22.0→20` or `step_c8 57→<52` alone.
-   **Lead decision (23:5x): build approved** for (a) GDN in-proj 4→1 grouped + (b) the `row >= 128`
-   guard, as the third change in the next combined build window (with `hc-opt`'s dp4a HC kernel and
-   `ar-fuse`'s 8-rank push all-reduce), default-OFF; MoE 144→96 dropped.
+6. **Lever ④ is real but bounded: L1 predicted ≈−0.5 ms c1 / ≈−1.9 ms c8; measured e2e (bundle of
+   the default-on `row>=128` guard + the GDN grouped path, old-binary shipped → new-binary adopted
+   base, two rows): c1 −0.53…−0.59 ms, c8 −1.06…−1.29 ms, agg +2.8…+3.1 t/s, prefill unchanged
+   (§7).** The guard only acts at c8 (L1 −0.42 ms), so the grouped path alone is
+   **c1 −0.53…−0.59 ms** (clean isolation; L1 −0.51) and **c8 ≈ −0.64…−0.87 ms** (L1 −1.7…−1.9;
+   the 6-row `b`/`a` launches it removes partly overlap other work in the real step). That is
+   ≈ −0.55 ms on the 21.99 ms c1 step (≈ 5 % of the 11.85 ms c1 residual) and ≈ −1.2 ms at c8;
+   **HC ② (5–6 ms) + AR ③ (6.5 ms) remain the larger terms** — this note must not be read as
+   "④ closes the c1 gap". It does **not** deliver `step_c1 22.0→20` or `step_c8 57→<52` alone.
+   **Built + adopted:** GDN in-proj 4→1 grouped + `row >= 128` guard landed in the combined build
+   (`f81b1bc04b`, `_C.abi3.so` `b4fe2226cb37…`), correctness gate PASS 9/9, cut rule c8 ≤ −0.4 ms
+   PASS; lead adopted `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` into shipped config; MoE 144→96 dropped.
 7. **The QSA c8 "fused-path fallback" candidate is RETRACTED as framed** (correction from
    `profile-decode`, 00:15; verified against the tree). The native `run_qsa_decode` path is **not
    taken in the shipped config at any batch size**: (i) `qsa.py:769-770` requires
@@ -194,31 +200,28 @@ launch-count fusion.
 
 | rank | candidate | launches saved | waves change | measured/predicted step saving | verdict |
 |---|---|---:|---|---|---|
-| **1** | **GDN in-proj 4→1 grouped** (`in_proj_qkv+z+b+a`): existing grouped kernel at M≤4, **grouped-multivec** at M=5..8 | 3/layer × 36 = **108** (both c1/c8) | M=1: 4 launches (0.67+0.40+0+0 w) → 1 launch (1.07 w); M=8: (0.76+0.46+0+0) → 1.23 w; + removes b/a latency floors | **−0.51 ms c1**, **−1.93 ms c8** (L1); −0.91 ms c8 with existing kernel only | **fund build**; only candidate clearing ~1 ms (c8) |
-| **2** | **tiny-N multivec guard** (`row >= 128` before the multivec arm at vecs 5..8): b/a use generic 24-block grid | 0 | 6→24 blocks at M=8 | **−0.42 ms c8** (72 × 5.84 µs); subsumed by #1 | land if #1 is not funded (2 csrc lines) |
+| **1** | **GDN in-proj 4→1 grouped** (`in_proj_qkv+z+b+a`): existing grouped kernel at M≤4, **grouped-multivec** at M=5..8 | 3/layer × 36 = **108** (both c1/c8) | M=1: 4 launches (0.67+0.40+0+0 w) → 1 launch (1.07 w); M=8: (0.76+0.46+0+0) → 1.23 w; + removes b/a latency floors | **−0.51 ms c1**, **−1.93 ms c8** (L1); −0.91 ms c8 with existing kernel only | **BUILT + ADOPTED**; e2e bundle c1 −0.54 / c8 −1.16…−1.29, cut PASS (§7); grouped-only ≈ −0.54 c1 / −0.75…−0.87 c8 after guard's L1 |
+| **2** | **tiny-N multivec guard** (`row >= 128` before the multivec arm at vecs 5..8): b/a use generic 24-block grid | 0 | 6→24 blocks at M=8 | **−0.42 ms c8** (72 × 5.84 µs); subsumed by #1 | **LANDED default-on** in the same build; e2e contributes ≈ −0.4 ms c8 of the old→new bundle (0 c1 by construction) |
 | 3 | MoE 144→96 (fuse silu_quant into w13 or w2) | 48 | **none** — w13 = 960 blocks (1920/2400 wavefronts) at c1, w2 = 12800 blocks; c8 ×8 routes | ≤0.06–0.18 ms | **drop** (no wave gain; de-dup already dropped) |
 | 4 | "Other dense shards" vertical fusion | — | — | **none exists**: QSA qkv 2048 and shexp gate_up 1280 are already one launch; out/o/down are singletons; no second Q8 matrix shares their activation | drop (not possible) |
 | 5 | ~~QSA native decode at c8~~ | — | — | **RETRACTED as framed** (§0 item 7): the native `run_qsa_decode` path is disabled at every M in the shipped env (`VLLM_GFX906_QSA_FUSED_PREPARE=0` + `not is_current_stream_capturing()`); c4→c8 `attn_done` 3.66→6.47 ms is 4 extra rows of the generic chain. A real native-fused arm needs `FUSED_PREPARE=1` @TP8 (TP4-assert workaround, unproven at TP8 → numeric/PPL gate) + `<=8` rows + capture-safe plan = separate lead-approved phase | **dropped as a launch-count candidate**; `profile-decode`'s c1/c4/c8 table settles whether any c8-only QSA kernel exists |
 | — | HC 294/582, AR 96 | — | — | `hc-opt` / `ar-fuse` own them; not touched | do not duplicate |
 
-Predicted e2e if #1 lands: `step_c1` 22.0 → **≈21.5 ms**; `step_c8` 57.1 → **≈55.2 ms**
-(140 → ≈145 tok/s aggregate). With #1 via the existing grouped kernel only: c8 ≈56.2 ms.
+**Measured e2e (adopted):** `step_c1` 21.97–22.02 → **21.433 ms** (−0.54); `step_c8`
+56.74–56.87 → **55.580 ms** (−1.16…−1.29); agg 140.1 → **143.94 t/s**;
+prefill unchanged; replicate on the profiler boot 21.441/55.676 (§7).
 
 ---
 
 ## 5. Implementation — default-OFF (committed on `gfx906-kfusion` @ `cd6e175e06`)
 
-**Status: committed on branch `gfx906-kfusion` in worktree `scratch/wt-kf`** (base `9aa65360bf`,
-3 files, +186/−11; the shared tree stays clean at `9aa65360bf`). **L0 gates passed:**
-`py_compile` on both Python files; `clang++ -x hip -fsyntax-only` on the hipified `gguf_kernel.hip`
-with my edits (`scratch/kfusion_syncheck.sh` → `SYNTAX_OK`, the same gate as `43` §8.1).
-**Not yet built or attached — this change needs its own build window** (`_C.abi3.so` rebuild,
-~4–6 min) unless lead folds it into the next combined build: it is **not** part of the current
-`hc-opt` dp4a + `ar-fuse` window by default (`quartermaster` caveat, 00:10). File scope for
-serialisation: `csrc/quantization/gguf/gguf_kernel.cu` + the two Python files below — **no
-`csrc/rocm/`, no `ops.h`, no `torch_bindings.cpp`**, so it does not collide with `hc-opt`'s
-`skinny_gemms_llmm1.cu`/`ops.h`/`torch_bindings.cpp` edits; only `gguf_kernel.cu` needs its own
-compile slot after `hc-opt`'s bindings edits (they touch `ops.h`/`torch_bindings.cpp`, not this TU).
+**Status: committed, built, measured, adopted.** Engine commit `f81b1bc04b` on `gfx906-opt`
+(cherry-pick of `cd6e175e06`, 3 files, +185/−11), folded into the combined `hc-opt` + `ar-fuse`
+build (`_C.abi3.so` `b4fe2226cb37…`, engine sources `a154805d8d`). **Gates:** `py_compile` OK;
+hipified-TU `clang++ -x hip -fsyntax-only` `SYNTAX_OK`; 1-GPU grouped-vs-separate correctness PASS
+9/9 (§7); e2e A/B cut rule PASS; lead adopted `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` into shipped
+config. File scope: `csrc/quantization/gguf/gguf_kernel.cu` + the two Python files below — **no
+`csrc/rocm/`, no `ops.h`, no `torch_bindings.cpp`**; patch at `scratch/kfusion/0001-*.patch`.
 
 Both pieces are behind a new env flag **`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`**
 (unset/0 = shipped behaviour), so a default boot is bit-identical to today.
@@ -308,27 +311,78 @@ as a separate 2-line fallback for any other small-N layer at M=5..8.
 
 ---
 
-## 7. e2e status / next step
+## 7. e2e result (measured), validation, and adoption
 
-No `--attach` row was taken: the shared tree was frozen for `quick-probe` calibration + `shard-strategy`
-A/B and every engine change (Python or csrc) needs a rebuild and a boot, so the e2e delta is
-**predicted only** (−0.5 ms c1, −1.9 ms c8). The patch is committed on `gfx906-kfusion` @
-`cd6e175e06` behind the default-OFF flag. **Ask (to lead / QM):** (1) fold `gguf_kernel.cu` + the two
-Python files into the next combined build window, or give it a dedicated ~5 min window; (2) one
-live-engine `--attach` pair (env-OFF row on the live server, env-ON row after the restart that the
-HC/AR arms already need, or a dedicated env-ON boot) ~40 s each; (3) after the build, run the
-`kfusion_bench`-style output check (grouped 4 outputs vs the 4 separate calls at M=1 and M=8,
-`maxrel ≤ 2e-3`).
-**QSA correction (not a probe of the guard):** `profile-decode` (00:15) showed the native
-`run_qsa_decode` path is disabled in the shipped env at every batch size (`VLLM_GFX906_QSA_FUSED_PREPARE=0`
-in the shipped env + `not is_current_stream_capturing()` under FULL graphs), so there is no c4→c8
-"fallback" to price. Their profiler boot adds a c4 session and reports per-kernel calls/step and
-ms/step for the attention family at c1/c4/c8; a real native-fused arm (`FUSED_PREPARE=1` at TP8 +
-`<=8` rows + capture-safe plan, with a numeric/PPL gate) is a separate lead-approved phase, not part
-of this lever.
+**Built and measured.** Build `b4fe2226cb37…` (`_C.abi3.so`, mtime 00:27:57, manifest
+`scratch/build_manifest_a154805d8d.txt`), engine sources `a154805d8d`; HEAD at the GDN boot
+`41b5b24f87` = `a154805d8d` + 3 docs-only commits (`git diff a154805d8d..41b5b24f87 -- csrc/ vllm/`
+empty). Correctness gate (`scratch/kfusion/check_grouped.py`, 1 GPU, 00:30, log
+`results/kernel/kfusion-occ/check_grouped.log`): **PASS 9/9** — grouped vs the 4 separate launches
+**bit-identical** (`0.00e+00` maxrel) at M=1 (generic grouped, row-major split) and M=8
+(grouped-multivec, matrix-major split exactly as `gguf.py`); vs same-math fp32 reference
+(Q8_1-quantised x) `2.46e-4 … 6.64e-4` maxrel (gate 2e-3, q8_bench family 4.8e-4); the 6-row
+`row>=128` guard case `4.35e-4`; vs unquantised x relL2 `4.1e-3…6.1e-3` (expected activation
+quantisation error).
+
+**e2e** (`bench/quick_probe.py`, one boot + 3 cells; TP8, FULL_DECODE_ONLY [1,2,4,8], maxlen 262144;
+old-binary rows = old shipped env block + `VLLM_GFX906_Q8_MULTIVEC=1`; new-binary rows add
+`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`):
+
+| row | label / env | binary | env_sha | step_c1 ms | step_c8 ms | agg t/s | prefill 4k | TTFT@512 | KV |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| old-binary shipped (3 rows) | `probe-mv` boot / attach, `shardA` attach | `7d9d98feac9d` | `c35804da` | 21.972 / 22.020 / 21.981 | 56.866 / 56.783 / 56.736 | 140.7–141.0 | 1663–1671 | 492.5–495.6 | 584,612 |
+| **new-binary adopted base** | **`kfusion-gdn` boot**: old base + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` | **`b4fe2226cb37`** | **`83b30def`** | **21.433** | **55.580** | **143.94** | **1666.5** | 492.6 | 584,612 |
+| adopted-base replicate | `pdprof` attach: two-flag adopted base, profiler boot | `b4fe2226cb37` | `847cf64b`* | 21.441 | 55.676 | 143.69 | 1664.4 | 491.1 | 584612 |
+
+GDN-boot provenance: `Model loading took 20.31 GiB` (164.9 s); **no** `Estimated … offload` line;
+`GPU KV cache size: 584,612` (2.23×); `Capturing CUDA graphs (FULL): 100%` (4/4); docker env witness
+`VLLM_GFX906_Q8_MULTIVEC=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`; `boot_s=239.6` (page cache
+cold-ish; 240 s watchdog held), `probe_s=15.8`. `pdprof` row: `env_sha=847cf64b`, `binary_c=b4fe2226cb37`,
+`bin_stale=0`, `capture=[1,2,4,8]`; its `env_delta` is **identical** to the GDN boot (shipped block +
+`Q8_MULTIVEC=1` + `QWEN4EXP_GDN_GROUPED_MMVQ=1`) — the env_sha differs only because `flags_delta`
+adds `--profiler-config {"profiler":"torch","torch_profiler_dir":"/tmp/pd",...}` (*). HEAD at attach
+`f8aaab7400` (docs-only ahead; engine sources still `a154805d8d`). Independent boot, same binary.
+
+**A/B verdict (pre-registered cut: c8 delta ≤ −0.4 ms).**
+* **Old-binary shipped → new-binary adopted base** (`7d9d98fe`/`c35804da` → `b4fe2226`/`83b30def`):
+  both new-binary rows (`kfusion-gdn` 21.433/55.580, `pdprof` 21.441/55.676) vs the 3
+  old rows (c1 21.972 / 22.020 / 21.981; c8 56.866 / 56.783 / 56.736): **c1 −0.53…−0.59 ms**
+  (mean 21.99 → 21.433/21.441), **c8 −1.06…−1.29 ms**,
+  **agg 140.1→143.94/143.69 t/s (+3.1…+2.8)**, prefill
+  unchanged (1666.5/1664.4 vs 1663–1671), TTFT unchanged, KV equal. The bundle is the
+  **default-on `row>=128` guard + the GDN grouped path**; the other new engine changes in the binary
+  (`hc-opt` dp4a HC, `ar-fuse` push all-reduce) are default-OFF and do not contribute.
+* **c1 isolates the grouped path**: the guard only touches `vecs 5..8` (multivec); c1 uses the
+  generic/row_tile kernels, so the guard has zero c1 effect by construction (L1 confirmed) →
+  **grouped c1 = −0.53…−0.59 ms vs L1 predicted −0.51** — clean.
+* **c8 decomposition**: guard L1 = −0.42 ms (6-row b/a at M=8) → grouped c8 ≈
+  **−0.64…−0.87 ms** vs L1 predicted −1.7…−1.9. The real step also contains other kernels and cache
+  effects, so the 6-row `b`/`a` multivec launches the group removes are partly overlapped; the L1
+  plan number (5.6 MB HBM-cold) is an upper bound. The total **−1.06…−1.29 ms is 2.6–3.2× the
+  −0.4 ms cut → PASS, keep both**; no revert to the guard-only fallback.
+* **Replicate**: `pdprof` attach (two-flag adopted base, independent boot, same env_delta; only the
+  profiler flags differ) c1 21.441 / c8 55.676 → **c1 +0.008 / c8 +0.096 vs
+  `kfusion-gdn`**; vs old-binary shipped c1 -0.550 / c8 -1.119. Consistent within boot-to-boot
+  noise (±0.1 ms c8, ±0.01 ms c1); the adopted base reproduces.
+* **Not taken**: a same-binary GDN-off row (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=0` on `b4fe2226…`; the
+  updated `quick_probe.py` exposes `--no-gdn`). QM agreed it is not required: c1 is isolated by
+  construction and the c8 grouped delta is bounded by the guard L1; the adopted total is what ships.
+* **QSA candidate**: retracted (§0 item 7) — no e2e row; the native fused path is disabled at every M
+  in the shipped env.
+
+**Adoption and follow-through.** Lead adopted `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` into the shipped
+config (new base = old + `VLLM_GFX906_Q8_MULTIVEC=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`; reference
+row `kfusion-gdn` 21.433 / 55.580 / 143.94 / 1666.5); `quick-probe` pinned `--check` to
+it (c8 band 54.5–56.5 ms). Code: engine commit `f81b1bc04b` (this branch's `cd6e175e06`
+cherry-picked to `gfx906-opt`) + docs `a4adf1e76f`; L0/L1/e2e gates all green. The `row>=128` guard
+is default-on for every M=5..8 launch (a latency fix; arithmetic unchanged — the 6-row check is
+bit-identical to the pre-patch path, `4.35e-4` vs the same-math reference). Artifacts: patch
+`scratch/kfusion/0001-*.patch`, checklist `scratch/kfusion/GO_CHECKLIST.md`, probe scripts
+`check_grouped.py` / `ab_report.py`, boot log `logs/kfusion/gdn_boot_20261215T004644Z.log`,
+correctness log `results/kernel/kfusion-occ/check_grouped.log`.
 
 Correction log: 00:15 `profile-decode` — QSA c8-fallback candidate retracted (§0 item 7); no
-other number in this note changes.
+other number in this note changes. 00:5x — measured e2e added (this section).
 
 Artifacts:
 * `results/kernel/kfusion-occ/occ.log` — occupancy + per-shape in-graph/eager cost + plan runs
