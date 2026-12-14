@@ -12,9 +12,10 @@ arm B cudagraph (`FULL_DECODE_ONLY`) + the 3-row GEMV fix — S1–S4, M2, M4, M
 measured (§A), plus three A/B arms (repack real +3.5 %, moe_ladder real +2.0 %, MTP **withdrawn
 2026-12-14 22:5x — the MTP arm was booted without the shipped cudagraph flags, so its −26…−32 %
 is not an MTP result; see the §5.2 amendment and `notes/41_mtp_retry.md**`; shape arm deliberately
-not run — §5). **Clean re-test 2026-12-15: MTP n2 on the 4-lever FULL-graph config is c1 +43.4 %
-(S1) / +77.6 % (S2) and c5–c8 ≈ −55 % → single-stream win only, not a throughput config
-(`notes/41_mtp_retry.md` §5–§7).** **Section P below is the current post-fix matrix to quote; §A is the pre-fix
+not run — §5). **Clean re-test 2026-12-15 on the venue-final `tp8final` config: MTP n2 is c1 +33.6 %
+(S1) / +43.5 % (S2), c2 +9.7 %, c3–c8 −47…−58 % → c1–c2 win only (gate to ≤2 concurrent), not a
+throughput config (`notes/41_mtp_retry.md` §5.4–§7; the earlier 02:02 build#2 result is void for
+c5–c8/p2 — build#2 rows-5–8 corruption, not MTP).** **Section P below is the current post-fix matrix to quote; §A is the pre-fix
 historical matrix.** After the two cliff fixes, the recommended production config is
 **§P's shipped config + `VLLM_GFX906_Q8_MULTIVEC=1`** (arm 3, §P.7: c8 60.0 → 57.1 ms,
 133.4 → 140.1 t/s aggregate, single-stream canary bit-identical). §0–§4 are
@@ -744,14 +745,23 @@ withdrawn as an inference contradicted by B's own log** (`FULL 2/2` and `FULL 6/
 captured). The same subsection's "also costs 24 % of the KV pool" is real and
 config-independent (lookahead slots: KV 441,137 vs 584,612), and the
 `max_num_scheduled_tokens is set to 4096` warning is real.
-**RESULT of the clean re-test (2026-12-15 02:08–02:12, `notes/41_mtp_retry.md` §5–§6):** on the
-shipped 4-lever FULL-graph config (`mode=NONE` + `FULL_DECODE_ONLY`, same binary `b4fe2226cb37`) MTP
-depth 2 **wins at c1** — S1 **66.91 tok/s vs 46.66 control (+43.4 %; +46.6 % vs the 45.63 matrix)**,
-S2 **79.53 (+77.6 %)**, L 1.98/2.49, engine step 29.7/31.4 ms — and **loses at concurrency ≥5**
-(c5 52.6, c6 57.5, c8 65.1 decode-agg tok/s = **−54.7 / −56.8 / −54.8 %**; step ~173/192/222 ms vs
-43.1/45.1/55.6 ms), with a second finding that the draft's p2 acceptance collapses (.10–.17 vs
-.39–.66 at c1) at batch ≥5. Verdict: **single-stream win only; not a throughput config**; KV
-463,018 (−20.8 %). So the old "MTP is a loss" reading here is wrong too — MTP is c1-only positive.
+**RESULT — coherent-base re-test (2026-12-15 04:33–04:50, `mtp-final` :8100, `tp8final` + MTP n2,
+tree `995c084e1d`, `_C` `ff25938d2c7d`, FINAL_ENV + FINAL_FLAGS `[1..8]`, KV 466,957; `notes/41`
+§5.4–§6):** on the venue-final config MTP depth 2 **wins at c1** — S1 **74.93 tok/s / 13.40 ms vs
+56.07 / 17.90 (+33.6 %; +33.9 % vs canonical 17.867)**, S2 **78.23 / 12.83 vs 54.53 / 18.41
+(+43.5 %)**, L 1.97/2.16, step 26.4/27.7 ms vs breakeven 35.3/39.8 ms — and **at c2 (+9.7 %:
+90.3 vs 82.3 agg, step 44.3 vs 24.3, L 1.99)**, then **loses at c3–c8**: c3 45.5 vs 109.1
+(−58.3 %, step 136.8 = 4.98×), c4 55.8 vs 129.2 (−56.8 %), c5 64.4 vs 121.4 (−46.9 %), c6 65.8 vs
+137.6 (−52.2 %), c7 65.6 vs 138.4 (−52.6 %), c8 79.5 vs 151.0 (−47.3 %; step 221.3 vs 53.0).
+**Cliff = c3 (verify 9 rows = first above the 8-row multivec band)**; c1 verify 3 rows, c2 6 rows
+(in band). **p2 acceptance does NOT collapse**: p2 .34–.47 at every concurrency (c5 .44, c6 .42,
+c7 .38, c8 .47), p1 .65–.72, L 1.99–2.19. Batch-8 gate **RED on D only** (late 69 > 64; no 1–3
+corruption signature; A/B/C/E/G GREEN; lead-waived one-sided range artifact). Verdict: **c1–c2 win
+only — gate to ≤2 concurrent requests, not a throughput config**; KV 466,957 (−20.8 %).
+**The earlier 02:08–02:12 build#2 numbers (c1 +43.4 % vs 21.433 control; c5–c8 ≈ −55 %; "p2
+collapse at batch ≥5") are VOID for c5–c8/p2 and superseded:** build#2 `.so b4fe2226cb37` corrupted
+rows 5–8, which is exactly the MTP draft width at c5/c6/c8; the p2 collapse was that bug, not MTP.
+The old c1 result stands only against the old 21.433 control; re-based on `tp8final` it is +33.6 %.
 Do not re-use this subsection's −26 %/−32 % numbers or its mechanism story.
 
 
@@ -792,7 +802,7 @@ as a number. TP4 remains blocked on QSA KV-head sharding.
 | **cudagraph arm B: compile-free `FULL_DECODE_ONLY`, capture `[1,2,4,8]`** | **TPOT 22.0 ms / 45.6 tok/s, 3.5× eager**, capture 11 s, boot 5 min, no Inductor | **ship config** |
 | **Q8_0 two-plane repacked prefill (dense)** | **+3.0…3.6 % prefill**, decode unchanged; dense-only path, prefill is expert-dominated (at TP8 the expert GEMMs are only 96 columns wide, so the repack has much less to win than at the L1 shapes where +34–55 % was measured) | keep (small real win); **the big prefill lever is repacking the MoE expert GEMM**, not the dense one |
 | **MoE GEMV ladder + router top-k by rank** | **+2.0 % S1 decode** (screen); bitwise-identical ids/weights | keep (already default) |
-| **MTP speculative decode depth 2** | **WITHDRAWN as an invalid arm and RE-MEASURED on 2026-12-15 — see `notes/41_mtp_retry.md` §5–§6.** The old "−26 %" arm was booted without the shipped cudagraph flags (harness bug), so it compared shipped arm-B against compile+`FULL_AND_PIECEWISE`+MTP. Clean re-test on the shipped 4-lever FULL-graph config: **c1 +43.4 % (S1) / +77.6 % (S2), c5–c8 ≈ −55 %** (step ~4× baseline at 24-row verify; draft p2 acceptance collapses at batch ≥5, open finding); KV −20.8 % | **single-stream win only — not a throughput config** (gate to ≤2 concurrent requests if used; c2/c3/c4 unmeasured, c3 = 9-row verify is the likely cliff). c1 results supersede the old rejection |
+| **MTP speculative decode depth 2** | **WITHDRAWN as an invalid arm and RE-MEASURED on 2026-12-15 — see `notes/41_mtp_retry.md` §5.4–§6.** The old "−26 %" arm was booted without the shipped cudagraph flags (harness bug), so it compared shipped arm-B against compile+`FULL_AND_PIECEWISE`+MTP. Coherent-base re-test on the venue-final `tp8final` config (`.so ff25938d`, FINAL_ENV + split `[1..8]`, KV 466,957): **c1 +33.6 % (S1) / +43.5 % (S2), c2 +9.7 %, c3–c8 −47…−58 %** (cliff at c3 = 9-row verify; c8 step 221 ms vs 53 ms; no p2 collapse — p2 .34–.47 everywhere); batch-8 gate RED on D only (late-divergence range artifact; lead-waived) | **c1–c2 win only — not a throughput config** (gate to ≤2 concurrent requests; c3 = 9-row verify is the measured cliff). Supersedes the old rejection; the 02:02 build#2 c5–c8/"p2 collapse" numbers are void (rows-5–8 corruption) |
 | **TP2xPP4 / TP2xPP2 deployment shapes** | PP decode serialises stages (~235 s/token pre-pynccl-fix); TP2xPP2 0.1 tok/s | rejected; TP8 is the ship shape |
 | **Host-side levers** (mlock/pin, host page-cache pressure, `HSA_TOOLS_LIB`, checkpoint unmap, PLE placement) | mlock A/B negative; `UNMAP_CHECKPOINT=1`, `HSA_TOOLS_LIB=0`, PLE-on-host are part of the shipped env; the stall era levers are documented in notes/21/26/28 | adopted where measured to help |
 | **Admission policy: serialized prefills** | one prefill at a time; cold-prefill concurrency cells run at ~1/4 of the decode engine (A.4) | **open** — scheduler change, not hardware |
@@ -1261,7 +1271,7 @@ One boot (`tp8final`, 03:2x-04:0x), board free. Order: boot -> provenance -> **b
 ### Q. Adopted levers in this config / arms not included
 
 * **Adopted:** split decode grid `[1,2,3,4,5,6,7,8]` (vs legacy `[1,2,4,8]`); `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (GDN out_proj fp16 -> `_hc_gemv`); `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated, >=2048 rows); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`; `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (now M=1-only after 95bee55420; c1 -0.54 ms win retained); `VLLM_GFX906_Q8_MULTIVEC=1` (vecs 5-8, retained from reval2)
-* **Not in config (unmeasured/cut at GO):** `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` dropped (no-win in combined boot); MTP excluded (separate single-stream serving mode; c5-c8 loses); no `--check` (bands pinned to kfusion-gdn, whose c8 cell is void on the old build); no separate boot for other candidate arms at GO (only the levers in the verbatim env are in this config).
+* **Not in config (unmeasured/cut at GO):** `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` dropped (no-win in combined boot); MTP excluded from the default config (separate c1–c2 serving mode: re-tested on this exact base in `notes/41` §5.4 — c1 +33.6 %, c2 +9.7 %, c3–c8 −47…−58 %; p2 collapse earlier attributed to MTP was the build#2 rows-5–8 bug); no `--check` (bands pinned to kfusion-gdn, whose c8 cell is void on the old build); no separate boot for other candidate arms at GO (only the levers in the verbatim env are in this config).
 
 ### Q. Artifacts
 

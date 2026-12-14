@@ -23,7 +23,7 @@ finds the rest (`get_gguf_shard_files`, `<name>-NNNNN-of-00005.gguf` convention)
 | embeddings `token_embd`, `lm_head` `output` | Q8_0 | `GGUFEmbeddingMethod` (`_apply_gguf_embedding`: index_select + `ggml_dequantize`) | yes |
 | hyper-connection projections (`hc_*`, `output_hc_*`) | Q8_0 | adapter **dequantizes on the host** to fp16 (`_dequantize_hc_projection`); `input_mix_weight_up` stays quantized only with `VLLM_QWEN4EXP_GGUF_HC_UP_QUANT=1` | yes (by design not resident-quantized) |
 | norms, router `ffn_gate_inp`, `shared_expert_gate`, indexer q/k (BF16), conv1d, `ssm_a`, `ssm_dt.bias` | F32/BF16 | unquantized, loaded as-is | n/a |
-| MTP block (`nextn.*`) | — | `Qwen4ExpMTPGGUFAdapter` exists; our `Q8_0/` has **no** MTP (`mtp_num_hidden_layers=0`). The single 191 GB `Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf` exercises it | **tested 2026-12-15** — c1 +43.4 %/+77.6 %, c5–c8 ≈ −55 %, single-stream only; `notes/41_mtp_retry.md` §5–§7 and §10 |
+| MTP block (`nextn.*`) | — | `Qwen4ExpMTPGGUFAdapter` exists; our `Q8_0/` has **no** MTP (`mtp_num_hidden_layers=0`). The single 191 GB `Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf` exercises it | **tested 2026-12-15 on `tp8final`** — c1 +33.6 %/+43.5 %, c2 +9.7 %, c3–c8 −47…−58 %, ≤2-concurrent only; `notes/41_mtp_retry.md` §5.4–§7 and §10 |
 
 No loader-side gap for Q8_0 except the MoE TP limit (§5). All **1224/1224** tensors are addressed
 by the adapter name map (0 unmapped); every non-F32/BF16 tensor is Q8_0.
@@ -287,9 +287,10 @@ Offline greedy continuation (no HTTP, for golden-text comparison):
 Optional MTP (not in the 6-shard `Q8_0/` directory; needs the fused 191 GB file):
 `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` (the key is
 `num_speculative_tokens`, not `num_tokens`; with the separate MTP GGUF file add
-`"model": "<mtp>.gguf", "quantization": "gguf"`). **Measured 2026-12-15 on the shipped TP8 config:
-c1 +43.4 % (S1, 512) / +77.6 % (S2, 4096), c5–c8 ≈ −55 % → single-stream only; full result,
-config and caveats in `notes/41_mtp_retry.md` §5–§7 and §10 below.**
+`"model": "<mtp>.gguf", "quantization": "gguf"`). **Measured 2026-12-15 on the venue-final `tp8final`
+config: c1 +33.6 % (S1, 512) / +43.5 % (S2, 4096), c2 +9.7 %, c3–c8 −47…−58 % → gate to ≤2
+concurrent requests only; full result, config, gate caveat and analysis in `notes/41_mtp_retry.md`
+§5.4–§7 and §10 below.**
 
 ---
 
@@ -401,17 +402,23 @@ PP support evidence (files/lines):
   tests/*gguf*` → nothing). First expected failure is a hybrid-mamba-cache assertion at engine init, not
   weight loading.
 
-MTP — **measured 2026-12-15 on the shipped TP8 config; see `notes/41_mtp_retry.md` §5–§7.** The
-fork's "+25–35 %" is a single-user number; our clean re-test on the 4-lever FULL-graph config gives
-**c1 +43.4 % (S1, 512-token prompt) / +77.6 % (S2, 4096-token prompt), c5–c8 ≈ −55 % → single-stream
-win only, NOT a throughput/default config** (gate to ≤2 concurrent requests if used; c2–c4
-unmeasured, c3 = 9-row verify is the likely cliff). The old "MTP is −26 %" was a harness bug (the
-MTP arm was booted without the shipped cudagraph flags) and is withdrawn — `notes/29` §5.2.
+MTP — **measured 2026-12-15 on the venue-final `tp8final` config; see `notes/41_mtp_retry.md`
+§5.4–§7.** The fork's "+25–35 %" is a single-user number; our clean coherent-base re-test gives
+**c1 +33.6 % (S1, 512-token prompt; 74.93 vs 56.07 tok/s, tpot 13.40 vs 17.90 ms) / +43.5 % (S2,
+4096-token prompt; 78.23 vs 54.53 tok/s), c2 +9.7 % (90.3 vs 82.3 agg), c3–c8 −47…−58 % (the
+real cliff is c3 = 9-row verify, first above the 8-row multivec band) → a c1–c2 serving candidate
+only, NOT a throughput/default config** (needs an admission gate to ≤2 concurrent requests; no
+engine flag). The old "MTP is −26 %" was a harness bug (the MTP arm was booted without the shipped
+cudagraph flags) and is withdrawn — `notes/29` §5.2. An intermediate 02:02 boot on the pre-fix
+build#2 `.so` reported c5–c8 ≈ −55 % and a "p2 acceptance collapse at batch ≥5": **both are void**
+— build#2 corrupted dense Q8_0 GEMV rows 5–8, which is exactly the MTP draft width at c5/c6/c8;
+on the coherent base p2 = .34–.47 at every concurrency (no collapse) and L = 1.99–2.19.
 Required flags: `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
--cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` (the legacy `[1,2,4,8]` grid only
-covers c1/c2 verify batches); KV pool −20.8 % (463,018 vs 584,612); prefill/TTFT unchanged. Open
-finding: the draft's p2 acceptance collapses (.10–.17 vs .39–.66 at c1) at batch ≥5 — a draft-path
-issue, not just verify width. Wiring for reference:
+-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]` (FINAL_FLAGS; the q=3 verify graphs
+are 3,6,9,12,15,18,21,24 and the draft one-token graphs are [1,2,3,4,5,6,8]); KV pool −20.8 %
+(466,957 vs 589,491); prefill/TTFT unchanged. Batch-8 gate on this arm is RED on criterion D only
+(one-sided upper-bound: late 69 > 64; corruption signature 1–3 absent; A/B/C/E/G GREEN; lead-waived
+for the coherent-base measurement). Wiring for reference:
 - The tree already contains the full wiring: `qwen4_exp_mtp` ∈ `MTPModelTypes` (`speculative.py:91`),
   `Qwen4ExpMTP` (`vllm/models/qwen4_exp/amd/mtp.py:407`), `Qwen4ExpMTPGGUFAdapter`
   (`gguf_adapters/qwen4_exp.py:477`).
@@ -430,11 +437,15 @@ issue, not just verify width. Wiring for reference:
   standalone draft: add `"model": "<mtp>.gguf", "quantization": "gguf"` to the spec config.
 - **`num_speculative_tokens` must be 2** (not ≥4): `speculative.py:1520-1545` warns that a verify batch of
   n+1 > 4 leaves the ROCm GGUF MMVQ combine fast path and re-reads weights per row (~2.5× slower decode).
-- **Measured 2026-12-15 (clean boot, tree `c6dd65fa47`, `_C` `b4fe2226cb37`, two-flag env + E split
-  grid, label `mtp-retry` :8100):** c1 S1 66.91 tok/s / tpot 15.00 ms vs 46.66 control (+43.4 %;
-  +46.6 % vs the 45.63 matrix), L=1.98 → engine step 29.7 ms (1.39× baseline; breakeven 42.4 ms);
-  S2 79.53 tok/s / 12.62 ms (+77.6 %), L=2.49 → step 31.4 ms; c5 pure agg 52.6 / step ~173 ms
-  (−54.7 %), c6 57.5 / ~192 ms (−56.8 %), c8 65.1 / ~222 ms (−54.8 %) vs E plain 43.1/45.1/55.7 ms;
-  prefill 1662–1669 t/s unchanged; KV 463,018 (−20.8 %); FULL capture: main 2/2+7/7, spec prefill
-  7/7, decode 7/7, zero PIECEWISE. Details + acceptance audit + the `quick_probe` c8-abort caveat:
-  `notes/41_mtp_retry.md` §5.2–§5.3.
+- **Measured 2026-12-15 04:33–04:50 on `tp8final` + MTP n2 (label `mtp-final` :8100; tree
+  `995c084e1d` clean, `_C` `ff25938d2c7d`, `_rocm_C` `6997287e0925`, FINAL_ENV + FINAL_FLAGS split
+  `[1..8]`, fused MTP GGUF; boot 5 m 40 s; KV 466,957; resolved grid
+  `[1,2,3,4,5,6,8,9,12,15,18,21,24]`; main FULL 2/2+8/8, spec prefill 8/8, spec decode 7/7, zero
+  PIECEWISE):** c1 S1 **74.93 tok/s / 13.40 ms** vs 56.07 / 17.90 (+33.6 %; +33.9 % vs canonical
+  17.867), L_S1≈1.97 → step 26.4 ms, breakeven 35.3 ms (margin 1.34×); S2 **78.23 / 12.83 ms**
+  (+43.5 %), L_S2≈2.16 → step 27.7 ms, breakeven 39.8 ms; c2 **90.3 agg vs 82.3 (+9.7 %)**, step
+  44.3 vs 24.3, L 1.99; c3 45.5 vs 109.1 (−58.3 %, step 136.8 = 4.98×), c4 55.8 vs 129.2 (−56.8 %),
+  c5 64.4 vs 121.4 (−46.9 %), c6 65.8 vs 137.6 (−52.2 %), c7 65.6 vs 138.4 (−52.6 %), c8 79.5 vs
+  151.0 (−47.3 %; step 221.3 vs 53.0 = 4.18×); prefill/TTFT unchanged; gates: **RED on D only** (late
+  69 > 64; no 1–3 corruption signature; A/B/C/E/G GREEN; lead-waived). Details + acceptance audit
+  + build#2-void note: `notes/41_mtp_retry.md` §5.4–§5.3.
