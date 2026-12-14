@@ -119,7 +119,28 @@ is the *weak* gate for a cross-layout comparison; gate (3) is the strong one.
 serialises across 4 stages, so `prefill_4096_tok_s` and `ttft_512` are *expected* to be worse
 (compute-bound prefill has no pipeline overlap at c1). They are reported as the price of the
 layout; they are not allowed to veto a c8 throughput win, but they are the reason the proposal is
-two-config rather than a wholesale replacement. If `prefill_4096_tok_s(B) < 0.4 × A`, note it
+two-config rather than a wholesale replacement.
+
+> **Correction (lead, 2026-12-15 07:30, after the user asked about PP microbatch).** The
+> "prefill serialises across 4 stages" assumption above is **too pessimistic / only true at
+> default settings and short prompts**. This fork *does* have PP prefill microbatching:
+> `PPMicrobatchCap` (`vllm/v1/core/sched/pp_utils.py:14`, created `scheduler.py:451`, applied
+> `:779`) caps each PP step's token budget at `max(pp_microbatch_min_tokens,
+> num_prefill_lookahead, ceil(prefill_backlog / pp_size)) + decode_tokens`, so a prefill backlog
+> is split into chunks that fill every stage. `pp_microbatch_min_tokens` defaults to **4096**
+> (`vllm/config/scheduler.py:127`; `--pp-microbatch-min-tokens`), requires `pp_size > 1` +
+> chunked prefill. Consequences: **(a)** a **4k prompt is NOT split at default** (backlog/4 =
+> 1024 < 4096 → cap 4096 → one batch through 4 stages serially → the serialisation prediction
+> holds *at default*), but **`--pp-microbatch-min-tokens 1024`** would split it into 4×1024
+> pipelined chunks; **(b)** a **long prompt is split automatically** (131k → 4×32768 → the 4
+> stages overlap) → "single-request prefill serialises" is wrong as a blanket statement;
+> **(c)** decode also pipelines: `max_concurrent_batches = pp_size` ("PP requires PP-size
+> concurrent batches to fill the pipeline", `vllm/config/vllm.py:731`) → a request's tokens can
+> be in flight across stages (the c1 "ITL ≈ one 12-layer stage tick" prediction was based on
+> this). **None of this was measured** — B never booted (GDN warmup wedge), so the "2–4× worse"
+> row below is a pre-registered *prediction contingent on default settings*, not a result. A
+> retry with `--pp-microbatch-min-tokens 1024` + an env-gated `qwen_triton_warmup` skip (1 boot)
+> would be the clean test. If `prefill_4096_tok_s(B) < 0.4 × A`, note it
 explicitly as a serving risk.
 
 **What is NOT allowed after seeing data:** moving the 15 %, changing the 1.5× c1 guard, declaring
@@ -132,7 +153,7 @@ explicitly as a serving risk.
 | per-token per-rank weight traffic | 2.766 GB | **≈1.79 GB (−35 %)** | HC replicated over 8 ranks in A vs 2 ranks × 12-layer residency in B (`notes/37` §2: HC=1.303 GB) |
 | c8 aggregate | 133–140 tok/s (step 57–60 ms) | **+15…+55 %** (step 37–50 ms) if c8 is bandwidth-bound: 2.766/1.79=1.55× is the ceiling, fixed per-tick cost the floor | note 37 §3: c8 re-streams weights 5–8×, so bytes dominate |
 | c1 step | 22.0 ms | **0.5…1.5×** — pipeline lets one request have up to `max_concurrent_batches=4` tokens in flight, so ITL ≈ one 12-layer stage tick, and a stage reads ~0.65× the bytes of the full 48-layer TP8 step, with 24 two-rank ARs instead of 96 eight-rank ARs | `vllm/config/vllm.py:731`; note 37 §5 decomposition |
-| prefill@4k / TTFT@512 | 1668 t/s / 494 ms | **2–4× worse** (single-request prefill serialises across 4 stages; no overlap at c1) | PP semantics; reported as the price, not a veto (§2) |
+| prefill@4k / TTFT@512 | 1668 t/s / 494 ms | **2–4× worse** ~~(single-request prefill serialises across 4 stages; no overlap at c1)~~ — **contingent on defaults**: `PPMicrobatchCap` splits a backlog only when `backlog/pp_size > pp_microbatch_min_tokens` (default 4096) → 4k not split at default, `--pp-microbatch-min-tokens 1024` would pipeline it; long prompts split automatically (see the correction block in §2). **Never measured (B never booted).** | PP semantics + microbatch cap; reported as the price, not a veto (§2) |
 | PP+cudagraph | n/a | capture may fail; then B is measured eager (EAGER-ONLY class) | RCCL P2P capture in a HIP graph is the open risk page for this layout |
 | P2P matrix | — | same-switch edge small (+3–5 %) at 64 MiB; 5 KiB latency is the number that matters | `notes/01` §4.5 |
 
