@@ -67,7 +67,10 @@ fix?
    re-measured on a fixed-base control; the out_proj c8 *delta* should still
    be ≈−3.3 ms (L1: 36× rocBLAS 3.973 → `_hc_gemv` 0.565 ms), but absolute c8
    and the 52.5 gate need re-basing. c1 is unaffected by the base c8 incident
-   (c1–c4 are coherent in every boot; only rows 5–8 are hit).
+   (c1–c4 are coherent in every boot; only rows 5–8 are hit). Root cause of
+   the base corruption: build#2's grouped-multivec csrc arm was shared with
+   the sharded same-type dispatch and ignored `dst_stride`/row_offset at rows
+   5–8 (env-independent); fixed by csrc revert `d8c175c0f0` + rebuild (§6.4).
 6. **Numerics (§6.3): prompt PPL 1.23188 and forced NLL 0.16044 are bit-identical
    to reference (0.00 % rel; prefill path unchanged). L1 device numerics with
    the in-engine `warps=1` config (§5.3): `_hc_gemv` vs rocBLAS rel-L2
@@ -482,12 +485,31 @@ out_proj flag as the cause. Consequence: the arm's c8 row and the
 were timing-only — were all measured on a base whose c8 *outputs* are
 invalid; c8 **latency** comparisons are still meaningful only relative to a
 fixed-base control row. The incident, bisects and fix are tracked in
-notes/46 (addendum), notes/99 and the queue log; `95bee55420` (revert the
-`4 < rows <= 8` grouped-op split, keep GDN grouped at M=1) was the first fix
-attempt; it did **not** clear the corruption (`iso-fix` boot still corrupt —
-grouped-output-split hypothesis rejected), and the bisect continued
-(`iso-nogdn`, …). This note only records what it means for the out_proj
-lever:
+notes/46 (addendum), notes/99 and the queue log:
+
+* `95bee55420` (revert the `4 < rows <= 8` grouped-op split, keep GDN grouped
+  at M=1) was the first fix attempt; it did **not** clear the corruption
+  (`iso-fix` boot still corrupt — grouped-output-split hypothesis rejected).
+* `iso-nogdn` (build#2 `_C` + `MULTIVEC` only, no GDN grouped) was **also
+  corrupt** → the GDN-grouped path was exonerated too; the remainder was
+  build#2 `_C` + MULTIVEC (rows-5–8 only).
+* **Root cause (found 03:06, notes/99):** build#2's new grouped-multivec arm
+  in `ggml_mul_mat_vec_q8_grouped_dispatch` is shared with
+  `ggml_mul_mat_vec_q8_sharded[_out]`; it ignores `dst_stride`/row_offset and
+  writes matrix-major output, so **every sharded same-type Q8 group at rows
+  5–8 was corrupted, env-independent** (rows 1–4 and prefill never reach the
+  arm).
+* **Fix:** revert the csrc arm (`d8c175c0f0`: `_C` back to the pre-fusion
+  state, including the `row >= 128` guard removal) + rebuild; the Python
+  `95bee55420` keeps GDN grouped at M=1 only, so rows 5–8 in-proj returns to
+  separate dense-multivec calls (the coherent old-A configuration). Fixed
+  build + fixed-base control are being verified; the **fixed-base c8 is
+  expected ≈57.4–58 ms** (grouped GDN rows-5–8 ≈+1.9 ms, buggy arm removed),
+  the out_proj arm ≈54.1–54.7 ms → **c8 delta ≈ −3.3 ms** if the fixed-base
+  batch-8 numerics gate is clean; absolute c8 and the 52.5 gate are re-based
+  on that control (see §6.6, filled when measured).
+
+This note only records what it means for the out_proj lever:
 
 * **c1 (rows 1, and rows 2–4 via the same `_hc_gemv` path) is unaffected** and
   remains valid: c1–c4 are coherent in every boot.
@@ -509,6 +531,13 @@ Server stopped + lease `gdn-outproj-boot` released 02:38:15: 0 containers,
 0 live leases, rocm-smi 0 % on all 8 GPUs. A second 1-GPU probe (warps=1
 numerics, §5.3) ran 03:00:51–03:01:38 and was released before the bisect
 boots; no containers/leases remain from this agent.
+
+### 6.6 Fixed-base re-measurement (after csrc revert `d8c175c0f0` + rebuild)
+
+_(to be filled from the fixed-build control + arm boots: expected fixed-base
+c8 ≈57.4–58 ms, arm ≈54.1–54.7 ms, delta ≈−3.3 ms, with batch-8 numerics
+coherent on both; c1 17.952 is expected to reproduce unchanged since the
+rows-1 path and the `.so` ABI are unchanged.)_
 
 ---
 
@@ -572,6 +601,10 @@ only arithmetic change is fp32-accumulated reduction order in the row GEMV
   `logs/ab/server-gdn-outproj-8100.log` (+ `.meta.txt` / `.provenance.txt`);
   numerics `logs/44_shard/gdn-outproj.json` + `compare.json`
   (`results/2026-12-15/gdn_outproj/numerics_*.json`).
-* Incident evidence (other agents / boots, for the c8 void): `logs/reval2/numerics-{hc-mmq,qsa-maxm,iso-legacy,iso-fix}.json`,
+* Incident evidence (other agents / boots, for the c8 void): `logs/reval2/numerics-{hc-mmq,qsa-maxm,iso-legacy,iso-fix,iso-nogdn}.json`,
   `logs/ab/server-{hc-mmq,qsa-maxm,iso-legacy,iso-fix}-8100.log*`,
-  notes/46 addendum, notes/99, `notes/queue_status.md`.
+  notes/46 addendum, notes/99, `notes/queue_status.md`; csrc fix
+  `d8c175c0f0` (revert of `f81b1bc04b` csrc arm; `git diff f81b1bc04b^ == 0`),
+  rebuild log `logs/kfusion_rebuild_d8c175c0f0.log`; rows≤4 fallback patch
+  `scratch/gdn_outproj/rows4_fallback.patch` (prepared, applies cleanly to
+  `95bee55420`, **not applied**).
