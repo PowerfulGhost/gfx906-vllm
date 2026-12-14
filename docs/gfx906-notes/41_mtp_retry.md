@@ -161,6 +161,49 @@ speculator...`.
 
 ## 3. Boot and measurement plan (one boot; `bench/quick_probe.py` is the canonical probe)
 
+### 2026-12-15 correction (01:00) — read this before §3.1
+
+Three things moved after the first draft of this section; the rest of §3 is already updated to
+match:
+
+1. **The adopted shipped env has two flags, not one.** `VLLM_GFX906_Q8_MULTIVEC=1` (reval2 arm 3,
+   00:50) **and** `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (kernel-fusion / `kfusion-gdn` row, 00:51).
+   The MTP arm must carry the same two-flag env, or the c1 delta is measured against a stale base.
+   The on-binary control is the `kfusion-gdn` row; `probe-mv` (00:04) ran on the **old** `.so`
+   `7d9d98fe…` with the one-flag env and is a **cross-check only**.
+2. **The resolved capture grid is `[1,2,3,4,5,6,8,12,24]`, not `[1,2,3,4,6,8,12,24]`.** The draft's
+   one-token graphs use the platform request grid `decode_cudagraph_capture_grid(8)` =
+   **`[1,2,3,4,5,6,8]`** ("every count up to 6, then step 2 from 8"), not powers of two, so the MTP
+   arm captures **7** draft decode graphs and **4** verify graphs (3/6/12/24 tokens). The
+   speculator's prefill manager captures the target's verify request grid `[1,2,4,8]` as
+   `Capturing prefill CUDA graphs (FULL): 4/4`. Expected bars are in §3.2.
+3. **The boot is executed by sibling agent `mtp-boot`** (QM's ENGINE #5, label `mtp-retry`, port
+   8100) with `scratch/mtp_retry_boot.sh` (v3, 01:55) + `scratch/mtp_retry_summary.py`; this note's
+   §5–§7 are filled from that run's JSONs (`scratch/mtp_retry_assert.json`,
+   `scratch/mtp_retry_score.json`, `results/quick_probe/mtp_retry_scoreboard.csv`, the l3 metrics,
+   the server log) and independently cross-checked by `mtp-retry` with
+   `scratch/mtp_retry_crosscheck.py` (raw-artifact recomputation). **Do not boot with
+   `quick_probe.py` in boot mode for this arm**: `boot_server()` always appends the legacy
+   `-cc.cudagraph_capture_sizes=[1,2,4,8]`, which mixed with the split knob raises `ValueError`
+   (`vllm/config/vllm.py:3046-3062`). Manual `server_restart.sh` boot + `quick_probe --attach` is
+   the correct path (that is what the v3 script does).
+4. **The canonical config gained a 4th lever while this note was being written** (sched arm E,
+   adopted 01:43): the **split decode request grid `[1,2,3,4,5,6,8]`** (7 graphs; it fixes the
+   concurrency 5–7 cliff: churn b6 −17 %, b5 −20 %, b3 −9.7 %, while **c1, c8, prefill and
+   chunk unchanged**). The MTP arm boots on the 4-lever base:
+   `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]`, so the q=3 verify graph set is
+   **`{3,6,9,12,15,18,24}`** (7 graphs, from request counts 1..6 and 8) and the resolved token grid
+   is **`[1,2,3,4,5,6,8,9,12,15,18,24]`** (draft one-token `[1,2,3,4,5,6,8]` ∪ verify set, max 24):
+   main `FULL 2/2 + 7/7`, speculator `prefill FULL 7/7` and `decode FULL 7/7`. Because E leaves c1 and
+   c8 untouched, the **c1/c8 control remains the `kfusion-gdn` row** (c1 21.433 ms, c8 55.58 ms,
+   band 54.5–56.5); E's KV effect is small (584,612 → 585,499 tokens) and the MTP arm's KV is
+   compared to that range. Boot provenance: clean tree HEAD `c6dd65fa47` at 01:58:30 (engine sources
+   still `a154805d8d`; docs commits move HEAD only), `_C.abi3.so` `b4fe2226cb37…`, `_rocm_C`
+   `3907faadd49c…`, binary manifest in `logs/ab/server-mtp-retry-8100.log.provenance.txt`; a
+   `qsa.py` worktree edit was present at 01:57 and reverted before the boot (`tree_status` empty at
+   01:58:30).
+
+
 Conventions handed down by `lead`: **port 8100, label `mtp-retry`**
 (container `qwen38-ab-mtp-retry-8100`), log `logs/ab/server-mtp-retry-8100.log`.
 `bench/quick_probe.py` landed at 22:16 and is the canonical unit (1 boot + `dec_c1`, `prefill_4k`,
@@ -174,8 +217,8 @@ with `quick_probe.py --attach` (no second boot).
 export QWEN38_Q8_FILE=/home/powerfulghost/qwen38-flash-next/models/Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf
 bash bench/server_restart.sh restart --label mtp-retry --port 8100 --gpus all \
   --log logs/ab/server-mtp-retry-8100.log \
-  --env 'VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1' \
-  --flags '--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,4,8] --speculative-config {"method":"mtp","num_speculative_tokens":2}' \
+  --env 'VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1' \
+  --flags '--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8] --speculative-config {"method":"mtp","num_speculative_tokens":2}' \
   --max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --ready-timeout 1500
 ```
 
@@ -190,11 +233,12 @@ every `gfx906-vllm/vllm/*.abi3.so`, editable-install target, model size/mtime), 
 cross-checks the boot's `meta.txt git_commit` against the provenance tree.
 `scratch/mtp_retry_boot.sh all` = preflight → acquire → provenance → boot → assert → probe → score.
 
-`-cc.decode_cudagraph_capture_request_sizes=[1,2,4,8]` is **mandatory and exclusive**: no legacy
-`-cc.cudagraph_capture_sizes`, because mixing them raises `ValueError` at
-`gfx906-vllm/vllm/config/vllm.py:3046-3062`. It gives the q=3 verify batch graphs of 3/6/12/24
-tokens (concurrency 1/2/4/8) instead of the legacy derivation's request counts [1,2]
-(concurrency 1/2 only).
+`-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` is **mandatory and exclusive**: no
+legacy `-cc.cudagraph_capture_sizes`, because mixing them raises `ValueError` at
+`gfx906-vllm/vllm/config/vllm.py:3046-3062`; and it is the **4-lever canonical grid** (sched E), not
+the narrower `[1,2,4,8]` of the first draft. It gives the q=3 verify batch graphs at
+3/6/9/12/15/18/24 tokens (request counts 1..6 and 8 — covering concurrency 1..8; the legacy
+`[1,2,4,8]` derivation only covers 1/2 for q=3).
 
 ### 3.2 Boot-log assertions (all must pass before measuring; otherwise stop and report)
 
@@ -208,20 +252,26 @@ tokens (concurrency 1/2/4/8) instead of the legacy derivation's request counts [
 | `GPU KV cache size:` | pool cost of the lookahead slots |
 | `Model loading took … GiB` + no `Estimated … offload` line | the three provenance lines `notes/34` §Boot contract #5 requires; zero expert offload must be visible |
 
-Expected resolved values (derived from `vllm/config/vllm.py:2694-3080` for
-`-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,4,8]`,
-`max_num_seqs=8`, `decode_query_len=3`; treat a mismatch as a finding, not a boot failure):
+Expected resolved values (derived from `vllm/config/vllm.py:2694-3080` and the grid helpers
+`decode_cudagraph_capture_grid(8)` / `prefill_cudagraph_capture_grid`; corrected 2026-12-15 — see
+the correction above; treat a mismatch as a *finding*, not a boot failure):
 
 ```
 'mode': <CompilationMode.NONE: 0>
 'cudagraph_mode': <CUDAGraphMode.FULL_DECODE_ONLY: (2, 0)>
-'cudagraph_capture_sizes': [1, 2, 3, 4, 6, 8, 12, 24]      # 3/6/12/24 = 1/2/4/8 requests x 3 rows
-'max_cudagraph_capture_size': 24
-'decode_cudagraph_capture_request_sizes': [1, 2, 4, 8]
+'decode_cudagraph_capture_request_sizes': [1, 2, 3, 4, 5, 6, 8]
 'max_decode_cudagraph_capture_requests': 8
-'prefill_cudagraph_capture_token_sizes': [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48]  # recorded, not captured under FULL_DECODE_ONLY
-Capturing CUDA graphs (FULL): ...           # main model, 4 decode graphs (q=3), possibly 2/2 then 4/4
-Capturing autoregressive speculator...      # then the MTP draft's 4 one-token graphs
+'cudagraph_capture_sizes': [1, 2, 3, 4, 5, 6, 8, 9, 12, 15, 18, 24]
+    # union of: draft one-token graph sizes (request grid [1,2,3,4,5,6,8], q=1 -> 7 graphs)
+    #           and the q=3 verify token sizes {3,6,9,12,15,18,24} (request counts 1..6,8)
+    # prefill token sizes are stripped from the recorded grid under FULL_DECODE_ONLY
+'max_cudagraph_capture_size': 24
+'prefill_cudagraph_capture_token_sizes': [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48]  # recorded only
+'use_breakable_cudagraph': False
+'Capturing CUDA graphs (FULL): ...'                # main model: 2/2 profiling then 7/7 (verify graphs)
+'Capturing autoregressive speculator...'
+'Capturing prefill CUDA graphs (FULL): 7/7'       # speculator prefill manager: target verify request grid [1,2,3,4,5,6,8]
+'Capturing decode CUDA graphs (FULL): 7/7'        # draft one-token graphs, request grid [1,2,3,4,5,6,8]
 ```
 
 | must NOT appear | meaning |
@@ -257,60 +307,69 @@ step gap and **its median is meaningless**. So for this arm:
 * **decode tok/s** = `harness_out_tok_s` (c1) and `8 × harness_out_tok_s` (c8 aggregate);
 * **tokens per step** = mean acceptance length `L` from the log;
 * **engine step time** = `L × 1000 / decode_tok_s` (ms) — comparable to the baseline 21.99 ms step
-  (L = 1) and the post-cliff-fix c8 ~60 ms step;
+  (L = 1) and the current c8 step **55.58 ms** (band 54.5–56.5);
 * **graph-or-not test**: if `L ≥ 1.5` (draft works) but `L × 1000 / decode_tok_s` is much larger
   than the baseline step × (verify-batch cost factor), the verify/step is the problem, not the
   draft head.
 
 ### 3.5 Baseline control — which number, and why
 
-**The control is the `quick_probe` calibration rows measured on this board at 00:04**
-(`results/scoreboard.csv`, label `probe-mv`, `mode=boot` then `mode=attach`, same tool, same
-host state, `bin_stale=0`). They are the current shipped config including the now-adopted
-`VLLM_GFX906_Q8_MULTIVEC=1`:
+**The control is the canonical scoreboard row `kfusion-gdn` (00:51)** — the current shipped
+config on this board with the two adopted flags, measured with the same tool in the same host
+state on the frozen binary (`_C.abi3.so` `b4fe2226cb37`, `bin_stale=0`, `env_sha=83b30def`, tree
+`41b5b24f87`):
 
-| field | control (shipped, multivec=1) | note |
+| field | control (shipped, two-flag env) | note |
 |---|---|---|
-| `step_c1_ms` | **21.972 / 22.02 ms** → ~45.5 tok/s | c1 is what the external +17…40 % claims are about; MTP must beat this |
-| `step_c8_ms` | **56.87 / 56.78 ms** → agg **140.7 / 140.9 tok/s** | quick-probe's own instruction: **c8 is a BAND 55–60 ms / agg 133–145 — do not point-compare** |
-| `prefill_4096_tok_s` | **1663 / 1671 t/s** | MTP must not move prefill; a drop indicts the draft overhead in the prefill step |
-| `ttft_512_ms` | 497.1 / 492.5 ms | sanity |
-| KV pool | `584,612` tokens | MTP lookahead slots are expected to cost ~20–24 % of this |
-| capture / allreduce | `[1,2,4,8]` / `[]` | the shipped shape; the MTP arm must print FULL-only and `[]` |
-| provenance | tree `83f4699d10`, `_C.abi3.so` `7d9d98feac9d`, `bin_stale=0` | quartermaster pins the exact pair in the GO |
+| `step_c1_ms` | **21.433 ms** → **46.66 tok/s** | c1 is the verdict cell; MTP must beat this |
+| `step_c8_ms` | **55.58 ms** → agg **143.94 tok/s**; quick-probe's **band 54.5–56.5 ms / agg ~142–147** | **c8 is a band — do not point-compare** |
+| `prefill_4096_tok_s` | **1666.5 t/s** | MTP must not move prefill; a drop indicts the draft overhead |
+| `ttft_512_ms` | 492.6 ms | sanity |
+| KV pool | `584,612` tokens | MTP lookahead slots expected to cost ~20–24 % of this |
+| capture / allreduce | `[1,2,4,8]` / `[]` | the MTP arm must print FULL-only and `[]` |
+| provenance | tree `41b5b24f87`, `_C.abi3.so` `b4fe2226cb37`, `bin_stale=0` | quartermaster pins the exact pair in the GO; baseline `_C` `b4fe2226cb37…`, `_rocm_C` `3907faadd49c…` |
+
+**The 4th (E) lever in the MTP boot does not move this control**: sched arm E measured
+"b8/chunk/prefill/c8 unchanged" and c1 is a single-stream cell (E only fixes concurrency 5–7);
+its KV cost is 584,612 → 585,499 tokens (~+0.15 %). The MTP arm's KV is compared to that range.
+
+Superseded references, kept for provenance: `notes/29` §A.1 45.63 tok/s / 21.99 ms;
+`probe-mv` row 00:04 **on the old binary `7d9d98fe…` with the one-flag env** (c1 21.97 ms,
+c8 56.87 ms, agg 140.7) — **cross-check only, not the control**; `notes/31` 59.7 ms / 134 tok/s
+(HC+MMVQ-band only). The two adopted flags moved c1 21.97 → 21.43 ms and c8 56.87 → 55.58 ms.
 
 Older numbers that are **not** used as the control:
 
 | number | why not |
 |---|---|
-| 45.63 tok/s / 21.99 ms (notes/29 §A.1) | same value, but the calibration row is fresher and same-tool; quoted only as a cross-check (21.97 vs 21.99 = 0.1 %) |
-| 128.1 ms / 58.3 tok/s at 8 streams (notes/29 §A.3) | pre-cliff-fix; would flatter any MTP c8 claim by 2.2× |
-| 59.7 ms / 134 tok/s (`notes/31`, HC+MMVQ-band fixes, no multivec) | superseded: multivec is now adopted and the calibration row measures 56.9 ms / 140.7 agg |
+| 128.1 ms / 58.3 tok/s at 8 streams (`notes/29` §A.3) | pre-cliff-fix; would flatter any MTP c8 claim by 2.2× |
+| 59.7 ms / 134 tok/s (`notes/31`, HC+MMVQ-band only) | superseded by the adopted MULTIVEC + GDN flags |
+| 45.63 tok/s / 21.99 ms (`notes/29` §A.1) | cross-check only; the current shipped row is 2.5 % faster |
 
-**c8 is a band, not a point** (quick-probe's explicit instruction), so the c8 verdict is
-"inside the 55–60 ms / 133–145 band", "below the band" or "above the band", never a point delta.
+**c8 is a band, not a point**, so the c8 verdict is "inside the 54.5–56.5 ms band", "below the
+band" or "above the band", never a point delta.
 
 Two pre-registered predictions (so the c8 cell is not misread):
 
-* **c1 is the verdict cell.** Breakeven is exact: baseline 1-row step **21.97 ms**, acceptance
+* **c1 is the verdict cell.** Breakeven is exact: baseline 1-row step **21.43 ms**, acceptance
   L ≈ 1.9 tokens/step (observed 1.86–2.17 in the withdrawn arm) → MTP wins iff the new step
-  (2 draft replays + 1 × 3-row verify replay) is **< L × 21.97 ≈ 41.7 ms**. So a win needs
+  (2 draft replays + 1 × 3-row verify replay) is **< L × 21.43 ≈ 40.7 ms**. So a win needs
   L ≥ 1.5 *and* the multi-row verify + draft replays to cost < ~1.9× a 1-row step. If
-  `L × 1000/decode_tok_s` lands at 30–42 ms that is a real +5…40 %; at ≥ 42 ms MTP is a loss at
+  `L × 1000/decode_tok_s` lands at 29–40 ms that is a real +5…40 %; at ≥ 41 ms MTP is a loss at
   depth 2.
 * **c8 is expected to lose even if c1 wins, and that is not a contradiction.** With MTP the
   c8 step verifies 8 requests × 3 = **24 rows**, far outside the 5–8-row multivec band
   (`VLLM_GFX906_Q8_MULTIVEC` covers vecs 5..8; 24 rows is past it), so the verify re-reads
-  weights; breakeven there needs the 24-row step **< 1.9 × 56.9 = 108 ms**. The note will report
-  it as "verify-batch width", not as "MTP does not work"; c8 is a serving-throughput cell, c1 is
-  what the external +17…40 % claims are about.
+  weights; breakeven there needs the 24-row step **< 1.9 × 55.58 = 105.6 ms**. The note will
+  report it as "verify-batch width", not as "MTP does not work"; c8 is a serving-throughput
+  cell, c1 is what the external +17…40 % claims are about.
 
 ### 3.6 Decision rule (fixes the verdict in advance)
 
 | observation | verdict |
 |---|---|
 | `dec_c1` tok/s **> baseline + 5 %** and `L ≥ 1.5`, FULL graphs confirmed | **MTP wins** → make the §7 config the documented production one, update `notes/09` §10 and `notes/29` |
-| the same, **and** c8 above the 55–60 ms band | **single-stream win only** — ship it for c1-dominated serving (or gate MTP by batch size); report both numbers, do not claim a throughput win. This is the expected shape (§3.5 prediction 2) |
+| the same, **and** c8 step **> 56.5 ms** (above the adopted 54.5–56.5 ms band) | **single-stream win only** — ship it for c1-dominated serving (or gate MTP by batch size); report both numbers, do not claim a throughput win. This is the expected shape (§3.5 prediction 2). Quote the old 55–60 ms band as historical context only |
 | `L ≥ 1.5` but tok/s within ±5 % | **graph/cost-limited** — MTP works, step cost eats it; report step decomposition, do not claim a win |
 | `L < 1.3` or 0 acceptance | **model-specific failure** (not a graph artifact) — record as negative with the acceptance numbers |
 | tok/s **lower** with FULL graphs + `L ≥ 1.5` | **real loss on this model/shape** — record as a negative, retract R1's optimism for TP8/QSA |
@@ -368,34 +427,126 @@ touches `env` (verified by reading `ab_l3.py:205-240` and by the recorded `plan.
 
 ## 5. Boot result (filled after the boot)
 
+**Measured 2026-12-15 02:08–02:12 on the clean boot of tree `c6dd65fa47` (engine sources `a154805d8d`,
+`_C.abi3.so` `b4fe2226cb37…`, `_rocm_C` `3907faadd49c…`, two-flag env + E split decode grid + MTP n2,
+label `mtp-retry` :8100).** Boot #1 (01:58:41) was killed at 02:01:45 because moerepack's FLA
+`chunk_h` commit landed while weights were loading; the commit was saved, HEAD reset to clean
+`c6dd65fa47`, and boot #2 ran on the clean tree. After probe+score the FLA commit was restored by
+`git cherry-pick 7b1e003872` onto the docs-advanced HEAD → **`post_boot_commit=226718843d`**
+(Python-only default-OFF FLA + note 33; `csrc` diff vs `a154805d8d` EMPTY; `.so` unchanged; docs
+commits `271017c08d`, `08d6469dd7` preserved). The note below uses the **boot-time tree
+`c6dd65fa47`** for the row's `sha`, `dirty=0`, `bin_stale=0`, `csrc_dirty_since_build=0`.
+After release the branch advanced with other agents' default-OFF commits (`9cad80af02` QSA prefill
+narrow, `319ea3b612` HC prefill operands, `6cf14c8377` GDN out_proj fp16 pin, docs `a303164a7b`);
+**none of those were present in the measured boot tree**.
+
+### 5.1 The four cells
+
+| cell | config | status | result |
+|---|---|---|---|
+| **(a) baseline** | shipped 4-lever config: two-flag env (`Q8_MULTIVEC=1;GDN_GROUPED_MMVQ=1`), `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY`; control row `kfusion-gdn` ran on the pre-E legacy grid `-cc.cudagraph_capture_sizes=[1,2,4,8]` (`pdprof` attach replicated it: c1 21.441 / c8 55.676 / agg 143.69 / prefill 1664.4); E split grid `[1,2,3,4,5,6,8]` is now the shipped spelling and changes only b3/b5/b6/b7 (c1/c8 graphs identical) | measured (`kfusion-gdn` 00:51; same binary `b4fe2226cb37`, same two-flag env) | c1 **21.433 ms / 46.66 tok/s**; c8 **55.580 ms / 143.94 agg** (band 54.5–56.5); prefill 1666.5 t/s; TTFT512 492.6; KV 584,612 (E grid: 585,499) |
+| **(b) shipped + MTP n2, FULL graphs** | (a) + E split grid `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` (no legacy grid) + `--speculative-config {"method":"mtp","num_speculative_tokens":2}`, fused MTP GGUF; tree `c6dd65fa47`, `_C` `b4fe2226cb37`, `_rocm_C` `3907faadd49c` | **measured (this boot, 02:02:33→02:13:00); quick_probe c8 cell aborted on its 200 ms ITL-stall guard → c1/c8 taken from l3 cells + log acceptance (see §5.3)** | **c1 WIN: +43.4 % vs control** (S1 66.91 tok/s vs 46.66; +46.6 % vs arm-A 45.65), tpot 15.00 ms, L 1.98 → step 29.7 ms (tpot×L; 1.39× baseline) vs breakeven 42.4 ms; S2 79.53 tok/s (+77.6 % vs arm-A 44.78), L 2.49 → step 31.4 ms (1.40× baseline); **c5/c6/c8 LOSE ≈ −55 %** (c8 agg 65.1 vs 143.94; step ≈222 vs 55.6 ms; c5 pure agg 52.6 (wall 48.85)/173 ms vs E plain 43.1 ms; c6 pure agg 57.5 (wall 52.44)/192 ms vs E plain 45.1 ms); prefill 1662–1669 t/s unchanged; KV 463,018 (−20.8 %) |
+| **(c) breakable fallback** | (b) + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + `FULL_AND_PIECEWISE` | **not run** — not needed: boot #2 log shows `mode=NONE`, `cudagraph_mode=FULL_DECODE_ONLY`, main FULL 2/2+7/7, spec prefill FULL 7/7, spec decode FULL 7/7, **zero PIECEWISE / VLLM_COMPILE / downgrade warnings**; the §2.1 downgrade did not fire and the FULL-graph hypothesis is directly tested in (b) | — |
+| **(d) depth sweep** | (b) with `num_speculative_tokens: 1` | **not run** — (b) is not a clean c1+c8 win (c5–c8 lose ~55 %, and the p2 acceptance collapse at batch ≥5 is a draft-path finding, not just depth); a second boot was not in the 15-min budget and would not rescue c8 (depth 1 still verifies 2×8=16 rows, outside the 5–8-row multivec band) | — |
+
+### 5.2 Fields
+
 | field | value |
 |---|---|
-| boot command (exact) | — |
-| log | `logs/ab/server-mtp-retry-8100.log` |
-| **provenance (GO contract)**: tree SHA + `_C.abi3.so` sha256 (and all `*.abi3.so` manifest) | — (from quartermaster's GO, must match `EXPECT_TREE_SHA` / `EXPECT_SO_SHA`; full manifest in `logs/ab/server-mtp-retry-8100.log.provenance.txt`) |
-| resolved `mode` / `cudagraph_mode` | — |
-| `decode_cudagraph_capture_request_sizes` / captured token sizes | — |
-| capture lines (`FULL`, speculator) / any PIECEWISE | — |
-| KV pool (tokens) vs shipped 584,612 | — |
-| control (same board, `quick_probe` calibration 00:04) | c1 21.972/22.02 ms (~45.5 tok/s); c8 **band** 55–60 ms / agg 133–145 (rows 56.87/56.78 ms → 140.7/140.9); prefill 1663/1671 t/s; KV 584,612; tree `83f4699d10`, bin `7d9d98feac9d` |
-| `dec_c1` `harness_out_tok_s` / effective decode tok/s / `L` / step | — |
-| `prefill_4k` tok/s | — |
-| `dec_c8` decode tok/s / step / `L` | — |
-| l3_e2e S1 `out_tok_s` / `tpot_ms` / S2 `prefill_tok_s` (comparable to 45.65 / 21.99 / 33.59 arm) | — |
-| acceptance: mean length, per-position, accepted/drafted/verified | — |
-| boot time / probe time | — |
+| boot command (exact) | `QWEN38_Q8_FILE=/home/powerfulghost/qwen38-flash-next/models/Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf`; `bash bench/server_restart.sh restart --label mtp-retry --port 8100 --gpus all --log logs/ab/server-mtp-retry-8100.log --env '<two-flag block>' --flags '--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8] --speculative-config {"method":"mtp","num_speculative_tokens":2}' --max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --ready-timeout 600`; env block = `VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`; driven by `scratch/mtp_retry_boot.sh` (preflight → acquire → provenance → boot → assert → probe → score with `EXPECT_TREE_SHA=c6dd65fa47…`, `EXPECT_SO_SHA=b4fe2226cb37…`, `EXPECT_ROCM_SHA=3907faadd49c…`, `EXPECT_MANIFEST_FILE=scratch/build_manifest_a154805d8d.txt`; exact `[drun] cmd:` in `logs/ab/server-mtp-retry-8100.log`) |
+| log | `logs/ab/server-mtp-retry-8100.log` (+ `.meta.txt`, `.provenance.txt`, `.kv.txt`); run transcript `scratch/mtp_retry_run.log`; assertion JSON `scratch/mtp_retry_assert.json`; score JSON `scratch/mtp_retry_score.json` |
+| **provenance (GO contract)**: tree SHA + `_C.abi3.so` sha256 (all `*.abi3.so`) | **boot-time `sha=c6dd65fa47…`** (meta `git_commit` == provenance `tree_sha` == `EXPECT_TREE_SHA`; engine sources `a154805d8d`, `git diff a154805d8d..c6dd65fa47 -- csrc vllm tests` EMPTY; `dirty=0`, `csrc_dirty_since_build=0`); `_C.abi3.so` **`b4fe2226cb378aaf9c7eb32d6fdcb4404d23503d8db1099fbcbedc02c310f00a`** (131,199,128 B, 00:27:57), `_rocm_C` **`3907faadd49c1e41f228a30ceb86c1214f2d502f9ba55935a75cbe68513cd589`**; all 7 `.abi3.so` matched `scratch/build_manifest_a154805d8d.txt` in `provenance`; `_C` still `b4fe2226cb37` at assert time; model 191,000,656,320 B. **`post_boot_commit=226718843d`** (FLA `chunk_h` cherry-pick, Python-only default-OFF, `csrc` empty, `.so` unchanged, note 33). No quick_probe row was written (c8 abort) → arm identity for the score is from boot meta + `_C` hash + l3 cells (never another label's trace) |
+| resolved `mode` / `cudagraph_mode` | **`CompilationMode.NONE: 0`** / **`CUDAGraphMode.FULL_DECODE_ONLY: (2, 0)`** (EngineCore 02:03:15, `v0.1.dev12521+ga154805d8`); `use_breakable_cudagraph=False`, `enable_prefix_caching=False`, TP8×PP1 |
+| `decode_cudagraph_capture_request_sizes` / captured token sizes | **`[1, 2, 3, 4, 5, 6, 8]`** (E, max requests 8); resolved `cudagraph_capture_sizes` = **`[1, 2, 3, 4, 5, 6, 8, 9, 12, 15, 18, 24]`**, `max_cudagraph_capture_size=24`; verify token sizes `{3, 6, 9, 12, 15, 18, 24}` (q=3 × req 1/2/3/4/5/6/8); draft one-token grid `[1,2,3,4,5,6,8]`; prefill recorded-only `[1,2,3,4,6,8,12,16,24,32,40,48]`; exact-grid match = yes (0 findings) |
+| capture lines (`FULL`, speculator) / any PIECEWISE | `Capturing CUDA graphs (FULL):` **2/2** (profiling sample) then **7/7** (actual verify graphs); `Capturing autoregressive speculator...`; `Capturing prefill CUDA graphs (FULL): 7/7`; `Capturing decode CUDA graphs (FULL): 7/7`; `Graph capturing finished in 7 secs, took 0.18 GiB`; **no PIECEWISE bar, no `VLLM_COMPILE`, no `FULL_AND_PIECEWISE`, no `setting cudagraph_mode=` / spec-decode warning**; `max_num_scheduled_tokens is set to 4096` present; `Using []` both `tp:0` and `ep:0` |
+| KV pool (tokens) vs shipped 584,612 | **463,018** (−20.8 %; E-grid control 585,499); `Maximum concurrency … 1.77x`; lookahead depth-2 slots cost the pool, as expected |
+| control (canonical scoreboard row `kfusion-gdn`, 00:51; `pdprof` attach 01:06 replicates it: c1 21.441 / c8 55.676 / agg 143.69 / prefill 1664.4) | c1 **21.433 ms / 46.66 tok/s**; c8 **55.580 ms / 143.94 agg**, band 54.5–56.5 ms; prefill 1666.5 t/s; TTFT512 492.6; KV 584,612; tree `41b5b24f87`, bin `b4fe2226cb37`, `bin_stale=0`, `env_sha=83b30def`. **Same binary + same two-flag env as the MTP arm**; old `probe-mv` (21.972 / 56.866 / 140.68 / 1663.4) is old-binary/one-flag **cross-check only**, not used. Resolved-config confound check: **PASS** — both sides `mode=NONE` + `FULL_DECODE_ONLY`, same binary, same two-flag env; only deltas = speculator and legacy `[1,2,4,8]`→E `[1,2,3,4,5,6,8]` capture spelling (req-1 and req-8 graphs identical, so c1/c8 directly comparable) |
+| `dec_c1` `harness_out_tok_s` / effective decode tok/s / `L` / step | quick_probe trace **not written** (c8 abort); c1 cell printed pooled-ITL `step=29.93 ms` (invalid metric; its `33.4 tok/s` is the degenerate median-ITL number — not quoted), TTFT 494.77 ms, c1-cell prefill 1034.8 t/s (512/494.8 ms). **Canonical c1 = l3 S1 (512/256, conc 1, same tool as arm-A 45.65): `out_tok_s` 66.91 tok/s**, tpot 15.00 ms, TTFT 494.1 ms; **L(S1)=1.98**; **engine step = tpot×L = 29.7 ms** (L×1000/tok_s = 29.6 ms; **1.39× baseline**); breakeven L×21.433 = **42.4 ms** (margin 1.43×); **+43.4 % vs control 46.66** (+46.6 % vs arm-A 45.65). c1's own 128-out window: L=2.23 (pos .733/.500). S2 (4096/256): **79.53 tok/s**, tpot 12.62 ms, TTFT 2454.8 ms, **L=2.49** → step **31.4 ms** (1.40× the 22.44 ms S2 baseline); +77.6 % vs arm-A S2 44.78 (prompt-dependent acceptance) |
+| `prefill_4k` tok/s | quick_probe **1661.95 t/s** (TTFT 2464.57 ms); l3 S2 **1668.55 t/s** (TTFT 2454.83 ms); control 1666.5 → **unchanged (−0.3…+0.1 %)**; S1 TTFT 494.1 vs 492.6; S2 TTFT 2454.8 vs arm-A 2454.7. MTP does not move prefill |
+| `dec_c8` decode tok/s / step / `L` | quick_probe c8 cell **aborted** (`only 18 clean ITLs after the last 200 ms stall`): every MTP c8 ITL is >200 ms, so the 200 ms stall heuristic treats each step as a prefill stall; no trace/row. **Canonical c8 replacement = l3 S1 conc=8 (512/256, no warmup): per-stream 8.14 tok/s → pure-decode aggregate 65.09 tok/s** (wall agg 58.63), tpot **123.41 ms**, TTFT 2471.6 ms; **L(c8)≈1.80** → **engine step ≈ 222 ms** (tpot×L = 222.1; 1.80×1000/8.14 = 221.2) vs control 55.58 ms (**+298 %**), agg **−54.8 %** vs 143.94; breakeven L×55.58 = **100.0 ms**. Corroborated by server-log throughput during the qp c8 cell: `Avg generation throughput 52.7/54.3 tokens/s`, L 1.80/1.77. **c5**: 10.51 tok/s/stream → pure agg 52.57 (wall agg 48.85), tpot 95.49, L 1.81 → step **~173 ms** (4.01×) vs E plain b5 43.1 ms; **c6**: 9.58 tok/s/stream → pure agg 57.51 (wall agg 52.44), tpot 104.75, L 1.83 → step **~192 ms** (4.25×) vs E plain b6 45.1 ms; c5/c6 pure agg vs E plain b5 116.0 / b6 133.0 → **−54.7 % / −56.8 %**. b3/b7 not measured (b7 would pad to b8 graph; E b7 ~55.2 ms); no MTP b3 claim |
+| l3_e2e S1 `out_tok_s` / `tpot_ms` / S2 `prefill_tok_s` (comparable to 45.65 / 21.99 / 33.59 arm) | **S1: 66.91 tok/s / 15.00 ms** (ttft 494.1); **S2: 79.53 tok/s / 12.62 ms / prefill 1668.55 t/s** (ttft 2454.8). Cross-checks vs A/arm: S1 out +46.6 % vs 45.65, S1 tpot 15.00 vs 21.99 −31.8 %; S2 out +77.6 % vs 44.78; S2 prefill −0.0 % vs 1668.7. (`S1.tpot_ms` under MTP is ms per *output token*; implied engine step = tpot×L, not tpot.) Files: `results/2026-12-14/l3/20261214T180833Z-mtp-retry-l3/metrics.json`, `…181108Z-mtp-retry-c8`, `…181144Z-mtp-retry-b5`, `…181211Z-mtp-retry-b6` |
+| acceptance: mean length, per-position, accepted/drafted/verified | 15 `SpecDecoding metrics` windows, 7,560 verified / 3,780 draft steps; **overall weighted L = 1 + Σaccepted/Σdrafts = 1.861** (accepted 3,255; drafted 7,560; avg draft acceptance 43.1 %); weighted per-position **p1 0.675 / p2 0.187**. **Per-cell L (windows decompose exactly onto cells):** c1(qp 128-out) 2.23 pos .733/.500; S1 1.98 .593/.390; S2 2.49 .825/.660; **c8 1.80 (~.66/.12); c5 1.81 (~.69/.12); c6 1.84 (~.67/.15)**. **Finding — draft quality collapses at batch ≥5, independent of verify width:** p1 0.62–0.79 / **p2 0.10–0.17** at c5/c6/c8 (avg draft 37–44 %) vs p1 0.73–0.83 / **p2 0.39–0.66** at c1 (avg draft 49–74 %); at c5–c8 the second drafted token is almost always rejected. Suspected draft-path defect at batch ≥5 (draft QSA/indexer `share_mtp_topk_indices` path or captured draft-graph row mapping); needs a greedy-text equality check at c8 to separate "wrong draft" from "correct draft, lower acceptance". **Do not attribute the c5–c8 loss to verify width alone** — both the ~4× step (24-row verify outside the 5–8-row multivec band + 2×8-row draft replays) and the p2 collapse are real |
+| boot time / probe time | lease 01:57:16 → release 02:13:00 (15 m 44 s incl. boot #1 kill/reset); clean boot #2: container 02:02:33 → EngineCore 02:03:15 → `Model loading took 20.85 GiB / 112.7 s` 02:05:17 → GDN Triton warmup 02:07:44 → capture finished 02:08:02 → ready ~02:08:07 (**~5 m 34 s**; warm page cache; MTP fused GGUF 191 GB + PLE 6.33 GiB/worker ×8 on CPU); assert 02:08:07 (<1 s); quick_probe 02:08:07→02:08:33 (c1 + prefill_4k ok, c8 aborted); l3 S1,S2 02:08:33→02:08:54 (20.7 s); extra c8/b5/b6 02:11:08→02:12:41 (35.2/26.5/29.6 s); release 02:13:00 |
+
+### 5.3 Run notes (tooling / provenance, so the numbers are reproducible)
+
+1. **quick_probe c8 abort:** the canonical probe ran on the live MTP server (`--attach --port 8100 --label mtp-retry --server-log … --scoreboard results/quick_probe/mtp_retry_scoreboard.csv`), completed `dec_c1` (29.93 ms pooled ITL, TTFT 494.77 ms) and `prefill_4k` (1661.95 t/s), then aborted `dec_c8` with `only 18 clean ITLs after the last 200 ms stall`. Cause: MTP c8 engine step is ~222 ms, so every ITL exceeds the tool's 200 ms prefill-stall marker; `pure_step_tail` discards all but the last few ITLs. No trace JSON and no scoreboard row are written on failure. **Suggested tool fix (quick-probe owner): add a `--stall-ms` / MTP-aware stall threshold, or skip the 200 ms cut when median ITL > 200 ms.** No MTP numbers were taken from another label's trace: an early score run at 02:08:54 wrongly fell back to the latest trace (pdprof control) and reported control numbers (+0.6 % c1); the score script was fixed (trace must match `label`; otherwise identity from boot meta + `.so` hash and c1/c8 from l3 cells) and re-run at 02:15 — **the §5 numbers are from the fixed run + per-cell L**.
+2. **c1/c8 replacement cells:** c1 = `l3 S1 conc=1` (`out_tok_s` = tokens/decode window, same definition as arm-A/notes-29 S1); c8 = `l3 S1 conc=8` (per-stream `out_tok_s`, pure-decode aggregate = 8×; wall aggregate 58.63 is admission-bound); c5/c6 = `l3 S1 conc=5/6`. All ran on the same live server inside the same boot; the server log's `Avg generation throughput` / `SpecDecoding` windows independently corroborate c8.
+3. **Tree race:** boot #1 was killed because FLA `chunk_h` (`vllm/.../gfx906_pin.py`) was edited at 01:59:48 / committed 02:00:01 while weights were loading; reset to clean `c6dd65fa47`, re-booted, and the commit restored after probe as `226718843d` (cherry-pick onto docs HEAD `08d6469dd7`). The measured boot therefore ran the pre-registered engine (`a154805d8d`, `csrc` unchanged, `.so` `b4fe2226cb37`) with **no Python-only FLA diff in the loaded tree**; control `kfusion-gdn` shares the same `.so` and env.
+4. **Caveat on c1 latency:** `quick_probe`'s pooled-ITL `step_c1_ms=29.93 ms` happens to sit near the real engine step (one chunk per step under MTP), but its per-stream `33.4 tok/s` is the median-ITL artifact and must not be cited; use `out_tok_s` (66.91).
+5. **No quick_probe row:** `results/quick_probe/mtp_retry_scoreboard.csv` was not created (c8 abort). The row-equivalent is: `sha=c6dd65fa47`, `binary_c=b4fe2226cb37`, `dirty=0`, `bin_stale=0`, `csrc_dirty_since_build=0`, `env=two-flag`, `flags=E split + MTP n2`, `kv_tokens=463,018`; `post_boot_commit=226718843d`.
 
 ## 6. Verdict (filled after the boot)
 
-Decision rule in §3.6.
+**Single-stream win only — §3.6 row 2. Not a throughput win; do not ship as the default config.**
 
-## 7. Production command if it wins (filled after the boot)
+The pre-registered hypothesis passes its falsifiable test on the shipped 4-lever FULL-graph config:
+MTP depth 2 flips c1 from the old "−26 %" to a **clear win** — **+43.4 % decode tok/s at c1**
+(66.91 vs 46.66 control; +46.6 % vs arm-A 45.65), tpot 15.00 vs 21.99 ms, with healthy acceptance
+**L=1.98** → engine step **29.7 ms** (tpot×L; 1.39× baseline) vs breakeven `1.98 × 21.433 = 42.4 ms`
+(margin 1.43×); on the 4096-token prompt it is **+77.6 %** (79.53 vs 44.78; L=2.49 → step 31.4 ms,
+1.40× the 22.44 ms S2 baseline). The c1 step range is **29.7–31.4 ms (1.39–1.40× baseline), L=1.98–2.49**. The graph confound is eliminated: the
+MTP arm and the `kfusion-gdn` control are on the **same binary `b4fe2226cb37`**, same two-flag
+env, both resolved **`mode=NONE` + `cudagraph_mode=FULL_DECODE_ONLY`**, with main FULL **2/2+7/7**,
+spec prefill FULL **7/7**, spec decode FULL **7/7** and zero PIECEWISE/VLLM_COMPILE/downgrade lines.
+The only config deltas are the speculator and the E split capture spelling (legacy `[1,2,4,8]` →
+`[1,2,3,4,5,6,8]`; E is code-free and c1=req-1 / c8=req-8 graphs are identical), so the sign of the
+c1 result is trustworthy. `KV` drops 584,612 → **463,018 (−20.8 %)**; prefill is unchanged
+(1662–1669 t/s); TTFT unchanged.
 
-Template (only if §6 says win):
+**But concurrency ≥5 is a large loss, from two separate effects:**
+* **Step cost (verify width + draft replays):** c5 **~173 ms** (pure agg 52.6 / wall 48.85 vs E plain
+  43.1 ms → −54.7 %), c6 **~192 ms** (pure agg 57.5 / wall 52.44 vs 45.1 ms → −56.8 %), c8 **~222 ms**
+  (pure agg 65.1 / wall 58.63 vs 143.94 → **−54.8 %**, breakeven L×55.58 = 100 ms). The c8 verify is 24 rows, far outside the 5–8-row multivec band, and
+  the two draft replays run at 8 rows each — the predicted "verify-batch width" cost.
+* **Draft quality (new finding):** per-position acceptance p2 collapses from **0.39–0.66 at c1** to
+  **0.10–0.17 at c5/c6/c8** (avg draft acceptance 49–74 % → 37–44 %), while p1 stays 0.62–0.79.
+  L falls to 1.80–1.84 at batch ≥5. This is a property of the draft, not of the verify graph;
+  a draft-path defect at batch ≥5 (indexer/`share_mtp_topk_indices` or captured draft-graph row
+  mapping) is suspected and needs a greedy-text equality check at c8 to separate "wrong draft"
+  from "correct draft, lower acceptance". **Do not describe the c5–c8 loss as cost-only.**
+
+**What this means for R1 / the external claims:** R1's single-user +17…40 % optimism is **confirmed
+and exceeded on this model at c1** (+43…+78 %), and the withdrawn −26 %/−32 % is fully explained by
+the A/B harness config confound (the mtp2 arm ran compile + `FULL_AND_PIECEWISE` + a 15-size default
+grid, not the shipped build). It **does not** transfer to concurrent serving: on the shipped config
+MTP is ~55 % slower at c5–c8, so the earlier "MTP is a negative on this model" is also wrong as a
+blanket statement — MTP is **c1-only positive** here.
+
+**Shipping guidance:** if deployed at all, gate MTP to **≤2 concurrent requests** (c1/c2 verify is
+3/6 rows, inside the 5–8-row multivec band; c2/c3/c4 are unmeasured — **c3 = 9 rows is the likely
+cliff**, so a 2-stream check is the next measurement, not a claim). Do not enable for mixed or
+throughput serving. A depth-1 sweep (cell (d)) is not justified until the c2/c3 cliff and the p2
+collapse are understood; depth 1 would still verify 16 rows at c8 and would not fix the draft
+acceptance collapse.
+
+## 7. Production command if it wins
+
+Not a general production win — **conditional single-stream / ≤2-concurrent candidate only**. If
+serving c1-dominated latency-sensitive traffic, the exact measured command is the shipped 4-lever
+config **plus** the speculator, on the fused MTP GGUF:
 
 ```
---tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,4,8] --speculative-config '{"method":"mtp","num_speculative_tokens":2}' --max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --no-enable-prefix-caching
+--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY \
+  -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8] \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
+  --max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 \
+  --max-num-batched-tokens 4096 --no-enable-prefix-caching
 ```
 
-plus the fused MTP GGUF (`Q8_0_with_mtp_layer/…`), the shipped env block, and the KV-pool caveat
-(MTP lookahead slots cost ~24 % of the KV pool — 451k vs 585k tokens at max-model-len 262144).
+with the two-flag shipped env block
+(`VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`)
+and the fused MTP GGUF
+(`Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf`, 191,000,656,320 B).
+
+**Mandatory caveats / required guards before this could be a default:**
+* **Gate concurrency ≤2 at the serving layer** (e.g. admission cap; there is no engine flag for it):
+  c5/c6/c8 lose ~55 % and the draft's second-token acceptance collapses at batch ≥5; c2/c3/c4 are
+  unmeasured, c3 (9-row verify) is the expected cliff.
+* **KV pool −20.8 %** (463,018 vs 584,612 tokens; max concurrency 1.77×) — depth-2 lookahead slots.
+* **Do not use for throughput / mixed traffic** until (i) a greedy-text equality test at c8 explains
+  the p2 collapse, (ii) the c2–c4 ladder is measured, and (iii) the quick_probe c8 stall-guard is
+  made MTP-aware (or c8 is measured via l3 S1 conc=8).
+* `VLLM_GFX906_QSA_PREFILL_NARROW` (prefill-attn WIP) and `VLLM_GFX906_FLA_CHUNK_H_TILE` (FLA
+  chunk_h, in `post_boot_commit=226718843d`) were **unset/not in the measured boot tree**; neither
+  affects these numbers.
