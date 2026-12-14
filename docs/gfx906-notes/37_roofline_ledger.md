@@ -28,7 +28,8 @@ Appendix A.5 for the folded table.
   `qwen4exp-dummy` 2-layer model, not the real 48-layer arch; real-path fills are **~15 ms =
   0.6 %** (`notes/33` §3.4/§8.4).
 * **Collectives**: **97** ARs in the graph (96 + 1 PLE AR) + 1 logits all-gather outside →
-  budget line **3.6 / 4.8 / 7.8 ms** @c1/c4/c8; `ar-fuse`'s push-8 is **pending** (L1 invalid;
+  budget line **3.6 / 4.8 / 7.8 ms** @c1/c4/c8 *(rev-4 estimate; superseded by the rev-5 trace:
+  6.07 / 7.23 / 11.51 ms, 99 nccl nodes)*; `ar-fuse`'s push-8 is **pending** (L1 invalid;
   env-ON boot is the decider, `notes/45` §7/§8).
 * **②**: `GDN_GROUPED_MMVQ=1` is the one banked kernel-fusion win (−0.54 ms @c1 / −1.29 ms @c8
   e2e; L1 predicted −0.51/−1.93); grouping is otherwise exhausted (`notes/46`: only one dense
