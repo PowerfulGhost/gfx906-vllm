@@ -1,7 +1,7 @@
 # 36 — Serving-throughput collapse at concurrency > 1: prefill admission diagnosis & experiment plan
 
-Status: **CPU-side diagnosis complete 2026-12-14 23:10**, GPU arms pending (queue #3,
-`notes/34_gpu_queue.md`). Owner: `sched-throughput`. Parent goal: the second-largest
+Status: **CPU-side diagnosis complete 2026-12-14 23:10**, GPU arms pending (ENGINE
+slot #6, `notes/queue_status.md`; boot contract + lease in `notes/34_gpu_queue.md`). Owner: `sched-throughput`. Parent goal: the second-largest
 remaining opportunity after the decode-step cost (`notes/29_e2e_matrix.md` §A.2/§A.4).
 
 Everything below was read from the fork `gfx906-vllm` @ `gfx906-opt` and the frozen
@@ -302,11 +302,19 @@ All arms use the shipped model/config except the stated delta. Boot with
 **Everything below is wrapped in two scripts so the GPU window is pure execution:**
 
 ```bash
-./bench/m36_arm.sh boot   A          # restart :8100 with arm A; prints boot witnesses
-./bench/m36_arm.sh measure A         # the fixed protocol below (~7 min), logs -> logs/m36/A/
-./bench/m36_arm.sh stop              # after the last arm
-python bench/m36_report.py           # comparison table across arms (headline columns)
+./bench/m36_arm.sh preflight         # containers / port / GPUs / lease / tree / model
+./bench/m36_arm.sh acquire 90        # infra/gpu_alloc.sh acquire 8 sched-throughput 90
+./bench/m36_arm.sh boot   A          # restart :8100 with arm A; witness + provenance
+./bench/m36_arm.sh measure A         # fixed protocol (~7 min), logs -> logs/m36/A/
+./bench/m36_arm.sh boot   E          # ... next arm (same lease, one boot per arm)
+./bench/m36_arm.sh finish            # stop container, wait rocm-smi 0 %, release lease
+python bench/m36_report.py           # comparison table + provenance + cut-rule verdict
 ```
+Queue discipline per `notes/34_gpu_queue.md` (rev 23:10): **lease first, then boot**; the
+previous agent in the ENGINE chain messages its successor directly and the successor boots
+once the board is confirmed free — no waiting for lead forwarding. This agent is ENGINE
+slot #6 in `notes/queue_status.md`; a warm boot (GGUF in page cache) is ~75–120 s, so the
+whole 5-arm slot is ~45 min including measurement, not 60–70.
 `bench/m36_arm.sh list` prints the arm table, `print <arm>` prints the exact docker
 command without booting (validated offline), `witness <arm>` re-greps boot witnesses.
 Boot witness failures (PIECEWISE stripped for B/D, no KV line, RCCL fallback) abort the
@@ -332,10 +340,20 @@ validate the parser offline):
 | B/D | NONE | FULL_AND_PIECEWISE | **True** | `[1,2,4,8,16,…,4096]` | `[1,2,3,4,5,6,8]` |
 
 Anything else (especially A resolving `prefill_cudagraph_capture_token_sizes=[1,2,4,8]`,
-which is the trap in §4) is a provenance FAIL. A clean arm-A baseline is expected to show
-`kv=584 612`, `cudagraph_memory=0.06 GiB`, `graphs FULL:2/2 + FULL:4/4`, code
-`15199cfa9ca0` (last code commit) — record whatever it actually is and require the same
-code identity in every arm.
+which is the trap in §4) is a provenance FAIL. The parser also enforces the three
+boot-contract lines from `notes/34_gpu_queue.md` — `Model loading took N GiB`,
+`Estimated ... offload` **must be absent** (zero expert offload), `GPU KV cache size` —
+and records the **binary identity** (`vllm/_C.abi3.so` + `_C_stable_libtorch.abi3.so`
+sha256/size/mtime, the thing actually loaded) alongside the tree's last code commit.
+A clean arm-A baseline on the current tree is expected to show `kv≈586 800` (reval2's
+23:00 boot on `a7bd9ce491` resolved 586,829; the 10:57 shipped boot resolved 584,612 —
+the resolved value is whatever the current tree gives, but it must be **identical across
+all arms in the slot**), `cudagraph_memory=0.06 GiB`, `graphs FULL:2/2 + FULL:4/4`; the
+shipped-config log parsed offline resolved `prefill=[1,2,4,8]`, code `15199cfa9ca0`,
+`_C.abi3.so sha256:4b3cb104…` (2026-12-13 18:30 build). Record what arm A actually
+resolves and require the same code identity + binary hash in every arm; if the tree's
+`_C.abi3.so` is older than the last code commit, say so in the arm record (the binary is
+the measured code, the tree is not).
 
 **Pre-registered cut rule (lead, 2026-12-14):** after arms **A and E**, if
 `chunk_step_ms` and the mixed-2 ITL p90/p99 are within 2 % of each other, the
@@ -347,6 +365,22 @@ lead approves). `bench/m36_report.py` evaluates and prints this verdict automati
 ties the policy axis to `moerepack`'s kernel axis), then mixed-2/mixed-1 ITL p50/p90/p99,
 TTFT ladder ratios, long-burst wall aggregate, S3 TTFT and the pure-decode guard. The
 same order is printed by `bench/m36_report.py`.
+
+**Boot budget vs the 3-boots-per-hypothesis rule** (`notes/34_gpu_queue.md`, flagged by
+`quartermaster`): the 7 arms are **two hypotheses**, not seven shots at one:
+* **H1 graph axis** — A → E → B = 3 boots exactly (`prior`: is the log showing cheaper
+  prefill/mixed steps from graph coverage, or from piecewise?). Cut rule above after A+E.
+* **H2 policy axis** — C (cap) and F (interval) = 2 boots, each a distinct pre-registered
+  mechanism on top of the same A/E reference from the same slot; no further boot per arm.
+* D (B+C) and G (C+F) are only booted if *both* parents win on the headline metrics, and
+  each is the single interaction check of its pair — i.e. never more than one extra boot
+  per hypothesis. Total worst case 7 boots, expected 5, with a stop after 2 if the graph
+  axis is null.
+
+**Expected cost in this slot** (`notes/38_cheap_validation.md`: the unit is boots; warm
+boot ~75–120 s): arm = boot (~2 min) + `measure` (~7 min) → **A/E/B/C/F ≈ 45 min**; D/G
+add ~10 min each. The T+15-minute rule is respected: a boot that has not produced its
+first mixed-2 numbers within 15 min of health is killed and reported as a failed arm.
 
 Base env from `logs/ab/server-final-8100.log.meta.txt`:
 
