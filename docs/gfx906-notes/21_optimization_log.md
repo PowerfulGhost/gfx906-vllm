@@ -192,3 +192,30 @@ escape hatch), verified with a boot that sets no pynccl env at all.
 So vLLM is now **1.21x faster than llama.cpp on pp512** and 0.76x on pp4096, but **0.28x on decode**
 (12.9 vs 46.2 t/s). Decode is ~130x above its weight roofline (~0.6 ms/token), and the two candidate
 costs are ~2000 launches/step and 96 all-reduces/step — cudagraphs (`notes/30`) is the next lever.
+
+### 09:20-09:40 — cudagraphs: TPOT 77.6 -> 55.0 ms (+41 % decode); concurrency bug found
+**Cudagraphs work now that pynccl is gone.** `cudagraph_mode=FULL_AND_PIECEWISE`, capture sizes
+[1,2,4,8,16]: warmup 37-39 s (was 1369 s with pynccl), PIECEWISE 5/5 in 36 s then 4 s, FULL 2/2 in 2 s.
+TTFT 499 ms warm (unchanged), **TPOT p50 55.0 ms, 18.2 tok/s** vs eager 77.64 ms / 12.93 tok/s. Flat
+across warmup depths. Decomposition: ~22.6 ms of launch/queue overhead removed, ~6.5 ms is the 96
+all-reduces, ~48 ms remains in replay + the eager piecewise side (QSA indexer / GDN core / PLE conv).
+
+**Concurrency bug (blocks M4/M8, found by `matrix2`):** `low_latency_gemm.py` dispatches
+`num_m <= 4` to `_hc_gemv_kernel`, which does `tl.arange(0, NUM_M)`; Triton refuses a non-power-of-2
+arange, so **decoding exactly 3 sequences raises CompilationError and kills the EngineCore**. The
+config therefore serves at most 2 concurrent sequences. Warmup windows show 4-way ~31.5 tok/s and
+8-way ~44.7 tok/s aggregate — fixing this is worth more than any kernel optimisation left.
+
+**Full baseline matrix (eager, TP8, zero offload, KV 599,249 tokens):**
+| cell | TTFT | TPOT | decode | prefill | vs llama.cpp |
+|---|---|---|---|---|---|
+| S1 512/256 | 492.9 ms | 77.6 ms | 12.93 t/s | 1039 t/s | 1.21x pp512 |
+| S2 4096/256 | 2454 ms | 81.4 ms | 12.33 t/s | 1669 t/s | 0.76x pp4096 |
+| S3 32768/256 | 20.4 s | 82.0 ms | 12.25 t/s | 1603 t/s | 0.93x pp131072 |
+| S4 131072/256 | 85.6 s | 81.8 ms | 12.27 t/s | 1531 t/s | 0.89x pp131072 |
+| P1 131072/1 | 85.6 s | — | — | 1531 t/s | — |
+| M2 2x131k | 129.3 s | 249.5 ms | 7.23 t/s | serialized prefill | — |
+| M4/M8 | crashed | — | — | — | GEMV bug above |
+
+**TPOT is depth-flat (77.6 / 81.4 / 82.0 / 81.8 ms at 512 / 4k / 32k / 128k, +5.4 % over 256x)** —
+the QSA indexer is not the long-context bottleneck; the per-token cost is context-independent.
