@@ -94,9 +94,9 @@ stdout is exactly **one** scoreboard line (all diagnostics go to stderr):
 
 ```
 quick_probe ok=1 mode=attach utc=2026-12-14T22:14:22+08:00 sha=deadbeef… sha_src=meta \
-  env_sha=… step_c1_ms=4.10 step_c8_ms=12.12 agg_c8_tok_s=660.1 prefill_4096_tok_s=1997 \
-  ttft_512_ms=257.6 kv_tokens=586829 capture=[1,2,4,8] allreduce=[] tp=8 maxlen=262144 \
-  boot_s=- probe_s=4.9
+  env_sha=… dirty=0 bin=deadbeefdead bin_stale=0 step_c1_ms=4.10 step_c8_ms=12.12 \
+  agg_c8_tok_s=660.1 prefill_4096_tok_s=1997 ttft_512_ms=257.6 kv_tokens=586829 \
+  capture=[1,2,4,8] allreduce=[] tp=8 maxlen=262144 boot_s=- probe_s=4.9
 ```
 
 > ⚠️ The line above is a **mock-engine self-test artifact** (fast fake timings, fake SHA),
@@ -110,6 +110,8 @@ The same row is appended to `results/scoreboard.csv` (header written on first ap
 |---|---|
 | `utc`, `mode`, `ok` | when, `boot`/`attach`, success |
 | `sha`, `sha_src` | serving git SHA + where it came from (`meta` = server_restart's authoritative record; `local-tree-*` = best-effort local HEAD when no server log was found) |
+| `dirty` | `0` = serving tree clean at boot; `1` = `--allow-dirty` override was used (row is NOT a committed-SHA reference); `?` = cannot determine |
+| `binary_c`, `binary_mtime`, `bin_stale` | identity of the **compiled extension** the server imports (`vllm/_C.abi3.so` short SHA-256 + mtime) and whether it is older than the last commit touching `csrc/`/`vllm/` (10 min slack). A git SHA does not identify a stale `.so`: `bin_stale=1` means the measured binary is not the measured source — rebuild before publishing a reference line (or boot on the same stale `.so` for every arm in an A/B control and say so) |
 | `env_sha`, `env_delta`, `flags_delta` | hash + full strings of the number-affecting env/argv deltas of the live server. **`env_sha` is how you catch an A/B env arm** (e.g. `VLLM_GFX906_Q8_MULTIVEC=1`): same tree+capture but different `env_sha` = not comparable. If a `--attach` server was left over from someone's arm, its row is labelled by `env_delta` |
 | `step_c1_ms` | pure decode step, concurrency 1 |
 | `step_c8_ms` | pure decode step, concurrency 8 |
@@ -128,19 +130,21 @@ line, the CSV row and the trace are all computed from the measured requests.
 
 | field | reference | source |
 |---|---|---|
-| `step_c1_ms` | **21.9 ms** (45.63 tok/s) | notes/99 §15.1 / §15.2 |
-| `step_c8_ms` | **band 57–60 ms** → `agg_c8_tok_s` 133–140 | post-cliff-fix; **60.0 ms on the shipped env, 57.1 ms with `VLLM_GFX906_Q8_MULTIVEC=1`** (not wired into the tree; an experiment arm). `--check` accepts the whole band and the `env_sha`/`env_delta` columns say which env produced the row |
-| `prefill_4096_tok_s` | **1668** | notes/99 §15.1 S2 |
-| `ttft_512_ms` | **494 ms** | notes/99 §15.1 S1 |
+| `step_c1_ms` | **21.433 ms** ±10 % | **`kfusion-gdn` reference row** (scoreboard 2026-12-15T00:51, shipped env + both adopted flags) |
+| `step_c8_ms` | **band 54.5–56.5 ms** → `agg_c8_tok_s` 141.6–146.8 | **55.580 ms / 143.94 t/s on the canonical `kfusion-gdn` env.** History, all now OUTSIDE the band by design: 56.7–56.9 ms with MULTIVEC only, 60.0 ms pre-MULTIVEC (arm2). Old configs are reproduced with `--no-gdn` / `--no-multivec` and compared **without** `--check`; `env_sha`/`env_delta` say which env produced every row |
+| `prefill_4096_tok_s` | **1666.5** ±10 % | `kfusion-gdn` reference row |
+| `ttft_512_ms` | **492.6 ms** ±10 % | `kfusion-gdn` reference row |
 | `kv_tokens` | ~584–587 k (config-dependent; record, don't assert) | notes/99 §15 / observed 586,829 |
-| `capture` | `[1,2,4,8]` | shipped config notes/29 B.2 (b) |
+| `capture` | `[1,2,4,8]` (legacy grid) **or** `split:dec[1,2,4,8]/pre4096` (split knobs) | shipped config notes/29 B.2 (b) uses the legacy `-cc.cudagraph_capture_sizes`; the **recommended** spelling is the split pair `-cc.decode_cudagraph_capture_request_sizes` + `-cc.max_prefill_cudagraph_capture_tokens` (legacy also sets the *prefill* grid — a trap). A config that sets both spellings is `INVALID` (vLLM raises `ValueError`) and fails strict provenance. `default` = parseable argv with no explicit grid (platform default) |
 | `allreduce` | `[]` | must be empty (PyNccl off); anything else is the 10-tok/s foot-gun |
 
 `--check` compares the five numbers to the table (points: `--tol`, default 10 %; c8: the
-57–60 ms band) and exits 5 on mismatch. Use it for **calibration / no-op changes**; do not
-use it to judge an intentional optimisation (improvements trip it too). A c8 value outside
-57–60 ms with the multivec arm's `env_delta` is not drift — it is a different config, and
-the row says so.
+54.5–56.5 ms band) and exits 5 on mismatch. Use it for **calibration / no-op changes**; do
+not use it to judge an intentional optimisation (improvements trip it too). The canonical
+env now carries **both** adopted flags (`VLLM_GFX906_Q8_MULTIVEC=1` +
+`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, label `probe-gdn`); a row at ~60 ms or 56.7–56.9 ms is
+a deliberately reduced baseline (`--no-multivec`, `--no-gdn`) and its `env_delta` says so —
+`--check` failing there is correct, not a regression.
 
 ### Reading the scoreboard
 * `step_c1_ms` **up** → single-stream decode regressed (kernels, all-reduce, graph replay).
@@ -160,13 +164,20 @@ cd /home/powerfulghost/dsh_inference_optimize
 export no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1
 
 # 0) CPU-only readiness gate (seconds, no GPU): plumbing + measurement-path self-test
-python3 bench/quick_probe.py --self-test          # must end: self-test PASS (47/47)
+python3 bench/quick_probe.py --self-test          # must end: self-test PASS (80/80)
 python3 bench/l3_e2e.py --self-test               # must end: self-test PASS (16/16)
 
-# 1) ONE boot of the shipped TP8 config (notes/29 B.2 (b)) + probe, ~2–4 min
-#    Requires the board; refuses without MATRIX_GPU_WINDOW=1 or with a foreign container.
+# 1) ONE boot of the shipped TP8 config (notes/29 B.2 (b)) + probe, ~4–5 min
+#    Preconditions: board handed over, no page-cache drop, serving tree CLEAN:
+git -C ${VLLM_GGUF_TREE:-gfx906-vllm} status --porcelain   # must print nothing
+bash infra/gpu_alloc.sh acquire 8 quick-probe 45           # lease per notes/06 §board
 MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py
 # -> appends the first line to results/scoreboard.csv; leaves the server UP on :8100
+#    (a dirty serving tree makes the boot refuse with exit 6 and one ERROR line:
+#     a SHA does not identify uncommitted code; --allow-dirty overrides and marks
+#     the row dirty=1, never for a reference line)
+#    release the lease when you stop the server, or state its id in the handoff if
+#    you leave the server up for the next engine owner
 
 # 2) the iteration loop: attach to the SAME live server, ~40 s, no boot
 MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100
@@ -195,12 +206,20 @@ docker ps; rocm-smi --showuse --showmemuse
 ```
 
 Notes:
-* boot mode passes the **shipped config** from notes/29 Appendix B (b) explicitly:
-  `MATRIX_ENV` + `--tensor-parallel-size 8` + cudagraph block
+* boot mode passes the **shipped config** explicitly: `MATRIX_ENV` +
+  `VLLM_GFX906_Q8_MULTIVEC=1` (adopted 2026-12-14 from reval2 arm3: c8 60.0 → 57.1 ms,
+  M8 pure step 63.0 → 59.7 ms, c1 bit-identical, TTFT/wall unchanged) +
+  `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (adopted 2026-12-15 from kfusion: c1 21.97 → 21.43 ms,
+  c8 56.9 → 55.58 ms, agg 140.7 → 143.94 t/s, prefill/TTFT unchanged) +
+  `--tensor-parallel-size 8` + cudagraph block
   `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]`
-  + `--max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096`
-  (`--eager` switches to control (a)). The server is left running on purpose — it is the
-  input to the next 40 s iteration.
+  + `--max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096`.
+  `--no-gdn` / `--no-multivec` boot the pre-GDN / pre-MULTIVEC baselines (one-boot
+  escape hatches; the row's `env_delta`/`env_sha`/label marks them). `--eager` switches to
+  the notes/29 control (a). The server is left running on purpose — it is the input to the
+  next 40 s iteration. Default server label is `probe-gdn` (both flags), `probe-mv`
+  (`--no-gdn`) or `probe` (both escapes); override with `--label` so rows stay
+  distinguishable in the CSV.
 * attach mode auto-detects the server log by port from `logs/ab/*.log.meta.txt`; pass
   `--server-log <path>` if the server was launched some other way (otherwise the SHA can
   only be a local-tree guess and provenance is degraded).
@@ -251,7 +270,7 @@ Full matrix checklist (unchanged): smoke gate → S1–S4 → M2/M4/M8/P1 → re
 | 3 | boot failure (container/startup/readiness timeout; last log lines printed) |
 | 4 | measurement failure (cell pending/partial, too few clean ITLs, missing provenance) |
 | 5 | `--check` outside tolerance (regression vs notes/29+99 refs) |
-| 6 | board refusal (no `MATRIX_GPU_WINDOW=1` / foreign GPU container running) |
+| 6 | board refusal (no `MATRIX_GPU_WINDOW=1` / foreign GPU container running / serving tree dirty) |
 
 Failures are printed as one `quick_probe ok=0 mode=… ERROR=…` line (details on stderr) and
 are **not** appended to the scoreboard as OK rows.
@@ -265,32 +284,49 @@ are **not** appended to the scoreboard as OK rows.
 2. One engine at a time. `quick_probe.py` boot mode `docker ps`-checks and refuses; never
    work around that check.
 3. Never drop page cache; the GGUF must stay hot (~75 s boot vs ~250 s).
-4. After finishing: stop your server (`server_restart.sh stop`), verify GPUs at 0 %, then
-   message the coordinator that the board is free (notes/34 §交接协议).
+4. **The serving tree must be clean and committed, and the compiled `.so` must be
+   fresh relative to the source**, before a canonical boot (`bin_stale=0`; the tool
+   records the `.so` hash/mtime and warns, because a SHA alone cannot identify a stale
+   binary). If an A/B deliberately controls on an old `.so`, every arm's row must show
+   the same `binary_c`.
+   (`git -C ${VLLM_GGUF_TREE:-gfx906-vllm} status --porcelain` empty). `quick_probe.py`
+   refuses a dirty boot (exit 6) because SHA-only provenance would mislabel the code;
+   `--allow-dirty` exists for debugging and marks the row `dirty=1`.
+5. After finishing: stop your server (`server_restart.sh stop`), release the GPU lease,
+   verify GPUs at 0 %, then message the coordinator that the board is free
+   (notes/34 §交接协议). If you leave the server up for the next owner, say so and keep
+   the lease/engine ownership explicit in the handoff.
 
 ---
 
 ## 10. Status / first calibration (pending)
 
 2026-12-14 ~22:20: tooling done and gated **without an engine**:
-* `python3 bench/quick_probe.py --self-test` → **PASS (47/47)** — mock SSE engine exercises
+* `python3 bench/quick_probe.py --self-test` → **PASS (80/80)** — mock SSE engine exercises
   the c1/c8/prefill cells, ITL/step extraction, line + CSV + trace production, CSV header
   and append, SHA/KV/capture/`Using []` provenance propagation, dead-server non-zero exit,
-  board refusal/dry-run, the c8 57–60 ms band detector, env-delta provenance, and proves
-  the real `results/scoreboard.csv` is untouched;
+  board refusal/dry-run, the c8 54.5–56.5 ms band detector, env-delta provenance, all cudagraph
+  capture spellings (legacy grid, split decode/prefill knobs, `-cc={…}` JSON shorthand,
+  legacy+split mix = INVALID), the clean/dirty serving-tree preflight and the
+  stale-binary detector (temp git repo + fake `.so`), and proves the real
+  `results/scoreboard.csv` is untouched;
 * attach-mode provenance parser validated against the **live shipped-config log** of the
   reval2 matrix server (`logs/ab/server-reval2-8100.log`): SHA `a7bd9ce49…`,
   `kv_tokens=586829`, `capture=[1,2,4,8]`, `allreduce=[]`, `tp=8/pp=1`, eager=0.
 
-**TODO (needs the board):** boot the shipped config once, run
-`MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py`, then
-`--attach --check` — the first real line must land near the §4 references
-(step_c1 ≈ 21.9 ms, step_c8 in the 57–60 ms band → agg 133–140 t/s, prefill_4096 ≈
-1668 t/s, ttft_512 ≈ 494 ms). Any deviation outside those windows, or any provenance drift
-(`sha`/`env_sha`/`capture`/`kv_tokens`), is a regression/config report to the coordinator
-before anyone trusts a scoreboard row. If the board hands over an **already-running**
-server, `--attach --port 8100` is the correct (seconds-long) action and `env_delta` labels
-whose config the row measured.
+**Calibrated 2026-12-15:** the first real rows were taken on the adopted MULTIVEC=1 env
+(step_c1 21.97/22.02, step_c8 56.87/56.78, agg 140.7/140.9, prefill 1663/1671,
+ttft 497/493; `--check` PASS, rep spread ≤1.3 %). After the GDN adoption the canonical
+reference is scoreboard row 4, label **`kfusion-gdn`** (env = both flags):
+step_c1 **21.433**, step_c8 **55.58** (agg **143.94**), prefill **1666.5**, ttft **492.6**,
+KV 584,612, capture `[1,2,4,8]`, `Using []`, SHA `41b5b24f87`, `env_sha=83b30def`,
+`bin=b4fe2226cb37 bin_stale=0`. Future iterations default to this env and `--check`
+against these windows; reproduce the older MU/T/MULTIVEC-only baselines with `--no-gdn`
+`--no-multivec` and no `--check`. Any deviation outside the windows, or provenance drift
+(`sha`/`env_sha`/`capture`/`kv_tokens`/`binary_c`), is a regression/config report to the
+coordinator before anyone trusts a scoreboard row. If the board hands over an
+**already-running** server, `--attach --port 8100` is the correct (seconds-long) action and
+`env_delta` labels whose config the row measured.
 
 ## 8. 证据等级规则（retro-1 复盘后新增）
 

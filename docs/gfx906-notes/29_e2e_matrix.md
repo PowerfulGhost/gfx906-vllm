@@ -1042,3 +1042,25 @@ cat results/<date>/l3-ab/<tag>/verdict.json                      # per-arm sampl
   fixed (§7), but when reading older runs take the SHA from `logs/ab/server-*.log.meta.txt`.
 * **One engine at a time, `docker rm -f` before every boot**, and check `rocm-smi` back to
   0 % before the next boot.
+
+---
+
+## Annex B update — 2026-12-15 00:53 (quartermaster): canonical shipped env gained TWO flags
+
+The shipped TP8 recipe now carries **both** of the below in `MATRIX_ENV` / `env_delta` (in addition to the
+existing block `VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400`):
+
+- `VLLM_GFX906_Q8_MULTIVEC=1` — adopted from reval2 arm 3 (c8 60.0 → 57.1 ms on the old `.so`; c1 bit-identical; numerics pass).
+- `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` — adopted from kernel-fusion's grouped GDN in-proj kernel (the first e2e win of the 00:00 phase).
+
+**New reference row** (`results/scoreboard.csv` row 5, label `kfusion-gdn`, boot 00:51:00, build `a154805d8d`,
+`_C.abi3.so` sha256 `b4fe2226cb37…`, `env_sha=83b30def`, KV 584,612, capture `[1,2,4,8]`, AR `[]`):
+**step_c1 21.433 ms · step_c8 55.580 ms · agg_c8 143.94 t/s · prefill_4096 1666.5 t/s · TTFT@512 492.6 ms**.
+(Previous reference `probe-mv`, row 2: 21.972 / 56.866 / 140.68 / 1663.4 / 497.1 on the old `.so` `7d9d98fe…`.)
+Rows measured before 00:27 used `_C.abi3.so` `7d9d98fe…`; rows from 00:51 use `b4fe2226…` (record `binary_c`/`bin_stale`).
+
+**Runner default follows this annex (2026-12-15 01:00, `quick-probe`):** `bench/quick_probe.py` boot mode now defaults to this
+two-flag canonical env (label `probe-gdn`; `--no-gdn` / `--no-multivec` reproduce the older baselines) and `--check` is pinned to
+the `kfusion-gdn` windows (c1 21.433 ms ±10 %, c8 **band 54.5–56.5 ms**, agg 141.6–146.8 t/s, prefill_4096 1666.5 ±10 %,
+TTFT@512 492.6 ±10 %). Command: `MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py` (one boot) then
+`--attach --port 8100` (~16 s). Full protocol/cost table: `notes/38_cheap_validation.md`.

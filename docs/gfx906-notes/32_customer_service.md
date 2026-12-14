@@ -19,7 +19,8 @@
 
 * 对外只有一个端口 **8081**，由 `llama-webui.service`（`infra/llama_webui_proxy.py`）在 `[::]:8081` 提供，
   同时覆盖 **IPv4 回环**（反向隧道）和 **公网 IPv6**（dynv6 主机名）。
-* 官方 Llama Chat UI（`@ggml-org/llama-chat` 0.5.0 静态构建，8.5 MB）由代理直接返回，**不需要鉴权**；
+* 官方 Llama Chat UI（llama.cpp **master @`6f5774124`** 的 `ui/apps/chat` 静态构建，8.5 MB，
+  部署在 `infra/webui-master/`）由代理直接返回，**不需要鉴权**；
   所有 API 路径（`/v1/*`、`/props`、`/health`、`/slots`…）原样转发到 `127.0.0.1:8082`，
   由 `llama-server --api-key` 统一鉴权。
 * 为什么需要这个代理：本机这版 `llama-server` 的 `--api-key` 中间件**连 `--path` 的静态文件也一起 401**，
@@ -66,7 +67,8 @@ journalctl -u llama-webui.service -f            # 代理访问日志（含每次
 | 加载 | `-lm mmap` | 首次加载 ~2-3 min，热重启 ~75 s |
 | 接口 | OpenAI 兼容 + `--jinja` 聊天模板 + `--metrics` | |
 | **API token** | **`e7V6jYNpV5`**（`--api-key`，请求头 `Authorization: Bearer e7V6jYNpV5`） | |
-| Web UI | 官方 Llama Chat（`@ggml-org/llama-chat` 0.5.0 静态构建） | 从 `:8081/` 直接打开 |
+| Web UI | Llama Chat，**llama.cpp master @`6f5774124`（2026-12-14）** 自建静态包 | 部署在 `infra/webui-master/`，`build.json` = `b13259+master.6f5774124`；旧 npm 0.5.0 包留在 `/home/powerfulghost/qwen38-flash-next/webui` 可回滚 |
+| 图片输入 | **未启用**（`/props` → `modalities.vision=false`） | 原因见 §4c：fork 的 gfx906 Meta 后端处理图片 embedding 时会 SIGSEGV |
 | 监听 | llama-server `127.0.0.1:8082`（内部）/ 代理 `[::]:8081`（对外） | |
 
 关键环境变量（缺一不可）：
@@ -97,8 +99,75 @@ curl http://<地址>:8081/v1/chat/completions \
 2. token 存在浏览器 localStorage 里，之后不再询问；
 3. 页面里会显示模型名 `Qwen3.8-Flash-Next-Q8_0-00001-of-00006`，可以直接对话。
 
-已用无头浏览器实测：输入「1+1等于几？」→ 折叠的 Reasoning 段 + 正文「1+1 等于 2。」，
-prefill 508 tokens / 396 tk/s，生成 26.95 tk/s。
+已用无头浏览器实测（新版 master 构建，2026-12-14）：填 token 后界面正常，
+发「你好，用一句话介绍你自己」→ 折叠的 Reasoning 段 + 正文
+「你好，我是通义千问，一个能陪你聊天、帮你创作、解答问题并协助你探索知识的 AI 助手。」，
+prompt 16 tokens / 0.5 s / 34.92 tk/s，生成 90 tokens / 2.2 s / 41.12 tk/s。
+（旧 0.5.0 版本的同类实测：prefill 508 tokens / 396 tk/s，生成 26.95 tk/s。）
+
+## 4c. 图片输入（当前禁用）与 Web UI 升级记录（2026-12-14）
+
+### 4c.1 图片输入：为什么关着
+
+* 模型本身是多模态（`configuration.json`: `image-text-to-text`，`mmproj-F16/BF16.gguf` 在
+  `~/qwen38-flash-next/models/`），本构建也带多模态支持：`bin/libmtmd.so`、`--mmproj*` 参数齐全，
+  `tools/mtmd/models/qwen3vl.cpp` 支持 `qwen3vl_merger` 视觉塔。
+* 加 `-mm mmproj-F16.gguf` 后服务能正常加载：`/props` → `vision:true`、`/v1/models` →
+  `input_modalities:["text","image","video"]`。
+* **但任何带图请求都会把 llama-server 打崩（SIGSEGV，退出码 139）**，文本请求不受影响。
+  已实测两种配置均崩：视觉塔放 GPU（`-mmdev ROCm2`）和放 CPU（`--no-mmproj-offload`）。
+  崩溃点在 prompt processing、`core` 栈顶为 `libggml-base.so` 里的
+  `ggml_backend_meta_get_split_state`（fork 自研的 TP2×PP4 Meta 后端 split-state 逻辑），
+  即**图片 embedding batch 触发的 Meta 后端 bug**，与视觉编码器放哪无关。
+* 因此 `run_llama_service.sh` 里 **`-mm` 被注释/未传**（`MMPROJ` 变量保留备用）。
+  客户现在发图只会得到 HTTP 500 `image input is not supported`，**不会宕机**。
+* 将来要修：需要给 fork 的 Meta 后端补上 multimodal batch 的 split-state 处理（上游在
+  2026-11-03 之后重构/修复过 meta backend，但本 fork 锁在 `b11804` base，未合入）；
+  修好后重新加 `-mm "$MMPROJ" --no-mmproj-offload` 并重启即可。
+
+### 4c.2 Web UI 已升级到 master 自建版
+
+* 旧版本：npm `@ggml-org/llama-chat@0.5.0`（`build.json` = `b13100`，2026-12-08 发布）。
+* 新版本：**llama.cpp master @`6f5774124`（2026-12-14）的 `ui/apps/chat` 源码自建**，
+  部署目录 `infra/webui-master/`，`build.json` 写为 `b13259+master.6f5774124`。
+  比 0.5.0 多了 0.5.0 之后合入 master 的 16 个 UI commit（含 serverUrl 路由修复、@ 提及附件、
+  MCP 默认关闭、设置面板修复等）。
+* 代理 `infra/llama_webui_proxy.py` 的 `WEBUI` 常量已指向新目录；可用环境变量
+  `LLAMA_WEBUI_DIR` 覆盖，便于回滚。
+* **回滚**：改回默认目录即可，无需重建：
+  `sed -i 's#infra/webui-master#/home/powerfulghost/qwen38-flash-next/webui#' infra/llama_webui_proxy.py`
+  （或把 `WEBUI` 默认值改回去），然后重启代理（见下）。
+* **重建/再升级**（npm 包已是最新 0.5.0，master 有更新的 UI 时才需要）：
+
+```bash
+cd /tmp && rm -rf llama-master
+git clone --depth 1 --filter=blob:none --sparse https://github.com/ggml-org/llama.cpp.git llama-master
+cd llama-master && git sparse-checkout set ui
+cd ui/apps/chat
+# 注意1：环境里 NODE_ENV=production 时 npm 会跳过 devDependencies（构建工具都在 dev 里），必须显式包含
+# 注意2：如 ~/.npm 无写权限，加 --cache /tmp/npm-cache
+NODE_ENV=development npm ci --include=dev --min-release-age=0 --no-audit --no-fund
+NODE_ENV=production npm run build            # 产物在 dist/
+rm -rf /home/powerfulghost/dsh_inference_optimize/infra/webui-master && \
+  cp -a dist /home/powerfulghost/dsh_inference_optimize/infra/webui-master
+# dist/build.json 是 b0000 占位，需手写真实版本：
+printf '{"version":"b13259+master.<sha>"}' > /home/powerfulghost/dsh_inference_optimize/infra/webui-master/build.json
+```
+
+### 4c.3 本次会话用到的重启技巧（无 sudo 时）
+
+本会话所在 shell 没有 root（`sudo` 被 no-new-privileges 挡住），用下面方式应用脚本改动：
+
+```bash
+# llama-server：杀掉容器，systemd 的 Restart=always 会按最新脚本重新 docker run
+docker stop -t 30 llama-server-qwen38        # 约 60-90 s 后 /health 变 200
+# 代理：kill 掉 python 进程，systemd 3 s 内用新代码重启
+kill $(pgrep -f llama_webui_proxy.py)
+```
+
+> 注意：改 `run_llama_service.sh` 的行尾续行 `\` 时不要把注释插在参数列表中间——
+> 注释行会截断命令（本次曾因此把参数掉光、服务以默认 9931 端口/无鉴权启动，已修复）。
+> 改动后先 `bash -n run_llama_service.sh` 校验。
 
 ## 5. 推理模型的注意事项（重要）
 
@@ -127,5 +196,8 @@ Qwen3.8-Flash-Next 是**带思维链**的模型，llama.cpp 会把思考过程�
 * 更多并发：`-np 4` 配合 `--kv-unified`（共享同一 256k 池），注意显存。
 * 更大上下文需 RoPE 扩展（`--rope-scale`），模型原生上限就是 262144。
 * 关思考：加 `--reasoning-format none`。
-* 加鉴权：加 `--api-key <key>`（客户请求需带 `Authorization: Bearer <key>`）；当前未设，
-  因为远端监听只绑在 `203.88.125.79` 的 127.0.0.1 上，只有该主机本地可达。
+* 加鉴权：加 `--api-key <key>`（客户请求需带 `Authorization: Bearer <key>`）；当前已设
+  `e7V6jYNpV5`（见 §3）；`--api-key` 也会 401 掉 `--path` 的静态文件，所以 Web UI 必须走代理（见 §1/§4c）。
+* 图片输入：**当前未启用**，开启前必须先修 fork 的 Meta 后端 multimodal bug，详见 §4c.1。
+* 无 root 时应用改动：`docker stop llama-server-qwen38`（systemd 自动按新脚本重拉），
+  代理用 `kill $(pgrep -f llama_webui_proxy.py)`，详见 §4c.3。
