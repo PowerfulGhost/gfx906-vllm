@@ -1614,6 +1614,19 @@ Every boot in that window is c8-output-invalid. The timing rows survive as **dev
 measurements** (the arithmetic ran; the outputs were wrong), but they are **not admissible as
 coherent baselines or c8 deltas**, and c8 decode-quality numbers are void.
 
+> **Timeline correction (retro-2 audit, 07:00; `notes/40_retro_2.md` §4).** Exact timestamps:
+> `f81b1bc04b` was committed **00:19:49** (not 00:10); build#2 `b4fe2226` came from
+> `a154805d8d` (00:21:04) and was installed **00:27:57**; **the first boot on it was
+> `kfusion-gdn` at 00:46:45** — there was no boot between 00:27 and 00:46 — so the
+> corrupt-boot window is **00:46–03:11**. "Every boot from 00:27" above should read "every
+> boot from 00:46 (`kfusion-gdn`)", and `kfusion-gdn` plus the two failed `arfuse-push`
+> boots belong in the void list. The corruption data was on disk at **02:27:22** (`hc-mmq`
+> batch-8 numerics) and **02:35:11** (`gdn-outproj` c8 PPL 72.97 / degenerate text); the
+> gate-verdict batch ran **02:59:52**; **02:44** is the `qsa-maxm` ready time, not the
+> detection time. `tp8hc`'s S2/P1 ran before its gate (06:06:08–06:08:44 vs 06:08:55) →
+> those two cells are `GREEN(post)` only; the attach rows of both round-4 boots are
+> gate-first-clean. Full list in `notes/40_retro_2.md` §4.
+
 **What it invalidates (all build#2-era rows):**
 * `kfusion-gdn` c8 55.58 / agg 143.94, `pdprof` c8, sched A/E b5–b8 and the E-grid ladder
   (b5 43.1 / b6 45.1 / b7 53.7 / b8 55.7), the old `mtp-retry` c5–c8 and p2-acceptance collapse
