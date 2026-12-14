@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -1570,6 +1571,23 @@ def qsa_select_paged_tokens(
     return out
 
 
+def _qsa_prefill_narrow_tile(
+    base_programs: int, group_size: int, block_m: int
+) -> tuple[int, int] | None:
+    """gfx906 prefill narrow tile (block_n, num_warps), or None to keep the profile.
+
+    The generic 64-column single-split fp16 dot spills on gfx906; the gs=8/12
+    rules in ``qsa_sparse_paged_attention`` do not cover the TP8 (group_size=3,
+    4-row tile) and TP4 (group_size=6, 8-row tile) head groups.  Narrow tiles
+    remove the spills, and one/two warps for the 4/8-row tile avoid an
+    under-filled dot.  Decode-sized grids (base_programs <= 512) keep their
+    existing profiles.
+    """
+    if base_programs <= 512 or group_size in (8, 12):
+        return None
+    return 16, 1 if block_m <= 4 else 2
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1741,6 +1759,20 @@ def qsa_sparse_paged_attention(
             target_splits = 4
         else:
             target_splits = 1
+    gfx906_prefill_narrow_ilp = False
+    if (
+        on_gfx906()
+        and q.dtype == torch.float16
+        and not is_fp8
+        and not is_int8
+        and not is_int4
+        and head_dim == 256
+        and os.getenv("VLLM_GFX906_QSA_PREFILL_NARROW", "0") == "1"
+    ):
+        narrow_tile = _qsa_prefill_narrow_tile(base_programs, group_size, block_m)
+        if narrow_tile is not None:
+            block_n, partial_warps = narrow_tile
+            gfx906_prefill_narrow_ilp = True
     gfx906_int4_small_decode = (
         on_gfx906()
         and is_int4
@@ -1848,6 +1880,10 @@ def qsa_sparse_paged_attention(
         # grids resolve the cache addresses inside the attention kernel.
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
     if gfx906_int4_small_decode:
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+    if gfx906_prefill_narrow_ilp:
+        # The narrow gfx906 prefill tile is waitcnt-bound without it
+        # (L1: 14.5 -> 11.9 ms/layer at the 4096-token TP8 prefill shape).
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
 
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
