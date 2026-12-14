@@ -1179,6 +1179,7 @@ a clean run.**
 | `qsa-maxm` (two-flag + `SMALL_M_GEMV_MAX_M=8`; `[1..8]`) | build#2 | clean | **[3.41, 91.0, 3.23, 2.58, 9.72, 4.27, 2.27, 1.22]** | degenerate |
 | **`iso-legacy`** (two-flag only, **legacy `[1,2,4,8]`**, no extra flags — isolation boot) | build#2 | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[4.03, 32.94, 2.54, 6.54, 3.60, 11.33, 2.77, 1.67]** | degenerate (`0/24-0-1-1-25…client-cep-client…`, `Any 1. Any 1. Potly:…`) |
 | **`iso-fix`** (two-flag + `[1..8]`, tree `95bee55420` = first fix) | build#2 + fix | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[3.20, 90.62, 2.66, 3.09, 1.23, 11.68, 4.20, 2.52]** | degenerate, same strings as `iso-legacy` (`cep cepcep bread…`, `Any 1eckeckes…`, `0/vlllex-v-v-v…`) |
+| **`iso-nogdn`** (MULTIVEC only, **no `GDN_GROUPED_MMVQ`**; `[1..8]`, tree `f2e1290cac`) | build#2 | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[3.20, 90.62, 2.66, 3.09, 11.68, 4.20, 2.52, 1.23]** — *same values as `iso-fix`, permuted* | degenerate, same strings |
 
 * **What the evidence pins down.** `iso-legacy` (two-flag only, **legacy `[1,2,4,8]` grid**, no
   extra flags, build#2) **still corrupts batch-8 output** — the capture grid is exonerated; the
@@ -1196,13 +1197,18 @@ a clean run.**
   **batch-8 is still corrupt** ([3.20, 90.62, 2.66, 3.09, 1.23, 11.68, 4.20, 2.52], same
   degenerate strings). So the two paths `95bee55420` touched are **not** the (sole) cause. The
   `95bee55420` change stays in the tree as a safe restriction, but it is not the fix.
-* **Remaining suspects (bisect B/C/D running at report cut):** (a) the **tiny-row multivec guard /
-  multivec dispatch* in build#2's `gguf_kernel.cu` (`row >= 128` reroutes the 6-row `b`/`a`
-  launches to the generic 8×-restream arm at M=5–8); (b) another rows-5–8 default-on path in
-  build#2 (e.g. a grouped call outside the GDN in-proj); (c) `Q8_MULTIVEC` on the build#2
-  kernel. Bisect order proposed: **B = no `GDN_GROUPED_MMVQ`**, **C = no `Q8_MULTIVEC`**,
-  **D = both off** — each boot sends `batch8_ppl`/coherence first. (Note `qsa-indexer`'s
-  `78ebd34cc4` M=8 small-M GEMV is default-OFF and not in the corrupt boots' ancestry.)
+* **What is exonerated now:** the `[1..8]` grid (`iso-legacy`), the grouped-op output split and
+  the grouped GDN path (`iso-fix`), and `GDN_GROUPED_MMVQ` itself (`iso-nogdn`: still corrupt;
+  its batch8 list is the *same values permuted* as `iso-fix`, i.e. deterministic and
+  env-independent). The common remainder of the corrupt boots is **build#2 `.so` +
+  `Q8_MULTIVEC=1`** (the old `.so` + MULTIVEC control A is clean).
+* **Remaining suspects (bisect C/D running at report cut):** (a) the **tiny-row multivec guard /
+  multivec dispatch** in build#2's `gguf_kernel.cu` (`row >= 128` reroutes the 6-row `b`/`a`
+  launches to the generic 8×-restream arm at M=5–8; the old `.so` has no guard and is clean);
+  (b) another rows-5–8 default-on path in the build#2 binary. Bisect order: **C = no
+  `Q8_MULTIVEC`**, **D = both off**; each boot sends `batch8_ppl`/coherence first. (Note
+  `qsa-indexer`'s `78ebd34cc4` M=8 small-M GEMV is default-OFF and not in the corrupt boots'
+  ancestry.)
 * **Consequence:** the GDN-grouped c8 timing win is withdrawn (c1 M=1 win stands); c8 falls back
   to the guard-only separate path (≈56.2–56.4 ms) until the grouped output layout is re-verified
   end-to-end; `kfusion-gdn`'s c8 timing stands but its c8 outputs were never gated and are void.
