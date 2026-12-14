@@ -409,3 +409,97 @@ harness.
 hc-opt's env flags forced OFF (`VLLM_QWEN4EXP_HC_Q8=0`, `VLLM_QWEN4EXP_HC_MIX_ROWS8=0`,
 `VLLM_QWEN4EXP_HC_FINAL_NATIVE=0`) so the two changes stay independent. Success = the cut rule in
 §6.5.
+
+---
+
+## 9. L1 result (measured) — **NO-GO**
+
+Run `results/kernel/wide8-2335/l1_q8_0.csv` (standalone harness on one leased MI50, GPU2,
+`DEV=2`, M=8, `--reps 7`, medians; no engine boot; hc-opt env OFF). Arms: `T_MMVQ` (shipped
+generic at M=8 = the 8× re-stream), `C_MULTIVEC8` (the in-tree default-off arm), `C_WIDE8` /
+`C_WIDE8R2` (the committed §3.1 kernel, 2 words/lane, 4 and 2 rows/wave), `C_WIDE8V4` (same
+design with 2 lanes per 32-value block / 4 words per lane — 3 passes instead of 5),
+`F_GEMV` (llama.cpp-fork repacked reference).
+
+### 9.1 Kernel GB/s (weight bytes read once / time)
+
+| shape (N×K) | T_MMVQ | C_MULTIVEC8 | **C_WIDE8** | C_WIDE8R2 | **C_WIDE8V4** | F_GEMV |
+|---|---:|---:|---:|---:|---:|---:|
+| lm_head 248320×2560 | 79.6 | 180.7 | **250.2** | 218.5 | **323.6** | 200.8 |
+| attn_qkv 10240×2560 | 80.5 | 170.2 | 209.1 | 202.3 | 282.4 | 192.3 |
+| attn_gate 6144×2560 | 80.0 | 164.6 | 177.1 | 187.2 | 239.7 | 180.8 |
+| ssm_out 2560×6144 | 80.9 | 219.4 | 217.7 | 148.1 | 336.1 | 255.4 |
+| shexp_up 640×2560 | 68.4 | 124.3 | 71.1 | 95.4 | 93.8 | 137.9 |
+| shexp_down 2560×640 | 50.0 | 78.9 | 103.6 | 90.2 | 124.5 | 84.0 |
+| tp8_gdn_qkv 1280×2560 | 75.5 | 138.9 | 107.2 | 133.2 | 137.1 | 151.2 |
+| tp8_768 768×2560 | 70.9 | 130.9 | 84.3 | 110.7 | 110.1 | 146.4 |
+| tp8_ple 12800×2560 | 80.1 | 170.6 | 213.2 | 210.2 | 288.0 | 192.2 |
+
+Numerics: all `C_WIDE8*` arms `maxrel ≤ 4.9e-4` against the harness's scalar `ref_gemv_q8_0`
+(family bound 2e-3, the other Q8 arms sit at 4.8e-4) — **the kernel is correct; the design is
+just not faster**.
+
+### 9.2 The number that matters: byte-weighted TP8 dense cost at c8
+
+Weighting each arm's measured GB/s by the real per-rank shard mix (654 MB/token/rank: 36×
+in_proj_qkv 1280×2560, 84× 768×2560, 12× 1536×2560, 24× 256×2560, 48× shexp_up 640×2560, 48×
+shexp_down 2560×640, lm_head 31040×2560, PLE 12800×2560):
+
+| arm | TP8 dense cost, ms | vs shipped |
+|---|---:|---:|
+| shipped `T_MMVQ` (8× re-stream) | **9.38** | — |
+| `C_MULTIVEC8` (in tree, default off) | **5.07** | −4.31 |
+| `C_WIDE8` (committed design) | 6.17 | −3.21 |
+| `C_WIDE8R2` | 5.28 | −4.10 |
+| **`C_WIDE8V4`** (best wide) | **4.78** | **−4.60** |
+| `F_GEMV` (repacked fork reference) | 4.60 | −4.78 |
+
+So the best wide variant is **0.3 ms better than the multivec arm already in the tree**, and the
+fork's repacked kernel — a different weight layout — is only 0.2 ms ahead of it. After the ~0.6×
+L2-masking factor measured e2e for multivec (`b8capmv` −2.6 ms for a 4.3 ms L1-model saving,
+§1.2), the e2e difference between `C_WIDE8V4` and `Q8_MULTIVEC=1` is **≤0.5 ms** — below the
+2 ms land threshold and below probe noise. **The committed `C_WIDE8` is actually worse than the
+existing multivec arm on the e2e-relevant mix (6.17 vs 5.07 ms).**
+
+### 9.3 Why the 450–550 GB/s prediction missed
+
+1. **Occupancy, not bandwidth, is the wall on the real shard mix.** 82 % of the dense bytes are
+   in N ≤ 1536 shards. With `ROWS=4` those launch `N/4 = 192–384` waves — under the ~480
+   (60 CU × 8 waves) needed to fill the card — so every kernel, including the fork's, sits at
+   84–151 GB/s there. That is the same regime that makes `row_tile<4>` look like 504 GB/s at
+   N=248320 but the real shards cannot reach it. The 450–550 GB/s anchor (row_tile<4> at M=4 on
+   lm_head) was a *large-N* number and does not transfer to 768–1536-row shards.
+2. **The 4-word/lane geometry (V4) beats the 2-word/lane geometry of the committed kernel**
+   (3 passes vs 5, half the loop/reduce iterations): lm_head 324 vs 250 GB/s. The design section
+   chose 2 words/lane for perfect 5-pass balance and register headroom; measurement says the
+   pass count matters more.
+3. **Activation L2 amplification (2.1×) was not the binding constraint** — the predicted risk did
+   not materialise; halving it (LDS staging, §3.2) would not move the small-shard regime either.
+
+### 9.4 Verdict and what is left of lever ① (dense)
+
+* **Do not enable `VLLM_GFX906_Q8_MULTIVEC_WIDE` and do not spend an e2e boot on it.** The
+  committed kernel is a correct, default-OFF negative result; the useful by-product is the
+  `C_WIDE8*` L1 arms and the measured shard-mix table above.
+* **Lever ①'s dense ceiling is ~4.6–5.1 ms at c8, not 0.96 ms** (0.739 GB at 769 GB/s): the
+  measured read-once floor over the real shard mix is 4.6 ms (fork) / 4.8 ms (V4) / 5.1 ms
+  (multivec), because the small shards are launch/occupancy-bound. The shipped 8× stream costs
+  9.4 ms, so the *entire* dense weight-sharing lever is worth ≤4.7 ms e2e, and the multivec arm
+  already in the tree captures most of it (2.6 ms measured e2e, 4.3 ms L1-model). A perfect wide
+  kernel adds ≤0.5 ms on top.
+* **The remaining dense time is a kernel-count problem, not a weight-sharing problem**: 9.4 ms
+  shipped / 4.8 ms read-once, split over ~216 launches of 768–1536-row shards whose per-call time
+  is 10–25 µs. That is lever ④ (fusion / fewer launches), not ①. Reaching `step_c8 < 40 ms`
+  therefore needs ④ (+ HC ②), exactly as §5 says.
+* Consequence for the ledger: the `330–437 tok/s` row in `37` §7 cannot be reached by lever ①;
+  the corrected lever-① dense contribution is **≤4.7 ms e2e (≤0.5 ms beyond `Q8_MULTIVEC=1`)**.
+  HC (`hc-opt`: 2.606 → 0.692 GB/step, ~5 ms) and the per-token kernel count remain the levers.
+
+### 9.5 Artifacts
+
+* Run: `results/kernel/wide8-2335/l1_q8_0.csv` + `.log` (GPU2, M=8, one shape pass, 2 min).
+* Harness arms added: `cand::wide_q8_0<ROWS,NVEC>` (`C_WIDE8`, `C_WIDE8R2`), `cand::wide4_q8_0`
+  (`C_WIDE8V4`) in `kernels/gfx906_q8/bench/cand_q8.cuh`; TP8 shard shapes added to the shape
+  table (`tp8_gdn_qkv`, `tp8_768`, `tp8_lm_head`, `tp8_ple`).
+* Wrapper/report: `scratch/wide8_l1.sh`, `scratch/wide8_report.py`.
+* Tree: commit `d45376ad02` (kernel + dispatch + this note), default OFF; no e2e boot was run.
