@@ -184,6 +184,21 @@ print(f"  HC fp16, 2x4-row chunks: 11.837 ms (byte roof {ms(B['hc']*2):.2f} ms, 
 print("  hc-opt final (notes/42): down 1.98x; chain -0.10 ms M=4 / -1.91 ms c8 -> below gate, default-OFF")
 print("  fills: real path ~15 ms = 0.6 % prefill (notes/33 §3.4/§8.4); /tmp/p8d '220 fills' trace retracted")
 
+# ---- prefill: P4 measured ledger (profile-decode; notes/33 §9) + levers ------------------
+PREFILL = {'expert_moe': (630, 25.8), 'rocblas_fp16': (610, 25.0), 'qsa_attn': (313, 12.8),
+           'q8_dense': (313, 12.8), 'allreduce_honest': (222, 9.1), 'gdn_chunked': (213, 8.7),
+           'hc_elementwise': (94, 3.8), 'fill_elem_conv_ple': (49, 2.0)}
+print("\nprefill P4 trace (honest device 2444 ms; unprofiled TTFT control 2452.8 ms):")
+for k, (m_, sh) in PREFILL.items():
+    print(f"  {k:18s}{m_:5.0f} ms {sh:5.1f} %")
+print("  QSA sparse splitk 295.8 ms = 12.1 %; 19.34 GFLOP/rank/layer useful (25.8 all-pairs)")
+print("    = 0.78 TF useful / 1.08 TF padded per GPU = 3-4 % of 26.4 TF fp16 (prefill-attn)")
+print("  levers: HC down+inject call form -147 ms, QSA 2x -148, GDN chunked -190, dense repack +88")
+proj = 2453 - (147 + 148 + 190 + 88)
+print(f"  -> {proj} ms = {4096/(proj/1e3):.0f} t/s (~llama.cpp 2190); MoE bandwidth <=+14 % on top")
+print("  GDN out_proj fix (notes/47 draft): -3.4..-3.5 ms c1/c8 "
+      f"-> c1 ~18.0 ms ({1/0.0180:.1f} t/s), c8 ~52.1 ms ({8/0.0521:.1f} t/s aggregate)")
+
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
     'experts': 48 * 10 * (2 * 160 * 2560 + 2560 * 160) * Q8,

@@ -413,7 +413,7 @@ busy_union 2782.2 ms; span 3109.0 ms; profiled TTFT 3114.3 ms.
 |---:|---|---:|---:|---:|---:|---|---|
 | 1 | **expert MoE** | 630.1 | 630 | **25.8 %** | 674 | `moe_q8_0<true>` 48x7.30=350.3; `moe_q8_0<false>` 48x3.65=175.2; `moe_weighted_sum` 21.6; `silu_and_mul_quantize` 18.3; `quantize_q8_1` 56.6 (shared with dense); align/topk 6.5 | w1+w2 45-48 % of 769 GB/s byte roof; L1 601 ms |
 | 2 | **rocblas fp16 GEMMs** | 610.0 | 610 | **25.0 %** | 337 | **HC down+inject 354.7 (97x3.66) + HC up 145.1 (96x1.51) = 499.8 (20.4 %)**; router 46.3 (48x0.96); GDN out_proj (fp16) 40.8 (48x0.85); shared-expert fp16 23.1 (48x0.48) | HC down 7.7 TF vs L1 13.3 TF; HC up 17.8 TF (67 % roof); router 11.1 TF |
-| 3 | **QSA attention** | 312.7 | 313 | **12.8 %** | 98 | **`_qsa_sparse_paged_gqa_splitk` 12x24.65 = 295.8**; `_qsa_mqa_paged_rows` 12x1.03=12.4; indexer/prepare ~4.5 | ~0.5-1 TF/GPU (~1-2 % of peak) — **worst efficiency; single biggest kernel in prefill** |
+| 3 | **QSA attention** | 312.7 | 313 | **12.8 %** | 98 | **`_qsa_sparse_paged_gqa_splitk` 12x24.65 = 295.8**; `_qsa_mqa_paged_rows` 12x1.03=12.4; indexer/prepare ~4.5 | **0.78 TF useful / 1.08 TF padded per GPU (19.34 GFLOP/layer useful, 25.8 all-pairs) = 3-4 % of fp16 peak; issue efficiency ~17 % — spill+latency bound** (prefill-attn: 256 VGPR + 968 B spill + 32 KB LDS -> 4 wavefronts/CU; 2124 instr/warp-tile, 272 spill reloads). **2nd worst efficiency; single biggest kernel in prefill** |
 | 4 | **Q8 dense MMQ (gguf)** | 313.1 | 313 | **12.8 %** | 292 | `mul_mat_q8_0<false>` 217x1.30=283.1; `<true>` 72x0.41=29.7 | ~12.6 TF avg = 73-84 % of the measured 15-17 TF MMQ -> near own roof |
 | 5 | **all-reduce** | 560.6 | **222** | **9.1 %** | 99 | `ncclDevKernel_Generic_4`; 21 MB payload per AR x 96 | ~6-8 GB/s ring; structural (TP8, 2/layer); skew-corrected |
 | 6 | **GDN chunked** | 213.2 | 213 | **8.7 %** | 312 | `chunk_gated_delta_rule_fwd_kernel_h` 36x4.14=149.0; `recompute_w_u` 36x0.78=28.2; `chunk_fwd_kernel_o` 36x0.49=17.5; `merge_16x16` 5.2; `kkt` 4.6; `scalar_sigmoid_mul` 6.3 | ~0.4 TF/GPU (~1 % peak) — 2nd worst |
@@ -434,7 +434,7 @@ elementwise 3.8 % + fills/elementwise/conv/ple ~2.4 %**.
 
 | target | measured | own roof | ratio | headroom |
 |---|---:|---|---:|---|
-| **QSA sparse attention splitk** | 295.8 ms / 12 = 24.65 ms/layer | ~12.9 GFLOP/layer => 0.52 TF vs 26.4 fp16 / 51.8 dot4 | **~1-2 %** | up to ~280 ms |
+| **QSA sparse attention splitk** | 295.8 ms / 12 = 24.65 ms/layer | 19.34 GFLOP/rank/layer useful (25.8 all-pairs) => 0.78 / 1.08 TF vs 26.4 fp16 | **~3-4 %** (issue efficiency ~17 %) | up to ~250 ms; prefill-attn: 256 VGPR + 968 B scratch spill + 32 KB LDS, 272 spill reloads/warp-tile; `block_n=16` narrow-tile rule only covers group_size 8/12, TP8 group_size=3 falls through to bn=64/2 warps |
 | **GDN chunked (chunk_h 149 + recompute 28 + fwd_o 17.5)** | 194 ms / 36 = 5.4 ms/layer | ~83 GFLOP/rank total => ~0.4 TF | **~1 %** | up to ~190 ms |
 | **HC down+inject call-form gap** | 3.66 ms/mix x96 = 354.7 | L1 same FLOPs 2.12 ms/mix (13.3 TF, 50 % of fp16 roof) => 203 ms | **57 %** | **~147 ms (6.0 % prefill) for a GEMM call/layout fix, no new kernel** |
 | MoE expert w1/w2 | 525.5 ms (48+48) | 45-48 % of byte roof | ~47 % | up to ~+14 % prefill (two-phase loader) |
@@ -461,8 +461,15 @@ elementwise 3.8 % + fills/elementwise/conv/ple ~2.4 %**.
    N=336) and 1.51 = up (K=320, N=10240). That makes the L1 gap 1.73x on
    down+inject, not 2.6x on up.)
 2. **QSA sparse attention is the largest kernel in prefill** (295.8 ms, 12.8 %,
-   24.65 ms per QSA layer, ~1-2 % of peak). It needs an L1 probe of the exact
-   op/shape and a kernel redesign, not a dispatch tweak.
+   24.65 ms per QSA layer, 0.78 TF useful / 1.08 TF padded = 3-4 % of peak).
+   prefill-attn's diagnosis: 256 VGPR + 968 B spill + 32 KB LDS -> 4
+   wavefronts/CU; 2124 static instr/warp-tile (512 v_dot2, 272 spill reloads,
+   305 s_waitcnt); 430M wave-instr/layer = 4.2 ms at 100 % issue vs 24.65 ms ->
+   ~17 % issue efficiency, spill+latency bound. Per-rank shapes: q
+   [4096,3,256], kv 1 head replicated 4x, no split-K at prefill (grid dims
+   rows=4096, kv_heads=1, splits=1); `block_n=16` narrow-tile rule covers
+   group_size 8/12 only, so TP8 group_size=3 falls through to block_n=64/2
+   warps. Fix is in prefill-attn's hands (owner); not a dispatch tweak.
 3. **GDN chunked** (213 ms, 8.7 %) is the second efficiency hole (chunk_h
    4.14 ms/layer at ~0.4 TF).
 4. **All-reduce is 9.1 % honestly** (222 ms, 96 x 21 MB); the 20.1 % raw figure
@@ -472,3 +479,73 @@ elementwise 3.8 % + fills/elementwise/conv/ple ~2.4 %**.
    canonical load pipeline (~+14 % prefill ceiling, not attempted).
 6. **Not levers**: fills 0.8 %, router 1.9 % (prefill), PLE 0.9 %, HC elementwise
    3.8 % (at 60 % of roof).
+
+## 10. GDN chunked diagnosis (213 ms = 8.7 % of prefill; launched with 24 CTAs of 128 threads)
+
+### 10.1 What the engine actually launches (from the P4 trace args)
+
+Shapes at TP8 (from checkpoint metadata + trace grids): GDN `attn_qkv` out
+10240 = q 2048 + k 2048 + v 6144 at TP1, TP-sharded to q 256 (Hg=2 key heads),
+k 256 (Hg=2), v 768 (H=6 value heads), head dim K=V=128, BT=64, 36 GDN layers,
+T=4096 -> NT=64 chunks. The trace's kernel `grid`/`block` args (rank0, P4):
+
+| kernel | calls | grid | block | CTAs | ms/call | total ms |
+|---|---:|---|---|---:|---:|---:|
+| `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` | 36 | **(4, 6, 1)** | (128,1,1) | **24** | 3.76-4.14 | **149.0** |
+| `recompute_w_u_fwd_kernel` | 36 | (64, 6, 1) | (256,1,1) | 384 | 0.49-1.04 | 28.2 |
+| `chunk_fwd_kernel_o` | 36 | (4, 64, 6) | (128,1,1) | 1536 | 0.46-0.52 | 17.5 |
+| `merge_16x16_to_64x64_inverse` | 36 | (64, 6, 1) | (128,1,1) | 384 | 0.12-0.17 | 5.2 |
+| `chunk_scaled_dot_kkt_fwd` | 36 | (64, 6, 1) | (128,1,1) | 384 | 0.10-0.16 | 4.6 |
+| `chunk_local_cumsum_scalar` | 36 | (64, 6, 1) | (64,1,1) | 384 | ~0.00 | 0.3 |
+| `scalar_sigmoid_mul_kernel` | 48 | (4096, 10, 1) | (256,1,1) | 40960 | 0.13 | 6.3 |
+
+The h-kernel grid is `(cdiv(V, BV), N*H)` with the autotuner's chosen **BV=32,
+num_warps=2, num_stages=2** (block 128 = 2 ROCm warps; the tuner only searches
+BV in {32,64}, num_warps in {2,4}, num_stages 2-4, with stages=2 forced on
+gfx906 by `_prune_chunk_delta_h_configs`). With 6 value heads at TP8 that is
+**4 x 6 = 24 CTAs on a 60-CU GPU = 40 % of the CUs, one wave**, and each CTA
+walks the **64 chunks serially** (`for i_t in range(NT)` in the kernel; the
+state recurrence h_i = a_i h_{i-1} + k_i^T (u_i - w_i h_{i-1}) is sequential in
+chunk index by construction).
+
+### 10.2 The arithmetic
+
+Per (value-head, V-tile) per chunk, the h-kernel does:
+* `v_new = u - w @ h` : [64,128] x [128,BV] = 2*64*128*BV FLOP
+* `h += k^T @ v_new`  : [128,64] x [64,BV] = 2*128*64*BV FLOP
+so per layer: `NT * H * 2 * (2*BT*K*V) = 64 * 6 * 2 * 2*64*128*128 =
+1.61 GFLOP` -> x36 = **58 GFLOP/rank** for the h kernel alone. Whole chunk
+chain (kkt + solve + recompute_w_u + h + o) ~**3.6 GFLOP/layer** -> ~130 GFLOP
+rank per prefill. At the 26.4-TFLOPS fp16 peak that is **4.9 ms**; the trace
+measures **213 ms** -> **~0.6 TFLOPS = 2.3 % of peak** for the chain, and the
+h kernel alone is 1.61 GFLOP / 4.14 ms = **0.39 TFLOPS = 1.5 % of peak**.
+Per CTA: 67 MFLOP in 4.1 ms = **16 GFLOPS = 4 % of one CU's 440 GFLOPS**.
+
+So the h-kernel is ~25x off the fp16 roof and runs with 36 of 60 CUs idle.
+Two candidate mechanisms, which the L1 probe separates:
+1. **Serial latency (not parallelisable by CTA count)**: 24 CTAs already fit in
+   one wave; wall = per-CTA time = 64 sequential chunk steps x ~65 us per step.
+   Then BV=16 (48 CTAs) / BV=8 (96 CTAs) would not reduce wall time (each CTA
+   still walks 64 chunks), and H=24/48 would scale linearly with work; the only
+   recovery is a different algorithm (two-pass chunk scan) or hiding behind
+   other work.
+2. **Per-CTA throughput / geometry**: if per-chunk cost scales with BV and the
+   tl.dot shapes are too small to use the matrix cores well, then BV=16 halves
+   per-CTA work at 2x the CTAs -> wall halves; or more warps per CTA help.
+   Recovery = config change (BV/warps) -> cheap.
+
+Head-count scaling (H=12/24/48 at fixed BV=32 -> grid 48/96/192) separates
+"per-CTA serial latency" from "occupancy": if time(H) grows sub-linearly in H
+(e.g. H=24 = 4x work takes ~2x time because 96 CTAs = 1.6 waves), the serial
+loop dominates; if time is ~constant from H=6 to H=12, the 24-CTA one-wave
+regime is latency-bound.
+
+### 10.3 What the probe measures (kernels/gfx906_moe/gdn_prefill_probe.py)
+
+At exact TP8 shapes (T=4096, H=6, Hg=2, K=V=128, BT=64), 1 GPU, no engine:
+`chain_H6` = full `chunk_gated_delta_rule_fwd`; `h_H6_bv{32,16,8,64}w{2,4}` =
+the h kernel under forced configs; `h_H{6,12,24,48}` = head-count scaling at
+BV=32, w=2. Outputs: ms/layer, TFLOPS, % roof, CTAs/waves, x36 extrapolation vs
+the trace's 149.0 / 213.2 ms. Wrapper `run_gdn_probe.sh` (1 GPU, lease,
+`TRITON_LIBHIP_PATH` set like the engine launcher). Results appended below
+when run (see s10.4).
