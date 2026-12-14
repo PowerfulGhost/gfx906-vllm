@@ -332,21 +332,34 @@ the real GGUF shards and answers "do we recover the checkpoint weights?":
   ⇒ the Q8 lever has **no additional quantisation loss**; the W/A arithmetic difference is bounded
   by one fp16 rounding the model already pays.
 
-The full-file variant (`scratch/hc_q8_exactness_full.py`) walks **every** `hc_*` / `output_hc_*`
-tensor in all six shards (590 tensors, 639.6 M weights) and reports the same two counters; result
-is appended here when the scan completes. The sampled result already covers every HC entry point
-(two-stage down/inject/up × 7 layers across the depth + the final mixer) and the tensor with the
-largest weights (`output_hc_up`), where code errors would show up first.
+The full-file variant (`scratch/hc_q8_exactness_full.py`) then walked **every HC projection
+tensor in all six shards — 290 tensors, 639,631,360 weights, 19,988,480 Q8_0 blocks (100 % of the
+HC projection mass, incl. every layer)** — with the same result:
 
-Still to do at L0 (CPU):
-1. **Chain simulation** in numpy against an fp32 "gold" mix: emulate (a) the shipped kernel's
-   documented rounding points (fp16 intermediate round-trips, fp16 half2-FMA chain in U) and
-   (b) the Q8 kernels (fp32 scale × exact integer products). Report max/mean relative error of each
-   vs gold on the real weights (M=1,2,4,8) — expected: Q8 ≤ shipped. This is the documented
-   divergence bound; the weight-level difference is already exactly 0.
-2. Compounding: feed the per-mix error through a 48-layer synthetic residual stack with the real
-   HC weights and random block outputs; verify the relative divergence does not grow superlinearly
-   (HC is a residual *mix*, not a stack of nonlinearities, and every block input is RMS-normalised).
+    code_mismatch = 0, scale_mismatch = 0, max_abs(requant - checkpoint) = 0.0, bad_tensors = []
+
+So on this checkpoint the repack is **exactly** the checkpoint weights: no second quantisation,
+no weight-level quality delta. What remains is purely the accumulation-order difference of the
+up-projection (below), which the L0b chain simulation bounds.
+
+**Chain-level bound (L0b, `scratch/hc_q8_l0b.py`).** Emulating the *actual arithmetic* of both
+kernels (fp16 intermediate round-trips, fp32 down accumulation, per-lane fp16 half2-FMA chains in
+the shipped up-projection, fp32 integer-scaled dots in the Q8 one) on real checkpoint weights from
+layers 0/24/47 + the final mixer, with random fp16 activations, against a float64 reference:
+
+| tokens | shipped vs f64 gold (block_input) | **Q8 vs f64 gold** | Q8 vs shipped |
+|---:|---:|---:|---:|
+| 1 | 4.82e-4 | **4.21e-4** | 3.67e-4 |
+| 4 | 7.02e-4 | **5.84e-4** | 4.10e-4 |
+| injection (m=1 / m=4) | 7.60e-4 / 6.67e-4 | **7.30e-4 / 3.69e-4** | 7.56e-4 / 4.86e-4 |
+
+So the Q8 chain is **closer to the unrounded reference than the shipped fp16 chain in every case**,
+and the shipped-vs-Q8 divergence (the thing PPL would see) is **≤ 4.1e-4 relative** on the
+weight-dependent outputs at M=1..4. Compounding is not extrapolated from a synthetic layer stack
+(a random block can be made chaotic and is not evidence); the relevant facts are that the
+weight-independent residual `materialized` is unchanged, the injection (the scale on the block
+output) is a bounded sigmoid, and the divergence enters only through `block_input` at the level
+above. The real answer is the measured PPL b1/b8 (§7.4), which the plan still runs.
 
 ### 7.2 L1 — kernel timing (needs the board, ~5 min after the build)
 
