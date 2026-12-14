@@ -733,14 +733,18 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 > on the pre-build#2 control (A), with degenerate texts, while prompt PPL, teacher-forced NLL and
 > batch-1 PPL are exactly on baseline. **Root cause (confirmed 02:52): build#2's default-on
 > `try_grouped_gguf_linear_mmvq` rows-5–8 output-split bug** — grid- and flag-independent; the
-> `[1..8]` grid, MULTIVEC, GDN_GROUPED and the prefill levers are **exonerated**. The fix is a
-> Python-only `gguf.py`/`gdn_linear_attn.py` patch `95bee55420` (`.so` unchanged) that reverts the
-> matrix-major output split and restricts the grouped GDN in-proj launch to **M=1**; an `iso-fix`
-> verification boot (~03:00) re-runs batch-8 PPL/coherence. **Consequence for the adopted row:
-> the grouped path's c8 timing win (−0.4…−0.9 ms) is withdrawn pending the new gate; c1 keeps the
-> −0.54 ms M=1 win; the `kfusion-gdn` c8 timing (55.58 ms) stands but its c8 decode outputs were
-> never gated and are void (iso-legacy reproduces corruption on that config).** If iso-fix is
-> clean, the final matrix re-runs on the fixed tree. **The levers and timings in
+> `[1..8]` grid, MULTIVEC, GDN_GROUPED and the prefill levers are **exonerated**. A first fix,
+> `95bee55420` (Python-only: revert the grouped-op matrix-major output split, restrict the grouped
+> GDN in-proj launch to **M=1**), was **tested by the `iso-fix` boot and did NOT fix it** — batch-8
+> PPL is still 1.2–90.6 with the same degenerate strings. The grouped-output-split hypothesis is
+> therefore **rejected as the (sole) cause**; the remaining suspects are another rows-5–8
+> default-on path in build#2 — the tiny-row multivec guard / multivec dispatch in build#2's
+> `gguf_kernel.cu`, or a second grouped path — and the bisect boots **B (no `GDN_GROUPED_MMVQ`),
+> C (no `Q8_MULTIVEC`), D (both off)** are running at report cut. **Consequence for the adopted
+> row: the grouped path's c8 timing win (−0.4…−0.9 ms) is withdrawn pending the gate; c1 keeps
+> the −0.54 ms M=1 win; the `kfusion-gdn` c8 timing (55.58 ms) stands but its c8 decode outputs
+> were never gated and are void (iso-legacy reproduces corruption on that config).** A clean
+> bisect boot + re-run are needed before the final matrix. **The levers and timings in
 > §17–§18 are measured and stand as timings (c1/prefill timing trustworthy; c8 step timing is
 > device time but its outputs are invalid), while every c8 decode output/NLL/coherence number of
 > a build#2 row is void.** `<<FINAL_HOLD_STATUS>>` This block supersedes any "adopted/final"
@@ -1174,20 +1178,34 @@ a clean run.**
 | `hc-mmq` (two-flag + MMQ=64 + HC + QSA + FLA; `[1..8]`) | build#2 | prompt 1.2187, batch1 1.1898 — clean | **[2.86, 92.0, 6.23, 3.34, 8.29, 3.25, 1.15, 3.73]** | degenerate |
 | `qsa-maxm` (two-flag + `SMALL_M_GEMV_MAX_M=8`; `[1..8]`) | build#2 | clean | **[3.41, 91.0, 3.23, 2.58, 9.72, 4.27, 2.27, 1.22]** | degenerate |
 | **`iso-legacy`** (two-flag only, **legacy `[1,2,4,8]`**, no extra flags — isolation boot) | build#2 | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[4.03, 32.94, 2.54, 6.54, 3.60, 11.33, 2.77, 1.67]** | degenerate (`0/24-0-1-1-25…client-cep-client…`, `Any 1. Any 1. Potly:…`) |
+| **`iso-fix`** (two-flag + `[1..8]`, tree `95bee55420` = first fix) | build#2 + fix | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[3.20, 90.62, 2.66, 3.09, 1.23, 11.68, 4.20, 2.52]** | degenerate, same strings as `iso-legacy` (`cep cepcep bread…`, `Any 1eckeckes…`, `0/vlllex-v-v-v…`) |
 
-* **Root cause (confirmed 02:52; mechanism in `notes/46` §8): build#2's default-on
-  `try_grouped_gguf_linear_mmvq` rows-5–8 output-layout bug** — commit `f81b1bc04b` assumed the
-  grouped Q8_0 launch wrote **matrix-major** output segments and split it with
-  `flat[off:off+vecs*size].view(vecs,size)`; in the engine path that split scrambles the four GDN
-  in-projections at rows 5–8. The kernel arithmetic itself is fine (isolated 1-GPU check:
-  grouped vs separate bit-identical at M=8, `6.6e-4`) — **the defect is only in the Python
-  view/split applied to the op output in the model path**, which is why the isolated L1 gate
-  missed it. `iso-legacy` keeps the legacy grid and only the two adopted flags, and **still
-  corrupts batch-8 output** — the grid is exonerated; the pre-build#2 control is clean; per-flag
-  wins are excluded. **Fix `95bee55420`:** revert the special-case split, restrict the grouped
-  GDN call to `num_tokens == 1` (verified bit-identical); c1 keeps −0.54 ms, c8 falls back to
-  the guard-only separate path (≈56.2–56.4 ms; the grouped c8 −0.4…−0.9 ms is not claimed until
-  the gate passes).
+* **What the evidence pins down.** `iso-legacy` (two-flag only, **legacy `[1,2,4,8]` grid**, no
+  extra flags, build#2) **still corrupts batch-8 output** — the capture grid is exonerated; the
+  pre-build#2 control (`7d9d98fe`) is clean; per-flag wins are excluded (not on all corrupt
+  boots); prompt/batch-1 are exact baseline on every corrupt boot. The corruption is therefore
+  **build#2-specific and rows-5–8-decode-specific**; the only binary change since the last clean
+  numerics (23:33) is `_C.abi3.so` `b4fe2226cb37` (build `a154805d8d`, csrc change `f81b1bc04b`:
+  grouped Q8_0 GDN in-proj + tiny-row multivec guard).
+* **Hypothesis 1 (grouped-op output split) — TESTED AND REJECTED.** `notes/46` §8 attributed the
+  corruption to commit `f81b1bc04b`'s matrix-major output split in
+  `try_grouped_gguf_linear_mmvq` (`flat[off:off+vecs*size].view(vecs,size)`), on the reasoning
+  that the isolated 1-GPU grouped-vs-separate check was bit-identical (M=8, `6.6e-4`) and only
+  the Python view/split in the model path could scramble rows 5–8. **Fix `95bee55420`** (revert
+  the split; restrict the grouped GDN call to `num_tokens == 1`) was booted as `iso-fix` — and
+  **batch-8 is still corrupt** ([3.20, 90.62, 2.66, 3.09, 1.23, 11.68, 4.20, 2.52], same
+  degenerate strings). So the two paths `95bee55420` touched are **not** the (sole) cause. The
+  `95bee55420` change stays in the tree as a safe restriction, but it is not the fix.
+* **Remaining suspects (bisect B/C/D running at report cut):** (a) the **tiny-row multivec guard /
+  multivec dispatch* in build#2's `gguf_kernel.cu` (`row >= 128` reroutes the 6-row `b`/`a`
+  launches to the generic 8×-restream arm at M=5–8); (b) another rows-5–8 default-on path in
+  build#2 (e.g. a grouped call outside the GDN in-proj); (c) `Q8_MULTIVEC` on the build#2
+  kernel. Bisect order proposed: **B = no `GDN_GROUPED_MMVQ`**, **C = no `Q8_MULTIVEC`**,
+  **D = both off** — each boot sends `batch8_ppl`/coherence first. (Note `qsa-indexer`'s
+  `78ebd34cc4` M=8 small-M GEMV is default-OFF and not in the corrupt boots' ancestry.)
+* **Consequence:** the GDN-grouped c8 timing win is withdrawn (c1 M=1 win stands); c8 falls back
+  to the guard-only separate path (≈56.2–56.4 ms) until the grouped output layout is re-verified
+  end-to-end; `kfusion-gdn`'s c8 timing stands but its c8 outputs were never gated and are void.
 * **Scope:** prompt PPL, forced NLL, teacher-forced and batch-1 numbers are clean on all boots —
   the defect is in batch-8/5–8-row decode output only. c8 step **timings** remain device-time
   measurements but their **outputs are invalid**; c1 and prefill timing are trustworthy. In
@@ -1196,21 +1214,177 @@ a clean run.**
   reproduces the corruption), so no c8 decode-quality claim may be attached to build#2 rows.
   All c8 decode-quality claims in §15/§16 predate build#2's C++ changes or were measured on
   pre-build#2 boots; the c8 decode outputs of any build#2 row are void until re-gated.
-* **Fix:** Python-only `gguf.py` patch (argv/`try_grouped_gguf_linear_mmvq` gate for the 5–8-row
-  output split; `_C.abi3.so` unchanged, `bin_stale=0` under the csrc-only rule); `iso-fix`
-  verification boot (~03:00) re-runs prompt/batch1/batch8 PPL + coherence. If clean: final
-  matrix re-runs on the fixed tree; §17/§19 can then state "the pre-fix batch-8 corruption was a
-  build#2 default-on grouped-MMVQ rows-5–8 split bug, fixed by `<sha>`; grid/flags exonerated".
-  `<<FINAL_HOLD_STATUS>>`
+* **Status:** bisect boots B/C/D running at report cut; no clean batch-8 numerics boot exists
+  yet on any build#2 config. `<<FINAL_HOLD_STATUS>>`
 * **Cross-link (likely, to be re-tested):** the MTP p2-acceptance collapse at batch ≥5
   (`notes/41` §5.2/§6) was measured on build#2's default-on grouped-MMVQ path and its row band
   (MTP verify rows ≥ 6, draft rows 8) overlaps the 5–8-row defect; the collapse is therefore
-  **likely a symptom of this bug**, not only a draft-quality property. MTP's c1 win (1 row) is
-  unaffected; re-check MTP c5–c8 on the fix.
+  **suspected to share the root cause** (unproven — a rows-5–8 build#2 defect would explain it,
+  but the cause is not yet named). MTP's c1 win (1 row) is unaffected; re-check MTP c5–c8 once
+  the defect is fixed.
 * **Why it was missed on first read:** per-arm gates were prompt-PPL + forced-NLL + c1-canary,
   and `notes/47` §6.3 treated the c8-intra diagnostic as "diagnostic only" (the pre-build control
   also shows intra-run differences) without inspecting c8 decode PPL/texts on the arm boot. The
   cross-boot comparison at 02:47 found the 2.9–93 PPL. Process fix: §21.6.
+
+## 20. What is left
+
+Ranked by measured headroom on the round-2 canonical config. The round-2 adoptions (GDN
+`out_proj`, the M-gated prefill bundle) are in §17; this list is what remains **after** them.
+"Headroom" is the arithmetic bound from the owning note, not a promise; every item needs its own
+pre-registered A/B before adoption, and a boot costs 3–5 min warm / 5–6 min cold. Nothing on this
+list is a >3 ms single-stream decode win: the large weight-sharing and fusion levers were closed
+in §19.
+
+| # | lever | measured headroom (bound) | how to attack | owner note |
+|---|---|---|---|---|
+| 1 | **AR transport + skew** | transport **~2.2 ms c1 / ~5.3 ms c8** (96-AR chain floor 3.53/4.63/7.57 vs trace 6.07/7.23/11.51); optimistically **~3.1 / ~6.5–7.7 ms** if a one-shot push also shortens early-node flag propagation; c8 ideal-byte ceiling 427 → 595 t/s (or 650–725 optimistic); **skew 2.54/2.60/3.94 ms** is a separate stream-ordering/replay-alignment lever | (a) push-8: first diagnose the **~6× host weight-load slowdown with the flag ON** on a verified warm cache (flag ON + `--disable-custom-all-reduce`; push gate disabled after construction; per-worker H2D/CPU profile during load) — two env-ON boots were lost to it (`notes/45` §8.4/§8.5); then a valid L1 (no `import vllm` in the worker) and one warm env-ON boot vs a same-cache flag-OFF control, gate c1 ≤20.0 / c8 ≤52; (b) skew: measure the idx-0 launch skew and early-node inflation vs replay order / stream ordering (`notes/37` §7③) | `notes/37` §7③, `notes/45` §9 |
+| 2 | **Kernel-efficiency block (②)** | kernel block **9.17 ms c1 / 19.42 c4 / 32.05 c8** (302/209/221 GB/s effective vs 769 roof). After the GDN `out_proj` fix (e2e −3.48 c1 / −3.27 c8; c8 under the batch-8 hold): **norm_elem 3.42 / 5.32 ms over 811/1171 latency-floor calls (4.2–4.5 µs each)**, **hc 3.18 / 11.50 ms (1.9× / 3.4× its byte roof)**, **moe 1.27 / 7.95 ms (2.6× / 2.0×)**, **gdn core 4.26 @c8**, attention 2.75 @c8 | (a) fuse the norm/elementwise/quantize glue (811 c1 calls, no weight traffic — the clearest count target); (b) kernel geometry for HC (down 176–385 GB/s; up-gate 2560 CTAs × 1 output column) and MoE; arithmetic: halving gemm_dense + norm_elem at c1 = **−4.8 ms → 16.6 ms (60 t/s)**; 25 % across the block = −2.3 ms → 19.1 ms (52 t/s) | `notes/37` §7②, `notes/35` §5.1, `notes/46` |
+| 3 | **QSA / GDN multi-row kernels** | QSA prefill: after the 1.99× narrow-tile fix the remaining headroom is **+100–190 ms** (a BLOCK_M=16/32 masked kernel sharing one K/V tile across 16–32 rows × 3 heads computes 1.33× the FLOPs at 16–32× less K/V traffic/FLOP; at 4–8 TF that is 3.2–6.5 ms/layer vs 11.9 now); GDN chunked **up to −190 ms** (213 ms at ~0.4 TF ≈ 1 % of peak; `chunk_h` 149 ms — the 16x4 pin already addresses this one); GDN decode core 4.26 ms @c8 | (a) expose the indexer's group selection as a bitmask (or build a dense T×1024-bit mask = 512 KB @T=4096) and write a gfx906 fp16 flash-attention-style masked kernel with unchanged sparse numerics (`notes/49` §7); (b) sweep the other pinned FLA kernels (`chunk_o` 17.5, `kkt` 4.6, `solve_tril` 5.2 ms at stake; `gdn_pin_sweep_probe.py` pending a 1-GPU slot) and extend the override map | `notes/49` §7, `notes/33` §10.4/§11, `notes/37` §7④ |
+| 4 | **Dense two-plane repack** | **+3.57 % prefill measured** (+~88 ms) on the canonical config; kernel +34…+55 % on the model's dense GEMM list, bitwise identical; flag `VLLM_GFX906_Q8_REPACK_MMQ=1` is **default-OFF and not in the canonical env** | add the flag to the canonical env, one `quick_probe --attach` (c1/c8 unchanged by construction; prefill is the only cell) and adopt if the ~+3.5 % reproduces; no code work | `notes/29` §5.2/§15.5, `notes/13`, `notes/37` §7④ lever 5 |
+| 5 | **MoE bandwidth recovery (two-phase loader)** | MoE w1/w2 525.5 ms at **45–48 %** of the 769 GB/s byte roof; ceiling **≤ +14 % prefill (~+350 ms)**; the wide-token-tile route is closed (§19.1 #1), so this is the only remaining MoE-prefill lever | PR #21698's two-phase `load_tiles_q8_0` (VRAM→reg→LDS) targets the loader the repacked path already uses, but the single-phase loader is still used by the canonical dense MMQ and the MoE prefill kernels: L1 probe of the two-phase pattern on w1/w2; one boot only if L1 ≥ 3 % | `notes/33` §5/§6, `notes/37` §7④ lever 4 |
+| 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
+| 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
+| 8 | **QSA native fused decode** | not a c8 fallback (retracted, §19.1 #11); a real native-fused arm is a separate phase: `QSA_FUSED_PREPARE=1` at TP8 (unproven; the `=0` workaround was a TP4 shape assert), guard `<=8`, capture-safety or eager-only, numeric gate | only after numeric/PPL validation at TP8; not a quick launch-count win | `notes/46` §0.7 |
+| 9 | **MTP as a serving mode** (low-concurrency only) | S1 **66.9 t/s** (+43 %), S2 **79.5 t/s** (+78 %) vs 45.5/44.6; c8 65.1 t/s aggregate (−55 %), b5/b6 ~52–58 t/s; KV −20–24 % (463 k vs 585 k tokens); a `quick_probe` scoreboard row is not usable (pooled-ITL metric is meaningless under multi-token steps, `notes/41` §3.4) | if a c1-dominated/voice-style workload is ever the target: batch-size-gate MTP (ON only when RUNNING ≤2), verify with the l3 S1/S2 cells + per-position acceptance; `num_spec_tokens=1` at c8 open; not a throughput lever. The p2 acceptance collapse at batch ≥5 may or may not share the batch-8 corruption root cause (§19.3) — re-check after isolation | `notes/41` §3.4–§3.7/§5–§7 |
+
+---
+
+## 21. How the work was run
+
+The round's process changes were themselves a response to `notes/40` (the independent retro of
+the first 29.5 h). Short version: **the unit of cost is a boot, the unit of evidence is an
+in-engine A/B, and the unit of provenance is a scoreboard row.**
+
+### 21.1 Cheap validation: `bench/quick_probe.py` (`notes/38`)
+
+* **Cost model:** warm boot ≈ 3–4 min (75–250 s depending on page cache), cold ≈ 5–6 min;
+  `quick_probe.py --attach` ≈ **16–40 s**; the canonical 3 cells = c1 step + prefill@4096 +
+  c8 step, one discarded warmup, ~30–40 s after a boot. Full matrix ≈ 50 min → **milestone /
+  publication only** (`notes/38` §1).
+* **Ladder:** L0 correctness (CPU, seconds) → L1 kernel (1 GPU, 1–3 min) → L2 module →
+  **L3-cheap** (`quick_probe`) → L3-full (`run_matrix.sh`). A change that is only L3-visible
+  (scheduler, graphs, collectives, config) may skip L1; a kernel change may not skip L1
+  (`notes/38` §2).
+* **`--check`** compares a no-op row against the reference windows (pinned to `kfusion-gdn`:
+  c1 21.433 ms ±10 %, c8 **band 54.5–56.5 ms**, agg 141.6–146.8, prefill 1666.5 ±10 %, TTFT
+  492.6 ±10 %); a dirty serving tree refuses with exit 6; every row appends to
+  `results/scoreboard.csv` with SHA, env_sha, env_delta, flags_delta, binary hash, `bin_stale`,
+  KV tokens, capture, all-reduce backends (`notes/38` §4/§5).
+* **Pitfalls made mechanical:** mixing the legacy `-cc.cudagraph_capture_sizes` with
+  `decode_cudagraph_capture_request_sizes` raises `ValueError`; `--check` must not be passed on
+  a config whose env is deliberately different (it will read out-of-band by design); the c8
+  number is a band, not a point (boot-to-boot ±1–2 ms).
+
+### 21.2 Two-lane GPU policy and the boot contract (`notes/34`)
+
+* **ENGINE lane** = 8 GPUs exclusive, one boot at a time (a 188 GB load + one engine; two
+  concurrent loads OOM and pollute both measurements). **PROBE lane** = 1–2 GPUs per agent,
+  up to 4 concurrent, engine-free microbenchmarks (`notes/34` §1–§2).
+* **Boot contract** (from `notes/40` §5): acquire the lock before booting; pre-register the
+  decision the boot can change; **≤3 boots per hypothesis**; kill at **T+15 min** with no new
+  information; handoff directly to the next owner (not via the lead); boot logs must record
+  `Model loading took N GiB`, the presence/absence of `Estimated … offload`, and `GPU KV cache
+  size`; a boot without those three lines has zero explanatory power (`notes/34` §4).
+* **Result:** the round's engine chain ran end-to-end on this contract (A→E→B sched slot, the
+  MTP clean boot, the env-ON arms, the final matrix); one boot (B, the breakable arm) failed
+  in capture and is recorded as *blocked*, not as a negative result (§19.1 #9).
+
+### 21.3 The pre-warm finding: a completed load drops the checkpoint for the next boot
+
+`VLLM_GFX906_UNMAP_CHECKPOINT=1` calls `posix_fadvise(DONTNEED)` on the GGUF shards at the end
+of **each worker's weight load**, not at shutdown (`release_gguf_checkpoint_mappings`,
+`gguf_loader.py:330`; `notes/45` §8.3): `released 6 checkpoint mappings, VmSize 416.7 → 240.7 GB`.
+The last worker to finish drops the pages, so **the next boot is cold** unless (a) the previous
+boot was killed before any worker finished, or (b) the six shards are re-read into page cache
+first. (This corrects the earlier "at every clean shutdown" statement; the cache effect is the
+same, the trigger point is load completion.)
+
+| observation | warm boot (shards already cached / killed-before-release; e.g. sched A 54.4 s, E ~50 s, `hc-mmq` 78.6 s) | cold boot (after a completed load; e.g. `kfusion-gdn` 164.9 s, AR attempt #1) |
+|---|---:|---:|
+| weight-load rate | 52/s (6,224 in 119 s) | 4.4/s (1,866 in ~7 min) |
+| PLE host-table phase | 31 s | 173 s |
+| load → `Model loading took` | **50–61 s** (one `hc-mmq` warm boot 78.6 s) | **165–240 s** (`kfusion-gdn` 164.9 s; AR #1 did not reach it in >9 min) |
+| `Cached` vs the 175 GB checkpoint | ~177–205 GB | 127 → 80 GB (`MemFree` 225–310 GB) |
+
+**Standing recipe:** before a timing-sensitive boot, pre-warm the exact GGUF set (`cat
+Qwen3.8-…-0000{1..6}-of-00006.gguf > /dev/null`, 188 GB in 2 m 12 s ≈ 1.4 GB/s; verify `Cached`
+≥ ~170 GB), or boot right after a boot that was killed before any worker finished (this is how
+`pdprof` and `hc-mmq` were warm). **Caveat learned the hard way:** pre-warming is **not
+sufficient for the push-8 AR flag** — the warm retry reproduced a ~6× slower load with
+`Cached` 196–197 GB throughout (§19.1 #8, §21.5), so "slow load = cold cache" was itself
+retracted. Also recorded: **KV cache size is not boot-stable** (±0.5 %: 584,612 / 585,499 /
+586,829 / 587,273 on the same base; 589,491 with the `[1..8]` grid) — record it per boot, never
+gate on equality.
+
+### 21.4 The evidence-grade rule (`notes/38` §8)
+
+**When a symptom exists only inside the engine process, only an in-engine A/B is evidence.**
+A standalone microbenchmark can falsify "the library is slow"; it cannot falsify "the engine's
+call path is slow". The PyNccl case cost ~5 h: standalone it measured 43 µs, so it was declared
+not the bottleneck — in-engine it was a fixed **13.3 s per call**, and one env var
+(`VLLM_DISABLE_PYNCCL=1`) removed it. Fingerprint table adopted:
+
+| symptom fingerprint | look first at |
+|---|---|
+| GPU idle + host CPU high + triton/compile artifacts growing | host-side compile (autotune / Inductor / JIT) |
+| GPU idle + host blocked in synchronize + no compile | communicator / event / stream (in-engine A/B only) |
+| GPU busy but throughput low | kernel config / bandwidth / occupancy (L1 microbench valid) |
+| fixed multi-seconds per call, independent of payload | fixed overhead/timeout, not bandwidth |
+
+### 21.5 Retro and the harness-bug guards (`notes/40`, `notes/41` §4)
+
+* **Retro scorecard** (`notes/40` §0): 29.5 h audited, 95 documented boots, 15.3 h engine-alive
+  (52 % of wall clock), ~48 % of boots decisive; best ROI = the cudagraph A/B (2 boots / 21 min
+  → 3.53× decode); the three costly habits: a standalone number given veto power over an
+  engine-only anomaly (~5 h), instrumentation that destroys attribution (device-wide
+  `synchronize` markers), and **no provenance gate** — the MTP arm's missing flags put a false
+  "MTP is a real loss" into the notes.
+* **The `ab_l3.py` flag-overwrite bug and its guard** (`notes/41` §4.1): `--extra-flags` was
+  applied to every arm and then the `mtp2` arm's `flags` were **replaced** with a string that
+  omitted the cudagraph block; the documented invocation therefore booted the MTP arm on the
+  rejected default config. Fix: `mtp2` no longer spells `--speculative-config` in its flags;
+  the mtp block **appends**; and a new invariant `assert_extra_flags_survived(arms,
+  args.extra_flags)` raises `SystemExit` if any arm's final flags lost a whitespace-separated
+  `--extra-flags` token (plus an explicit `--speculative-config` check on `mtp2`). Verified
+  CPU-only with `--dry-run` 16/16, including a simulated overwrite (guard fires) and the fixed
+  plan (passes); the other three arms were audited from their `plan.json`/`cmd.sh`/boot logs:
+  `repack` and `moe_ladder` clean, `tp` never ran a result.
+* **The AR load slowdown: two attempts, one retraction, mechanism open** (`notes/45` §8;
+  commits `96c376d763`, `d01ec75b65`). Boot #1 (00:52–01:03, cold cache) showed 4.4 weight
+  warnings/s and was aborted at 01:03; the first explanation ("the push flag slows the load
+  15–20×") was retracted when the cache evidence showed the previous completed load had dropped
+  the checkpoint. The warm-cache retry (#2, 02:16–02:21, `Cached` 196–197 GB throughout)
+  reproduced the same profile: first load phase **178–185 s vs 30–31 s flag-OFF**, 1,812/6,224
+  weight warnings at the 5-min cut, PLE deferral done, 0/8 `Model loading took`, all 8 workers
+  ~200 % CPU; killed at the 5-min health cut. So the flag **is implicated in a host weight-load
+  slowdown (~6×) whose mechanism is not understood** — not the page cache, not
+  `CustomAllreduce.__init__` time, not the Python commits, and no AR kernel runs during loading.
+  E2E remains NOT MEASURED; AR stays default-OFF; the retry protocol (`notes/45` §8.5) requires
+  diagnosing the load interaction first.
+* **The P2P sync bug** (`notes/44` §3): the first pairwise matrix used
+  `torch.cuda.synchronize()` with no argument, which syncs only the current device (GPU0);
+  for 42/56 ordered pairs the copy ran on another device, so the timer measured enqueue latency
+  and produced **3.1 TB/s** for a 64 MiB peer copy — physically impossible on PCIe 4.0 x16. The
+  lead caught it from the raw matrix; the fix is `sync_all()` around each timed block plus
+  56/56 checksum round-trips; the corrected run reproduces the 27–28 GB/s anchor and is the
+  only one quoted (the invalid artifact is kept for the record).
+* **Provenance discipline:** every scoreboard row records `utc, mode, ok, sha, env_sha,
+  env_delta, flags_delta, dirty, binary_c, binary_mtime, bin_stale, csrc_dirty_since_build,
+  step_c1, step_c8, agg, prefill, ttft, kv_tokens, capture, allreduce, tp, pp, …`. `bin_stale`
+  means a **rebuild-requiring** change landed after the build (a commit or uncommitted edit
+  under `csrc/` or a C/C++/build file); **Python-only** `vllm/` commits and docs do not stale
+  the binary (`notes/38` §4, refined during the round: the earlier any-`vllm/`-commit rule would
+  have false-alarmed `bin_stale=1` on Python-only default-OFF commits). A row with
+  `bin_stale=1` and `csrc_dirty_since_build=1` really is older C++ than the tree — rebuild
+  before publishing it as a reference. Docs-only commits may advance HEAD during a boot, so the
+  boot row records the tree SHA at boot start and the `.so` hash separately; at final fill the
+  final row's `<<FINAL_PROVENANCE_CELLS>>` are recorded in §17.4.
+* **Still open as process debt** (`notes/40` §2/§3): the shipped config is still a multi-flag
+  env block + flags + tree SHA rather than code defaults with witnesses; a mechanical
+  effective-config diff between A/B arms (resolved `compilation_config`, env, `Using []`)
+  should replace the by-eye check; and the git hooks / commit discipline (no `git add -A`,
+  ≤5 MiB, docs-only commits) remain worth keeping.
 
 ### 21.6 The batch-8 decode-output gate (added 02:47)
 
@@ -1233,12 +1407,18 @@ until a cross-boot numerics comparison at 02:47 (§19.3). What changed from that
   rows-5–8 output-split kernel bug**, Python-fixable without a rebuild. No "final config" claim
   and no final matrix run until a clean batch-8 numerics boot on the fixed tree.
 * **The isolated kernel gate is necessary but not sufficient** (`notes/46` §8): grouped vs
-  separate launches were bit-identical in the 1-GPU op-level check, yet the model path corrupted
-  batch-8 output because the Python output-layout split was wrong. A new rows>4 kernel/fusion
-  path must pass, in the same boot as its timing row: (1) batch-8 coherence/PPL vs batch-1,
-  (2) an **engine-path layout test through the real op wrapper** (not a direct `torch.ops._C`
-  comparison), and (3) `quick_probe --attach` numerics canary. `quick_probe` timing alone cannot
-  catch decode-text corruption.
+  separate launches were bit-identical in the 1-GPU op-level check, yet batch-8 output is
+  corrupted in the engine. A new rows>4 kernel/fusion path must pass, in the same boot as its
+  timing row: (1) batch-8 coherence/PPL vs batch-1, (2) an **engine-path layout test through the
+  real op wrapper** (not a direct `torch.ops._C` comparison), and (3) `quick_probe --attach`
+  numerics canary. `quick_probe` timing alone cannot catch decode-text corruption.
+* **Two attributions were tested and one rejected:** the grid/flags explanation was killed by
+  `iso-legacy`; the grouped-output-split explanation was killed by `iso-fix`. The remaining
+  candidate is a rows-5–8 default-on path inside build#2 (`gguf_kernel.cu` tiny-row multivec
+  guard / multivec dispatch, or a second grouped call); the bisect boots B/C/D decide. The
+  process point: root-cause needs the *fix boot to pass*, not a plausible mechanism + a common
+  set — `notes/46` §8 wrote "root cause" before that test, and this report carried it for 8
+  minutes before `iso-fix` came back corrupt.
 * The hold itself is recorded at the top of §17 (`<<FINAL_HOLD_STATUS>>`); this is the second
   time a numerics check was treated as a diagnostic after the fact and the reason the gate is
   now written as a hard precondition.
