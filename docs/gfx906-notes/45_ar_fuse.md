@@ -44,12 +44,20 @@ was launched in-engine; the change must not be read as validated *or* as refuted
    difference. Cross-layer pairings are blocked by the same chain. **The literal
    "96 → 48 by concatenating attn+MoE" lever is rejected**; the price of the idea, if
    it were legal, is bounded at **1.72 ms @c1 / 3.72 ms @c8** (in-graph L1, §4).
-3. **The ledger's "96 × 68 µs = 6.5 ms" is an eager/standalone number.** Inside a
-   captured HIP graph — how the shipped decode step actually runs — the 96-AR chain is
-   **3.53 ms @c1 / 4.63 ms @c4 / 7.57 ms @c8** (per-AR 36.8 µs @5 KB, 48.2 @20 KB,
-   78.9 µs @40 KB). The 6.5 ms overstates c1 by ~2× and *understates* c8 (40 KB RCCL is
-   disproportionately slow). `roofline-model` folded this into notes/37 (commit
-   `83f4699d10`); the c1 budget is now 3.53 AR + 3.60 HBM + 14.82 other.
+3. **The AR budget, in three numbers each.** Eager/standalone: 6.5–8 ms (68–84 µs per
+   5 KB call). Back-to-back in one captured graph (**pure-transfer floor**, no compute
+   between ARs): **36.8 µs @5 KB, 48.2 @20 KB, 78.9 @40 KB → 3.53 / 4.63 / 7.57 ms**
+   (23:55 L1; `roofline-model` folded this into notes/37 as `83f4699d10`). **Real step
+   (FULL-graph trace, `profile-decode`, 01:08–01:12): 99 nccl nodes, collective =
+   6.07 ms @c1 (26.6 %), 7.23 @c4 (20.3 %), 11.51 @c8 (19.6 %)** — the real step pays
+   ~10–19 µs/call of peer-arrival/compute skew on top of the transfer floor, plus an
+   inflated first ~25–30 nodes. So the original "6.5 ms" was close at c1 and
+   *understated* c8; the chain L1 is the floor. Budget with trace AR: residual =
+   c1 21.95−6.07−3.60 = **12.28**, c4 34.53−7.23−5.28 = **22.02**, c8
+   55.58−11.51−16.31 = **27.76**; AR-constrained ceilings 103 tok/s @c1, 427 tok/s
+   aggregate @c8. The collective line splits into transport (2.2 ms @c1 / 5.3 @c8;
+   what a faster kernel can remove) and peer-arrival/skew (2.5 / 3.9 ms; a separate
+   lever — stream ordering / replay alignment — not transport).
 4. **NCCL env-only is a dead end**: `NCCL_ALGO=Tree` is neutral at 5 KB (83.5 vs
    83.8 µs eager) and worse ≥10 KB; `NCCL_PROTO=Simple` is 137 µs at 5 KB; Tree+Simple
    120 µs. Matches `profile-decode`'s sweep.
@@ -217,21 +225,55 @@ RCCL's eager path (Python/torch dispatch + launch + event) costs ~50 µs at c1 t
 graph replay removes; the kernel itself is ~37 µs. This is the same effect that took
 the step from 77.6 ms eager to 22.0 ms graph (`notes/30`).
 
-**Correction to notes/37 (folded in by `roofline-model`, commit `83f4699d10`):**
-the AR budget is **3.53 ms @c1, 4.63 @c4, 7.57 @c8** — not 6.5 ms for all batches.
-The 6.5 ms was eager/standalone. Consequences: c1 = 3.53 AR (16.1 %) + 3.60 HBM +
-**14.82** kernel/launch (was 11.85); c8 = 7.57 AR (12.7 %) + 16.31 HBM + 35.84 other;
-the AR-constrained c8 ceiling moves 582 → 540 tok/s aggregate; batch-1 HBM-only 278,
-AR-constrained 140. The non-AR block is bigger than the old ledger said — which
-strengthens `kernel-fusion`'s target.
+**Correction to notes/37 — in two steps.** First (my 23:55 chain L1, folded by
+`roofline-model` as `83f4699d10`): the eager 6.5 ms is not the in-graph cost; the
+back-to-back chain is **3.53 ms @c1, 4.63 @c4, 7.57 @c8**. Then `profile-decode`'s
+FULL-graph trace (`/tmp/pd/adjust_B{1,4,8}.txt` + `.json`, 01:08–01:12; pdprof boot,
+two-flag base, flag OFF) showed what the **real step** spends: **99 nccl nodes/step;
+collective = 6.07 ms @c1 (26.6 % of busy_adj 22.83 ms), 7.23 ms @c4 (20.3 %),
+11.51 ms @c8 (19.6 %)** — skew-corrected (the first node's 17–19 ms graph-launch skew
+is removed; `scratch/pd_adjust.py`). Per-node median: **46.6 µs @c1, 58.1 @c4,
+97.9 @c8**; steady c1 nodes are 42–50 µs, and the first ~25–30 nodes are inflated
+(80–160 µs @c1, 140–200 µs @c8) as the early collectives absorb the residual
+replay/arrival skew.
 
-Caveat: the in-graph chain is an L1 proxy. In the real step the ARs are interleaved
-with compute kernels, so each AR node is the same kernel plus the same stream ordering
-(no overlap on one stream); `profile-decode`'s FULL-graph trace was to be the
-independent confirmation (per-node nccl counts/durations). The profiler boot ran at
-01:02–01:07; its trace analysis was not available when this note was written, so the
-in-graph chain is the best available number and notes/37 already carries it (with the
-same caveat).
+So the two measurements answer different questions:
+* **chain L1 = pure-transfer floor**: no compute between ARs, so no peer-arrival wait;
+  36.8 / 48.2 / 78.9 µs per AR. This is what a faster transfer can save.
+* **trace = what the real step pays on rank 0**: transfer + ~10–19 µs/call of
+  peer-arrival/compute skew + the early-node inflation. `profile-decode`'s 99 nodes are
+  the 96 ARs + PLE AR + 2 post-model collectives (the last, grid `[2,1,1]`, scales with
+  payload 87.8 → 159.5 → 273.6 µs @c1/c4/c8 — the logits all-gather; exact 99-node
+  naming to be confirmed by `profile-decode`).
+* **Use the trace for the step budget** (profiled busy_adj 22.83 vs unprofiled 21.56 at
+  c1 ⇒ a few % of profiler overhead; read 6.07/11.51 as ±5–6 %):
+  residual = c1 21.95 − 6.07 − 3.60 = **12.28**; c4 34.53 − 7.23 − 5.28 = **22.02**;
+  c8 55.58 − 11.51 − 16.31 = **27.76**. AR-constrained ceilings: c1 1/(3.60+6.07) =
+  **103 tok/s**; c8 8/(7.24+11.51) = **427 tok/s** aggregate. The original "6.5 ms for
+  every batch" was close at c1 and understated c8; the chain-based 540 tok/s @c8 was
+  too optimistic.
+* **Lever split — transport vs skew.** The difference between the trace and the floor
+  is peer-arrival wait, not transfer: **at c1 6.07 − 3.53 = ~2.5 ms of waiting; at c8
+  11.51 − 7.57 = ~3.9 ms** (each includes the 2 extra post-model collectives, ~0.18 ms
+  @c1 / ~0.37 ms @c8, so the pure wait is ~2.3 / ~3.6 ms; the early-step inflation is
+  part of it). So:
+  - **a faster transport can save ~2.2 ms @c1 / ~5.3 ms @c8** (`99 × (36.8 → ~15)` and
+    `99 × (78.9 → ~25)`), and nothing more — the arrival wait is not removed by a
+    faster kernel;
+  - **the arrival wait is a separate lever** (~2.5 ms @c1 / ~3.9 ms @c8): ranks reach
+    each AR at different times and the early arriver spins. At decode the first ~25–30
+    nodes are inflated after the 17–19 ms replay skew; at prefill the long tail may be
+    the same skew or the logits all-gather (`lead`'s P4 distribution: 99 collectives =
+    ~67 at 1.8–2.8 ms + ~25 at 3.4–34 ms, p90 17.9 ms). If the skew dominates, the
+    cheapest fix may be **stream ordering / replay alignment** (or removing the graph
+    launch skew), not transport — a future reader should not spend a day on transport
+    alone. `profile-decode` was asked to separate skew from transfer by node position
+    and kernel identity.
+  - A hypothetical concat would save ~48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈ 4.7 ms @c8
+    (still dead, §3).
+
+`notes/37` §5/§8 should take the trace AR line (I flagged this to `roofline-model` and
+`profile-decode`; the 3.53/4.63/7.57 table above stays as the transfer floor).
 
 **NCCL env sweep is closed** (my run + `profile-decode`, standalone 8 ranks):
 `NCCL_ALGO=Tree` 83.5 µs @5 KB (neutral) but 121.1 @10 KB and 1380 @10 MB (worse);
@@ -478,8 +520,14 @@ Per-AR timing and the step delta both remain open; AR stays default-OFF.
 * **The concat is dead** (§3): the remaining AR cost is per-call latency on a strict
   serial chain. No pairing, cross-layer merge, or reordering of the 96 is legal without
   changing the model maths.
-* **The in-graph AR baseline stands at 3.53 ms @c1 / 4.63 @c4 / 7.57 @c8** (§4) and is
-  in notes/37. Any AR lever must beat 36.8 µs (5 KB) / 78.9 µs (40 KB) per call.
+* **The AR baseline: transfer floor 36.8 µs @5 KB / 78.9 µs @40 KB (chain L1);
+  real-step collective 6.07 ms @c1 / 7.23 @c4 / 11.51 ms @c8 across 99 nccl nodes
+  (trace, §4).** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
+  @c8** (what a faster kernel can remove) and **peer-arrival/skew ~2.5 ms @c1 / ~3.9 ms
+  @c8** (what it cannot). The skew is a separate lever (stream ordering / replay
+  alignment; early-node inflation after the 17–19 ms graph-launch skew; prefill tail
+  per lead's P4 distribution). A faster transport alone therefore caps out at the
+  ~2.2/5.3 ms split above.
 * **Push-8 is built, default-OFF, and unmeasured in-engine**: L1 timing invalid (§7),
   e2e aborted on a cold-cache load (§8). Correctness is good at the operator level
   (order-exact, 8-rank identical, ≤1 ULP from RCCL). It has **not** been shown to be
