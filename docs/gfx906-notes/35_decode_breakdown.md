@@ -421,7 +421,7 @@ Reading:
 |---|---|---|---|---|
 | ① | **GDN `out_proj`: stop running it as fp16 rocblas.** Fast fp16 row-GEMV (notes/47 L1: 3.78→0.33 ms c1, 3.97→0.57 ms c8); Q8 requant after permutation rejected on numerics (notes/47) | decode c1 **and** c8 (prefill already fine at 0.85 ms/call) | **−3.3…−3.5 ms** → c1 21.9→~18.5 (−16 %), c8 ~55.6→~52 (−6 %); L1 model −3.45/−3.40, **e2e pending** | trace: 36×104–105 µs c1, 36×110 µs c8; attribution confirmed by `gdn-outproj` (notes/47); see §10 |
 | ② | **MoE at 8 rows: `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`** (force c5–c8 onto the small-row vec path; c1 & prefill unchanged) | c8 only (c5–c8) | **predicted −2…3.5 ms; MEASURED: no gain** — combined `hc-mmq` boot c8 55.847 vs control 55.580 (+0.27, within band) | trace: `moe_q8_0` 7.57 ms + route vs `moe_vec_q` 96×34 µs at c4 = 3.27 ms; default min=5 confirmed. The per-route vec path scales ~per-row (c4 34 µs vs c1 11.4 µs), so at 8 rows it lands ≈7–7.5 ms — no better than MMQ. **Estimate retracted**; see §10 |
-| ③ | **custom push all-reduce at 8 ranks** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, ar-fuse) — 2-hop ring → one-shot tree/push | c1 + c8 (+C4) | **−2.2…3.1 ms c1 / −5.3…7.7 ms c8** (transfer-only vs transfer+early-skew) | trace AR 6.07/11.51 vs L1 floor 3.53/7.57; steady node 46/97 µs vs 36.8/78.9. **Blocked**: env-ON boot load ran 15–20× slower and an 8-rank in-graph spin was seen → fix load/in-graph deadlock first |
+| ③ | **custom push all-reduce at 8 ranks** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, ar-fuse) — 2-hop ring → one-shot tree/push | c1 + c8 (+C4) | **−2.2…3.1 ms c1 / −5.3…7.7 ms c8** (transfer-only vs transfer+early-skew) | trace AR 6.07/11.51 vs L1 floor 3.53/7.57; steady node 46/97 µs vs 36.8/78.9. **Blocked on the host-load regression** (flag ON: first weight-load phase 178–185 s vs 30–31 s flag-OFF warm, mechanism open); **no in-graph deadlock observed** — the 00:42 one-rank 99 % GPU spin was the harness import-poisoned RCCL `_refs` all-gather (`import vllm`, notes/45 §7.1), not the push kernel; no AR kernel ever ran in-engine. L1 timing invalid, operator correctness valid, e2e not measured |
 | ④ | **QSA indexer projection at 8 rows**: keep `_small_m_gemv`/LLMM1 for n=5..8 instead of `triton_matmul` | c8 only | **≈ −1.1 ms** c8 | trace: 12×112.3 µs triton vs 12×13.3 µs `_small_m_gemv` at c4; dispatch guard in `layers/utils.py:679-722` (`n == 1`, `2 <= n <= 4`) |
 | ⑤ | **HC at c8**: (a) a single 8-row `<8>` chunk kernel instead of 2×`<4>` (calls 580→~294); (b) HC-Q8 (hc-opt, default-OFF, L1 −1.9 ms c8) | c8 (a); c1+c8 (b) | (a) ≈ −1.5…2.5 ms c8 (halves 580→~294 calls' dispatch + one chunk of work; execution of 8-row mix may not halve); (b) L1 −0.1 c1 / −1.9 c8, e2e unmeasured | trace HC 13.4 ms c8 (up_gate<4> 4.62 + down_vec<4> 5.11 + norm 1.75 + hc_gemv_wide 1.91); c1 3.68. HC-Q8 needs both weight sets (+0.61 GiB/rank) or mode-keyed dispatch (prefill Q8 1.77× slower) |
 | ⑥ | **glue fusion** (811 calls / 3.42 ms c1; 1171 / 5.32 c8): quantize_q8_1 158, copyBuffer 113, CUDA-add 96, silu_quant 96, ⊂ HC/norm/activation pairs | c1 + c8 | ≈ −0.8…1.5 ms c1, ≈ −1.5…2.5 ms c8 (upper bounded by 2.51/3.51 ms node floor + glue time) | trace: 41 % of c1 launches for 15 % of time; each 4.1 µs kernel is mostly dispatch |
@@ -506,15 +506,20 @@ unchanged.
   (decode c1 +1.78 attributed by exclusion, isolation pending). So the note's two
   ">300 ms" prefill targets were both real: HC down+inject tile gap (notes/33/49) and
   QSA split-k spill (notes/49).
-* **③ push-8 custom AR — e2e NOT measured; not viable as-is.** Two warm retries
-  (02:02, 02:16–02:21; cache confirmed 196–197 GB) engaged the push path at init but
-  never finished loading: first weight-load phase **178–185 s vs 30–31 s** in
-  flag-OFF warm boots (`kfusion-gdn`, `pdprof`, `hc-mmq`), 0/8 `Model loading took` at
-  the 5-min cut, second pass stalled. No AR runs during weight loading, so the push
-  kernel never launched — the flag itself slows the host load, mechanism open. **No
-  `['CUSTOM']` node data exists**; the AR budget in §4/§7 stays the trace
-  **6.07 / 7.23 / 11.51 ms**; the transfer-only ceiling (−2.2 / −5.3 ms) and optimistic
-  ceiling (−3.1 / −6.5…−7.7 ms) remain unmeasured. Status: notes/45 §8 (`d01ec75b65`).
+* **③ push-8 custom AR — e2e NOT measured; blocked on the host-load regression; no
+  in-graph deadlock observed.** Two warm retries (02:02, 02:16–02:21; cache confirmed
+  196–197 GB) engaged the push path at init but never finished loading: first
+  weight-load phase **178–185 s vs 30–31 s** in flag-OFF warm boots (`kfusion-gdn`,
+  `pdprof`, `hc-mmq`), 0/8 `Model loading took` at the 5-min cut, second pass stalled.
+  No AR runs during weight loading, so the push kernel never launched — the flag itself
+  slows the host load, mechanism open. **The 00:42 one-rank 99 % GPU spin was the
+  standalone harness's import-poisoned RCCL `_refs` all-gather (96 × ~1.5 s after
+  `import vllm`; notes/45 §7.1), not the push kernel**; the push kernel never
+  deadlocked in any run, no AR kernel ever ran in-engine, L1 timing is invalid and
+  operator correctness valid. **No `['CUSTOM']` node data exists**; the AR budget in
+  §4/§7 stays the trace **6.07 / 7.23 / 11.51 ms**; the transfer-only ceiling
+  (−2.2 / −5.3 ms) and optimistic ceiling (−3.1 / −6.5…−7.7 ms) remain unmeasured
+  potential. Status: notes/45 §8 (`d01ec75b65`).
 * **MTP**: notes/41/09 now carry measured MTP results (c1 +43.4 %/+77.6 %, c5–c8 ~−55 %,
   single-stream only). That is a different decode regime; all §4–§7 numbers here are the
   non-MTP shipped base at `f8aaab7400`.
