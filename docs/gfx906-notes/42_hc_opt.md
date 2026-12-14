@@ -746,16 +746,16 @@ under this config. The gate makes the question moot.
 the gated `HC_PREFILL_LAYOUT` + `QSA_PREFILL_NARROW` + `FLA_CHUNK_H_TILE=16x4` +
 `SMALL_M_GEMV_MAX_M=8`, tree `551bce3909`): aggregated rows
 
-| metric | pre-boot baseline | `hc-mmq` (ungated) | `tp8final` (M-gated) |
+| metric | pre-boot baseline | `hc-mmq` (ungated) | `tp8final` (M-gated, final attach row) |
 |---|---:|---:|---:|
-| step_c1 | 21.43 ms | 23.19-23.21 ms | **17.89 ms** (reps 17.91/17.87) |
-| step_c8 | 55.58 ms | 55.85-55.97 ms | **52.86-52.97 ms** (agg 151.0 t/s) |
-| TTFT@512 | 492.6 ms | 526-540 ms | **464.5 ms** (465.9-467.2 per rep) |
-| prefill_4096 | 1666.5 t/s | 2014.5-2017.1 t/s | **2008.8 t/s** |
+| step_c1 | 21.43 ms | 23.19-23.21 ms | **17.867 ms** (ladder 17.89; 17.91/17.87 per rep) |
+| step_c8 | 55.58 ms | 55.85-55.97 ms | **52.195 ms** (ladder 52.86-52.97; agg 153.27 t/s) |
+| TTFT@512 | 492.6 ms | 526-540 ms | **462.0 ms** (-30 ms vs the 492.6 / 491-493 controls) |
+| prefill_4096 | 1666.5 t/s | 2014.5-2017.1 t/s | **2004.7 t/s** (ladder 2008.8) |
 
 The arithmetic closes exactly: `hc-mmq` 23.19 - `GDN_OUTPROJ` 3.48 - the gated copy 1.77 = 17.94,
 and the `gdn-outproj`-alone c1 was 17.95. So with the M-gate the layout flag is **c1-neutral**
-(the 17.89 is the GDN-outproj arm's own gain plus noise), costs no TTFT@512 (26 ms better than the
+(the 17.87 is the GDN-outproj arm's own gain plus noise), costs no TTFT@512 (30 ms better than the
 492.6 baseline there), and keeps its prefill_4096 share. The c1 attribution is therefore: the
 +1.77 was the ungated copy; the M-gate removes it. (The other c1 movement between `hc-mmq` and
 `tp8final` is the adopted `GDN_OUTPROJ` lever, not any prefill flag.)
