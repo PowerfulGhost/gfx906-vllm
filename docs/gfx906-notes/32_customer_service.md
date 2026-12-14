@@ -1,37 +1,55 @@
 # 32 — 客户推理服务（llama.cpp）部署与使用
 
-状态：**已上线，2026-12-14 14:26 起运行**。
+状态：**已上线，2026-12-14 14:26 起运行；14:40 起带 API token 与官方 Web UI**。
 
 ## 1. 拓扑
 
 ```
-客户 ------------- ssh -L <本地端口>:127.0.0.1:18082 ------------> 203.88.125.79 (Cloudcone79)
-                                                                        |
-                                          ssh -R 127.0.0.1:18082:127.0.0.1:8081
-                                                                        |
-                                   本机(g292) llama-tunnel.service ---> 127.0.0.1:8081 llama-server
+                    ┌─ 客户 A: ssh -L <本地端口>:127.0.0.1:18082 → 203.88.125.79
+                    │
+203.88.125.79 ──ssh -R 127.0.0.1:18082:127.0.0.1:8081──┐
+(Cloudcone79)                                          │
+                                                       ▼
+客户 B: http://g292-z20-0.dynv6.net:8081 ────► [::]:8081  llama-webui.service（同源前置代理）
+                                                       │   ├─ 静态文件（Llama Chat UI，免鉴权）
+                                                       │   └─ 其余路径原样透传 + Authorization
+                                                       ▼
+                                          127.0.0.1:8082  llama-server（--api-key 在此生效）
 ```
 
-* 本机 `llama-server` 监听 **127.0.0.1:8081**（只绑本地，不对外）。
-* `llama-tunnel.service`（已有，systemd 常驻）把本机 8081 反向转发到 `203.88.125.79:127.0.0.1:18082`。
-* 客户侧只需对自己的 SSH 客户端做本地端口转发到 `203.88.125.79:18082`，然后请求 `http://127.0.0.1:<本地端口>/v1/...`。
+* 对外只有一个端口 **8081**，由 `llama-webui.service`（`infra/llama_webui_proxy.py`）在 `[::]:8081` 提供，
+  同时覆盖 **IPv4 回环**（反向隧道）和 **公网 IPv6**（dynv6 主机名）。
+* 官方 Llama Chat UI（`@ggml-org/llama-chat` 0.5.0 静态构建，8.5 MB）由代理直接返回，**不需要鉴权**；
+  所有 API 路径（`/v1/*`、`/props`、`/health`、`/slots`…）原样转发到 `127.0.0.1:8082`，
+  由 `llama-server --api-key` 统一鉴权。
+* 为什么需要这个代理：本机这版 `llama-server` 的 `--api-key` 中间件**连 `--path` 的静态文件也一起 401**，
+  官方 UI 因此白屏（`_app/*.js` 被拒）；而且 `--host` 只能填一个地址，无法同时服务 IPv4 回环与公网 IPv6。
 
-已验证：从 `203.88.125.79` 上 `curl http://127.0.0.1:18082/health` → `{"status":"ok"}`，并且
-`/v1/chat/completions` 能返回完整推理结果。
+**两条访问路径均已实测通过**（从 203 机器发起）：
+
+| 路径 | Web UI | 带 token 的 API |
+|---|---|---|
+| `http://127.0.0.1:18082/`（反向隧道） | 200 | 200 |
+| `http://g292-z20-0.dynv6.net:8081/`（公网 IPv6） | 200 | 200 |
+
+无 token 请求 API 一律 **401**。
 
 ## 2. systemd 单元
 
 | 单元 | 作用 | 文件 |
 |---|---|---|
-| `llama-server.service` | 在 ROCm 容器内跑 llama-server，映射到本机 8081 | `/etc/systemd/system/llama-server.service` → `infra/run_llama_service.sh` |
-| `llama-tunnel.service` | 反向 SSH 隧道 8081 → 203.88.125.79:18082 | `/etc/systemd/system/llama-tunnel.service`（既有） |
+| `llama-server.service` | 在 ROCm 容器内跑 llama-server，监听内部端口 127.0.0.1:8082 | `/etc/systemd/system/llama-server.service` → `infra/run_llama_service.sh` |
+| `llama-webui.service` | 对外 [::]:8081：静态 Web UI + API 透传 | `/etc/systemd/system/llama-webui.service` → `infra/llama_webui_proxy.py` |
+| `llama-tunnel.service` | 反向 SSH 隧道 127.0.0.1:8081 → 203.88.125.79:18082 | `/etc/systemd/system/llama-tunnel.service`（既有） |
 
 两个都是 `enabled` + `Restart=always`，重启机器后自动恢复。
 
 ```bash
-systemctl status llama-server.service llama-tunnel.service
+systemctl status llama-server.service llama-webui.service llama-tunnel.service
 sudo systemctl restart llama-server.service     # 约 75 s（page cache 热）恢复健康
-docker logs -f llama-server-qwen38              # 服务日志
+sudo systemctl restart llama-webui.service      # 秒级，只重启前置代理
+docker logs -f llama-server-qwen38              # 推理服务日志
+journalctl -u llama-webui.service -f            # 代理访问日志（含每次请求的路径与状态码）
 ```
 
 ## 3. 服务配置
@@ -47,6 +65,9 @@ docker logs -f llama-server-qwen38              # 服务日志
 | batch | `-b 16384 -ub 1024` | 短 prompt 的 TTFT 主要靠它 |
 | 加载 | `-lm mmap` | 首次加载 ~2-3 min，热重启 ~75 s |
 | 接口 | OpenAI 兼容 + `--jinja` 聊天模板 + `--metrics` | |
+| **API token** | **`e7V6jYNpV5`**（`--api-key`，请求头 `Authorization: Bearer e7V6jYNpV5`） | |
+| Web UI | 官方 Llama Chat（`@ggml-org/llama-chat` 0.5.0 静态构建） | 从 `:8081/` 直接打开 |
+| 监听 | llama-server `127.0.0.1:8082`（内部）/ 代理 `[::]:8081`（对外） | |
 
 关键环境变量（缺一不可）：
 `HSA_FORCE_FINE_GRAIN_PCIE=1`（否则 gfx906 自定义 all-reduce 退回 RCCL）、
@@ -61,10 +82,23 @@ OpenAI 兼容端点（`/v1/chat/completions`、`/v1/completions`、`/v1/models`�
 `model` 字段传任意字符串即可（当前只加载一个模型），例如 `"qwen"`。
 
 ```bash
-curl http://127.0.0.1:<本地端口>/v1/chat/completions \
+curl http://<地址>:8081/v1/chat/completions \
+  -H 'Authorization: Bearer e7V6jYNpV5' \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen","messages":[{"role":"user","content":"你好"}],"max_tokens":256}'
+  -d '{"model":"qwen","messages":[{"role":"user","content":"你好"}],"max_tokens":512}'
 ```
+
+## 4b. Web UI 使用
+
+浏览器打开 `http://g292-z20-0.dynv6.net:8081/`（或经隧道的本地端口）。
+第一次会显示 **"Server Connection Error / Access denied"** + **Enter API Key** 按钮：
+
+1. 点 **Enter API Key**，粘贴 `e7V6jYNpV5`，点 **Save & Retry**；
+2. token 存在浏览器 localStorage 里，之后不再询问；
+3. 页面里会显示模型名 `Qwen3.8-Flash-Next-Q8_0-00001-of-00006`，可以直接对话。
+
+已用无头浏览器实测：输入「1+1等于几？」→ 折叠的 Reasoning 段 + 正文「1+1 等于 2。」，
+prefill 508 tokens / 396 tk/s，生成 26.95 tk/s。
 
 ## 5. 推理模型的注意事项（重要）
 
