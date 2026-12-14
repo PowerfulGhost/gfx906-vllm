@@ -734,8 +734,13 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 > batch-1 PPL are exactly on baseline. **Root cause (confirmed 02:52): build#2's default-on
 > `try_grouped_gguf_linear_mmvq` rows-5–8 output-split bug** — grid- and flag-independent; the
 > `[1..8]` grid, MULTIVEC, GDN_GROUPED and the prefill levers are **exonerated**. The fix is a
-> Python-only `gguf.py` patch (`_C.abi3.so` unchanged) with an `iso-fix` verification boot
-> (~03:00); if clean, the final matrix re-runs on the fixed tree. **The levers and timings in
+> Python-only `gguf.py`/`gdn_linear_attn.py` patch `95bee55420` (`.so` unchanged) that reverts the
+> matrix-major output split and restricts the grouped GDN in-proj launch to **M=1**; an `iso-fix`
+> verification boot (~03:00) re-runs batch-8 PPL/coherence. **Consequence for the adopted row:
+> the grouped path's c8 timing win (−0.4…−0.9 ms) is withdrawn pending the new gate; c1 keeps the
+> −0.54 ms M=1 win; the `kfusion-gdn` c8 timing (55.58 ms) stands but its c8 decode outputs were
+> never gated and are void (iso-legacy reproduces corruption on that config).** If iso-fix is
+> clean, the final matrix re-runs on the fixed tree. **The levers and timings in
 > §17–§18 are measured and stand as timings (c1/prefill timing trustworthy; c8 step timing is
 > device time but its outputs are invalid), while every c8 decode output/NLL/coherence number of
 > a build#2 row is void.** `<<FINAL_HOLD_STATUS>>` This block supersedes any "adopted/final"
@@ -800,7 +805,7 @@ final bundle at GO. Nothing below is a model or an expectation.
 | # | lever (env / flag) | measured before → after | measured delta | how it was validated | note |
 |---|---|---|---:|---|---|
 | 1 | `VLLM_GFX906_Q8_MULTIVEC=1` | ladder c5 57.8 → **55.5**; c6 58.4 → **56.2**; c8 60.0 → **57.1**; c8 agg 133.4 → **140.1**; M8 cell pure step 63.0 → **59.7** ms (127.0 → **133.9** t/s) | c8 **−4.8 %**, agg **+5.0 %**; c1 bit-identical (no-op at vecs ≤4) | one boot, `[1,2,4,8]`, same tree; single-stream greedy canary 128/128 ids identical; PPL unchanged | `notes/29` §P.7, `notes/31` §9.7 |
-| 2 | `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` | old-binary shipped rows c1 21.972/22.020/21.981 → **21.433**; c8 56.866/56.783/56.736 → **55.580**; agg 140.1 → **143.94**; prefill 1663–1671 → **1666.5** | c1 **−0.53…−0.59 ms**, c8 **−1.06…−1.29 ms**, agg +2.8…+3.1 t/s | L1 predicted −0.51 c1 / −1.93 c8; c1 isolates the grouped path (guard is vecs-5–8-only); L1 numerics bit-identical to the 4 separate launches (9/9 PASS) | `notes/46` §0/§7 |
+| 2 | `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` | old-binary shipped rows c1 21.972/22.020/21.981 → **21.433**; c8 56.866/56.783/56.736 → **55.580**; agg 140.1 → **143.94**; prefill 1663–1671 → **1666.5** | c1 **−0.53…−0.59 ms**, c8 **−1.06…−1.29 ms**, agg +2.8…+3.1 t/s | L1 predicted −0.51 c1 / −1.93 c8; c1 isolates the grouped path (guard is vecs-5–8-only); L1 numerics bit-identical to the 4 separate launches (9/9 PASS). **Post-round correction: the c8 part of this adoption is withdrawn** — the build#2 rows' batch-8 decode outputs are corrupt (grouped rows-5–8 output-split bug, §19.3/§21.6), so the c8 timing win is unverified and the grouped path is now M=1-only after `95bee55420`; the c1 win stands | `notes/46` §0/§7 + §8 addendum |
 | 3 | split decode grid `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` | churn b3 33.9 → **30.6**; b5 54.5 → **43.1**; b6 54.8 → **45.1**; b7 55.2 → 53.7 (still padded on `[8]`); b8 55.6 → 55.7; mixed-2 short ITL p50 54.9 → **45.7** ms; pure-decode aggregate 145.8 → **174.9** t/s | b3 **−9.7 %**, b5 **−20 %**, b6 **−17 %**, mixed p50 **−17 %**, pure agg **+20 %**; chunk/prefill/c1/c8 unchanged | code-free config delta, A→E two boots, same binary `b4fe2226cb37`; arms interleaved; pre-registered WIN rule (`bench/m36_report.py`) | `notes/36` §6.5.1 |
 | 4 | add `7` to the grid → `[1,2,3,4,5,6,7,8]` | b7 was 53.6–53.9 ms on the 8-graph; **expected ~46–48 ms (−11…−14 %)** | not yet a measured row at write time; the final matrix's churn run is the check | `decode_cudagraph_capture_grid(8)` skips 7 by heuristic, not by memory or capture budget; cost ≈ +3.4 MB/graph (~0.1 % KV, ~600–1000 of 585 k tokens) | `notes/36` §6.5.3 / §6.5.4 |
 | 5 | `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (provisional bundle) | boot c1 **17.952** / c8 **52.314** / agg **152.92** / prefill 1664.6 / TTFT 493.5; attach c1 17.954 / c8 52.292 / agg 152.99 / prefill 1669.2 / TTFT 499.2 (base: 21.433 / 55.580 / 143.94 / 1666.5 / 492.6) | c1 **−3.48 ms** (−16.2 %), c8 **−3.27 ms** (−5.9 %), agg **+6.2 %**; prefill/TTFT unchanged | env-ON arm on the same tree/grid (`08cccc14e9`, `[1..8]`, `env_sha 935ef39f`); timing gate c1 ≤18.5 / c8 ≤52.5 **PASS**; numerics: prompt-PPL & forced-NLL identical (c1/c8 decode outputs under hold, §19.3) | `notes/47` §5/§6, scoreboard rows 9–10 |
@@ -1170,14 +1175,27 @@ a clean run.**
 | `qsa-maxm` (two-flag + `SMALL_M_GEMV_MAX_M=8`; `[1..8]`) | build#2 | clean | **[3.41, 91.0, 3.23, 2.58, 9.72, 4.27, 2.27, 1.22]** | degenerate |
 | **`iso-legacy`** (two-flag only, **legacy `[1,2,4,8]`**, no extra flags — isolation boot) | build#2 | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[4.03, 32.94, 2.54, 6.54, 3.60, 11.33, 2.77, 1.67]** | degenerate (`0/24-0-1-1-25…client-cep-client…`, `Any 1. Any 1. Potly:…`) |
 
-* **Root cause: build#2's default-on `try_grouped_gguf_linear_mmvq` rows-5–8 output-split bug.**
-  `iso-legacy` keeps the legacy grid and only the two adopted flags, and **still corrupts batch-8
-  output** — so the capture grid is **not** the culprit; the corruption is grid- and
-  flag-independent and appears exactly in the 5–8-row grouped-MMVQ band. The pre-build#2 control
-  is clean; per-flag wins are excluded (they are not on all corrupt boots).
+* **Root cause (confirmed 02:52; mechanism in `notes/46` §8): build#2's default-on
+  `try_grouped_gguf_linear_mmvq` rows-5–8 output-layout bug** — commit `f81b1bc04b` assumed the
+  grouped Q8_0 launch wrote **matrix-major** output segments and split it with
+  `flat[off:off+vecs*size].view(vecs,size)`; in the engine path that split scrambles the four GDN
+  in-projections at rows 5–8. The kernel arithmetic itself is fine (isolated 1-GPU check:
+  grouped vs separate bit-identical at M=8, `6.6e-4`) — **the defect is only in the Python
+  view/split applied to the op output in the model path**, which is why the isolated L1 gate
+  missed it. `iso-legacy` keeps the legacy grid and only the two adopted flags, and **still
+  corrupts batch-8 output** — the grid is exonerated; the pre-build#2 control is clean; per-flag
+  wins are excluded. **Fix `95bee55420`:** revert the special-case split, restrict the grouped
+  GDN call to `num_tokens == 1` (verified bit-identical); c1 keeps −0.54 ms, c8 falls back to
+  the guard-only separate path (≈56.2–56.4 ms; the grouped c8 −0.4…−0.9 ms is not claimed until
+  the gate passes).
 * **Scope:** prompt PPL, forced NLL, teacher-forced and batch-1 numbers are clean on all boots —
   the defect is in batch-8/5–8-row decode output only. c8 step **timings** remain device-time
-  measurements but their outputs are invalid; c1 and prefill timing are trustworthy.
+  measurements but their **outputs are invalid**; c1 and prefill timing are trustworthy. In
+  particular the round-1 `kfusion-gdn` c8 reference timing (55.58 ms) is a valid device-time
+  number, but **its c8 decode outputs were never gated** (`iso-legacy`, same config family,
+  reproduces the corruption), so no c8 decode-quality claim may be attached to build#2 rows.
+  All c8 decode-quality claims in §15/§16 predate build#2's C++ changes or were measured on
+  pre-build#2 boots; the c8 decode outputs of any build#2 row are void until re-gated.
 * **Fix:** Python-only `gguf.py` patch (argv/`try_grouped_gguf_linear_mmvq` gate for the 5–8-row
   output split; `_C.abi3.so` unchanged, `bin_stale=0` under the csrc-only rule); `iso-fix`
   verification boot (~03:00) re-runs prompt/batch1/batch8 PPL + coherence. If clean: final
@@ -1214,6 +1232,13 @@ until a cross-boot numerics comparison at 02:47 (§19.3). What changed from that
   **the `[1..8]` grid was exonerated and the defect is a build#2 default-on grouped-MMVQ
   rows-5–8 output-split kernel bug**, Python-fixable without a rebuild. No "final config" claim
   and no final matrix run until a clean batch-8 numerics boot on the fixed tree.
+* **The isolated kernel gate is necessary but not sufficient** (`notes/46` §8): grouped vs
+  separate launches were bit-identical in the 1-GPU op-level check, yet the model path corrupted
+  batch-8 output because the Python output-layout split was wrong. A new rows>4 kernel/fusion
+  path must pass, in the same boot as its timing row: (1) batch-8 coherence/PPL vs batch-1,
+  (2) an **engine-path layout test through the real op wrapper** (not a direct `torch.ops._C`
+  comparison), and (3) `quick_probe --attach` numerics canary. `quick_probe` timing alone cannot
+  catch decode-text corruption.
 * The hold itself is recorded at the top of §17 (`<<FINAL_HOLD_STATUS>>`); this is the second
   time a numerics check was treated as a diagnostic after the fact and the reason the gate is
   now written as a hard precondition.
