@@ -188,6 +188,42 @@ def test_hc_combine_norm(num_tokens: int, norm_size: int) -> None:
     )
 
 
+@pytest.mark.parametrize("num_tokens", [17, 512, 1024, 2048, 4096])
+def test_hc_combine_norm_fast_is_bit_exact(
+    num_tokens: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prefill single-program kernel must match the shipped kernel bit-for-bit.
+
+    VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST dispatches rows >= 128 to the grid=(T,)
+    kernel (block_output loaded once per row, streams looped); the fp32 math and
+    the [NUM_TILES_PAD, BLOCK_SIZE] reduction tree are unchanged, so out and y
+    are identical. Rows below the gate (17 here) keep the shipped grid=(T, HC)
+    kernel, so the flag must be a no-op there.
+    """
+    set_random_seed(0)
+    block_output = torch.randn(
+        num_tokens, HIDDEN_SIZE, dtype=torch.float16, device="cuda"
+    )
+    residual = torch.randn(
+        num_tokens, HYPER_HIDDEN_SIZE, dtype=torch.float16, device="cuda"
+    )
+    injection = torch.randn(
+        num_tokens, DOWN_N, dtype=torch.float16, device="cuda"
+    )[:, LORA_RANK : LORA_RANK + HC]
+    weight = torch.randn(HYPER_HIDDEN_SIZE, dtype=torch.float16, device="cuda")
+
+    monkeypatch.delenv("VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST", raising=False)
+    shipped_out, shipped_norm = hc_combine_norm(
+        residual, block_output, injection, weight, EPS, HC
+    )
+    monkeypatch.setenv("VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST", "1")
+    fast_out, fast_norm = hc_combine_norm(
+        residual, block_output, injection, weight, EPS, HC
+    )
+    assert torch.equal(fast_out, shipped_out)
+    assert torch.equal(fast_norm, shipped_norm)
+
+
 @pytest.fixture
 def aiter_enabled(monkeypatch: pytest.MonkeyPatch):
     # CI does not set VLLM_ROCM_USE_AITER, which gates the two-stage kernels.

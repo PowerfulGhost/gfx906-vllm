@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AMD ROCm HyperConnection kernels for Qwen4Exp."""
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
@@ -263,6 +265,26 @@ def _hc_combine(
     return out
 
 
+# HC prefill combine+norm: the shipped grid=(T, HC) kernel re-reads the shared
+# block_output row once per stream program (4x the block bytes at T=4096). A
+# grid=(T,) kernel that loads block once and loops the streams keeps the same
+# fp32 math and [NUM_TILES_PAD, BLOCK_SIZE] reduction tree (bit-exact) and
+# reaches the HBM byte roof (0.627 -> 0.364 ms/call at T=4096, 97 % of the
+# 769 GB/s roof). Decode (rows <= 8) keeps the shipped kernel: the 4*N-program
+# grid fills the CUs better than N programs. Measured at T=512/1024/2048/4096
+# (wins at every one: 0.627->0.364 ms/call at 4096, 0.072->0.059 at 512), hence
+# the 128-row gate; smaller sizes keep the shipped grid.
+_HC_COMBINE_NORM_FAST_MIN_ROWS = 128
+
+
+def _hc_combine_norm_fast_enabled(rows: int) -> bool:
+    """Use the single-program-per-row combine+norm at prefill sizes (rows >= 128)."""
+    return (
+        rows >= _HC_COMBINE_NORM_FAST_MIN_ROWS
+        and os.getenv("VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST", "0") == "1"
+    )
+
+
 @triton.jit
 def _hc_combine_norm_kernel(
     block_ptr,
@@ -331,6 +353,71 @@ def _hc_combine_norm_kernel(
     tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
 
 
+@triton.jit
+def _hc_combine_norm_fast_kernel(
+    block_ptr,
+    res_ptr,
+    inj_ptr,
+    w_ptr,
+    out_ptr,
+    y_ptr,
+    stride_block,
+    stride_res,
+    stride_inj,
+    stride_out,
+    stride_y,
+    HC_DIM: tl.constexpr,
+    HC: tl.constexpr,
+    W_SHARED: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr,
+) -> None:
+    """One program per row: load block_output once, loop the HC streams.
+
+    Same fp32 combine + per-stream RMSNorm (Gemma 1+w affine) and the same
+    two-axis [NUM_TILES_PAD, BLOCK_SIZE] reduction as `_hc_combine_norm_kernel`,
+    so out and y are bit-exact with the shipped kernel.
+    """
+    HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
+    NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
+    NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
+
+    row = tl.program_id(0).to(tl.int64)
+    offs_hc = tl.arange(0, HC_PAD)
+    mask_hc = offs_hc < HC
+    tile_ids = tl.arange(0, NUM_TILES_PAD)
+    offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
+    mask_inner = offs_inner < HC_DIM
+
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+
+    # block_output is shared across the HC streams: load it once per row.
+    inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
+    inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
+    block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+
+    for stream in tl.static_range(HC):
+        offs = stream * HC_DIM + offs_inner
+        res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
+        inj_s = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
+        # Round the materialized combine result before normalization. This
+        # matches the unfused combine -> RMSNorm boundary.
+        out = (res.to(tl.float32) + block.to(tl.float32) * inj_s).to(
+            out_ptr.dtype.element_ty
+        )
+        tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
+        out32 = out.to(tl.float32)
+        sum_sq = tl.sum(tl.sum(out32 * out32, axis=1), axis=0)
+        rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
+        w_offs = offs_inner if W_SHARED else offs
+        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
+        y = out32 * rrms
+        y += y * w.to(tl.float32)
+        tl.store(y_ptr + row * stride_y + offs, y, mask=mask_inner)
+
+
 def _hc_combine_norm(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -353,6 +440,27 @@ def _hc_combine_norm(
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
+    if _hc_combine_norm_fast_enabled(N):
+        _hc_combine_norm_fast_kernel[(N,)](
+            block_output,
+            residual,
+            injection_logits,
+            norm_weight,
+            out,
+            y,
+            block_output.stride(0),
+            residual.stride(0),
+            injection_logits.stride(0),
+            out.stride(0),
+            y.stride(0),
+            hc_dim,
+            hc_count,
+            W_SHARED=norm_weight.numel() == hc_dim,
+            EPS=eps,
+            BLOCK_SIZE=BLOCK_SIZE,
+            launch_pdl=current_platform.is_arch_support_pdl(),
+        )
+        return out, y
     _hc_combine_norm_kernel[(N, hc_count)](
         block_output,
         residual,

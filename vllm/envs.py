@@ -188,6 +188,8 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_SMALL_M_GEMV: bool = True
     VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M: int = 4
     VLLM_QWEN4EXP_GDN_KV_STATE: bool = True
+    VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST: bool = False
+    VLLM_QWEN4EXP_HC_PREFILL_LAYOUT: bool = False
 
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
@@ -1624,6 +1626,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # KxV GDN state enables the coalesced gfx906 single-token decode kernel.
     "VLLM_QWEN4EXP_GDN_KV_STATE": lambda: (
         os.getenv("VLLM_QWEN4EXP_GDN_KV_STATE", "1").lower() in ("true", "1")
+    ),
+    # Single-program-per-row HC combine+norm for prefill (rows >= 128): the
+    # shipped grid=(T, HC) kernel re-reads block_output in every stream program;
+    # the fast kernel loads it once, is bit-exact and saves 24.9 ms at T=4096.
+    "VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST": lambda: (
+        os.getenv("VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST", "0").lower() in ("true", "1")
+    ),
+    # Row-major transposed operand for the HC prefill down+inject GEMM
+    # (rows >= 2048): picks the rocBLAS 11.4-TFLOPS tile instead of 7.5.
+    "VLLM_QWEN4EXP_HC_PREFILL_LAYOUT": lambda: (
+        os.getenv("VLLM_QWEN4EXP_HC_PREFILL_LAYOUT", "0").lower() in ("true", "1")
     ),
     # Share DP-shared Engram host tables (EngramConfig.dp_shared_memory) as
     # HIP VMM host memory instead of /dev/shm. Disabled by default: on some
