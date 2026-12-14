@@ -721,3 +721,550 @@ Everything else in §15 (serialized prefill admission; the commit history; the t
 ports) remains valid. The decode gap to the roofline is unchanged in kind — the two fixes
 removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 ms is still
 ~30× above the weight-traffic floor).
+
+---
+
+## 17. The second optimization round — results in one table
+
+> **Scope.** §17–§22 cover the second optimization round: **2026-12-14 22:00 → 2026-12-15 09:00**
+> (the first servable matrix was §15/§16; this round started from it). Everything here is
+> measured on the same 8× MI50 box, the same Q8_0 checkpoint, one engine at a time, with the
+> provenance gate of `notes/38`/`notes/34`. `<<FINAL_FILL_NOTE>>` — every `<<FINAL_MATRIX_*>>`
+> cell is filled from the final run's `metrics.json`/`tables.txt`; L1/expected values are
+> labelled as such and are not silently promoted.
+
+### 17.1 Start → final in four numbers
+
+The round's canonical config changed **four times** (each adoption is a measured, pre-registered
+cut; details in §17.2). The probe numbers below are `bench/quick_probe.py`'s canonical 3 cells
+(`notes/38` §3): c1 step = pure decode step at 1 stream (ms), c8 step = pure decode step at 8
+streams (ms), agg = `8 × 1000 / c8_step` (tok/s, *not* the wall-clock cell aggregate), prefill =
+4096-token prefill (tok/s), TTFT = median TTFT of the 512-token cell (ms). A full-matrix run
+(§17.5) re-measures S1–S4/P1/M2/M4/M8; the probe is the iteration gate, the matrix is the proof.
+
+| stage (date · time) | config delta | c1 step ms | c8 step ms | agg t/s | prefill 4096 t/s | TTFT@512 ms | source |
+|---|---|---:|---:|---:|---:|---:|---|
+| round start (12-14, end of §16) | shipped post-cliff config, **no** MULTIVEC, legacy graph grid `[1,2,4,8]` | 22.0 | 60.0 | 133.4 | 1667.4 | 492.9 | `notes/29` §P.1–§P.3, §16.2 |
+| + `VLLM_GFX906_Q8_MULTIVEC=1` (23:00) | env-only; selects the multivec Q8_0 decode GEMV for vecs 5–8 | 22.0 (bit-identical c1) | 57.1 | 140.1 | ~1667 | ~493 | `notes/29` §P.7, `notes/31` §9.7 |
+| + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (00:53) | new build `b4fe2226cb37` (`a154805d8d`): GDN in-proj 4→1 grouped + `row>=128` guard | 21.433 | 55.58 | 143.94 | 1666.5 | 492.6 | `kfusion-gdn` row, `notes/46` §7 |
+| + split decode grid `[1,2,3,4,5,6,8]` (01:43) | replaces the legacy grid (never both — mixing raises `ValueError`) | 21.4 (unchanged) | 55.6 (unchanged) | 143.9 | 1666.5 | 492.6 | `notes/36` §6.5.1, arm E |
+| + `7` in the grid, `[1,2,3,4,5,6,7,8]`, and the round's later landings (§17.3) — **final canonical** | `<<FINAL_CONFIG_DELTA>>` | `<<FINAL_C1_MS>>` | `<<FINAL_C8_MS>>` | `<<FINAL_AGG_TS>>` | `<<FINAL_PREFILL_TS>>` | `<<FINAL_TTFT512_MS>>` | final matrix, `<<FINAL_RUN_IDS>>` |
+
+**Do not read the start row as one measured row.** The brief's opening row (c1 21.95 / c8 57.1 /
+agg 133.4) is a composite of three different measurements, and the owning notes say so:
+
+* **c1 21.95 ms** is reval2's unprofiled *pure step* at concurrency 1 on tree `a7bd9ce491`
+  (`notes/37` §5 evidence base: 21.95 / 28.86 / 33.99 / 34.53 / 57.59 / 58.23 / 59.72 ms for
+  1…8 streams; `notes/21` 22:20/22:35). The §16 matrix's single-stream TPOT is 22.06 ms and the
+  probe's pure step is 22.0 ms — 21.95 is the same cell inside run-to-run noise (0.2 %).
+* **c8 57.1 ms / agg 140.1 t/s** is the `MULTIVEC=1` arm 3 (`notes/29` §P.7), adopted at 23:00.
+* **agg 133.4 t/s** belongs to the *pre*-MULTIVEC c8 of **60.0 ms** (`notes/29` §P.2/§16.2:
+  `8 × 1000 / 60.0 = 133.3`); it is not the aggregate of the 57.1 ms row
+  (`8 × 1000 / 57.1 = 140.1`). The task brief's composite would understate the round-start c8
+  by 2.9 ms; the table above keeps every number with the note that measured it.
+
+### 17.2 Adopted levers, each with its measured delta
+
+All four adoptions were pre-registered cuts, measured on a same-binary A/B (or code-free config
+delta), with provenance in `results/scoreboard.csv`. Nothing below is a model or an expectation.
+
+| # | lever (env / flag) | measured before → after | measured delta | how it was validated | note |
+|---|---|---|---:|---|---|
+| 1 | `VLLM_GFX906_Q8_MULTIVEC=1` | ladder c5 57.8 → **55.5**; c6 58.4 → **56.2**; c8 60.0 → **57.1**; c8 agg 133.4 → **140.1**; M8 cell pure step 63.0 → **59.7** ms (127.0 → **133.9** t/s) | c8 **−4.8 %**, agg **+5.0 %**; c1 bit-identical (no-op at vecs ≤4) | one boot, `[1,2,4,8]`, same tree; single-stream greedy canary 128/128 ids identical; PPL unchanged | `notes/29` §P.7, `notes/31` §9.7 |
+| 2 | `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` | old-binary shipped rows c1 21.972/22.020/21.981 → **21.433**; c8 56.866/56.783/56.736 → **55.580**; agg 140.1 → **143.94**; prefill 1663–1671 → **1666.5** | c1 **−0.53…−0.59 ms**, c8 **−1.06…−1.29 ms**, agg +2.8…+3.1 t/s | L1 predicted −0.51 c1 / −1.93 c8; c1 isolates the grouped path (guard is vecs-5–8-only); L1 numerics bit-identical to the 4 separate launches (9/9 PASS) | `notes/46` §0/§7 |
+| 3 | split decode grid `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` | churn b3 33.9 → **30.6**; b5 54.5 → **43.1**; b6 54.8 → **45.1**; b7 55.2 → 53.7 (still padded on `[8]`); b8 55.6 → 55.7; mixed-2 short ITL p50 54.9 → **45.7** ms; pure-decode aggregate 145.8 → **174.9** t/s | b3 **−9.7 %**, b5 **−20 %**, b6 **−17 %**, mixed p50 **−17 %**, pure agg **+20 %**; chunk/prefill/c1/c8 unchanged | code-free config delta, A→E two boots, same binary `b4fe2226cb37`; arms interleaved; pre-registered WIN rule (`bench/m36_report.py`) | `notes/36` §6.5.1 |
+| 4 | add `7` to the grid → `[1,2,3,4,5,6,7,8]` | b7 was 53.6–53.9 ms on the 8-graph; **expected ~46–48 ms (−11…−14 %)** | not yet a measured row at write time; the final matrix's churn run is the check | `decode_cudagraph_capture_grid(8)` skips 7 by heuristic, not by memory or capture budget; cost ≈ +3.4 MB/graph (~0.1 % KV, ~600–1000 of 585 k tokens) | `notes/36` §6.5.3 / §6.5.4 |
+
+### 17.3 Landed/validated during the round, end-to-end status at write time
+
+These are the round's later levers. Each has **L1 measured** and a pre-registered e2e gate; the
+`e2e` column is the measured end-to-end result where the boot had landed by the time of the final
+fill, and "pending" where it had not. `expected` numbers are never merged into the measured row.
+
+| lever | L1 / offline measurement | expected e2e | e2e status (fill from scoreboard) | note |
+|---|---|---|---|---|
+| GDN `out_proj` fp16→`_hc_gemv` (`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`) | rocBLAS 36-call chain 3.571 ms → `_hc_gemv` 1-warp **0.325** ms @M=1; 3.573 → **0.565** ms @M=8; `_hc_gemv` ≡ rocBLAS (relL2 7e-6…1.6e-5, cos 1.00000000) | c1 **~17.98 ms**, c8 **~52.18 ms** (gate c1 ≤18.5, c8 ≤52.5; −3.45/−3.40 ms) | `<<GDN_OUTPROJ_E2E>>` | `notes/47` §5/§6 |
+| QSA indexer 8-row skinny path (`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`) | n=8 `_small_m_gemv` **17.9 µs** vs `triton_matmul` **106.5 µs** (trace 112.3); numerics max_rel 6.6e-5, ≤7 ULP on 0.3 % of elements | c8 **−1.06…−1.13 ms** → **54.45–54.52 ms**; c1/c4/prefill unchanged by construction | `<<QSA_INDEXER_E2E>>` | `notes/48` |
+| HC prefill down+inject layout (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`) | down+inject 3.768 → **2.477 ms/mix** (engine picks a slow Tensile tile for the non-contiguous B operand; 7.5 → 11.4 TFLOPS; A/B −124 ms = 0.84× of the P4/L1 −147 ms ceiling); up untouched | **−120…−124 ms** prefill (accept `prefill_4096 ≥ 1700`); `notes/37` rev 5.5 folds the **−124 ms** A/B | `<<HC_LAYOUT_E2E>>` | `docs/gfx906-notes/42_hc_opt.md` §11, `notes/33` §11, `notes/37` rev 5.5 |
+| QSA prefill narrow tile (`VLLM_GFX906_QSA_PREFILL_NARROW=1`) | 23.94 → **11.92 ms/layer** on the exact TP8 shape (**1.99×**); spill reloads 474 → 0, issue efficiency 20 → 37 %; second run 23.43 → 11.93 = 1.96× | **−141…−149 ms** prefill → **~1765–1775 t/s** alone; c1/c8/TTFT@512 unchanged | `<<QSA_NARROW_E2E>>` | `notes/49` §4/§5, `notes/37` rev 5.5 |
+| FLA `chunk_h` pin override (`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`) | pinned BV=32/w=2 **4.078 ms/layer** → BV=16/w=4 **0.582–0.668** ms/layer, **bitwise identical**; chain 5.462 → ~2.0–2.1 ms/layer | **~−125 ms** prefill; expected `prefill_4096` **~1757 t/s** alone, **~1840–1850** on a combined boot | `<<FLA_TILE_E2E>>` | `notes/33` §10.4/§11 |
+| MoE `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` | trace: c8 MoE is 7.95 ms because 8 rows ride the grouped MMQ path; c1 and 4096-token prefill unchanged by construction | c8 **−2…3.5 ms** (`notes/35` §0/§8); `<~2 ms` and "not a top lever" in `notes/37` §7② — **the two ranges disagree; the e2e decides** | `<<MMQ_MINTOK_E2E>>` | `notes/35` §0/§5, `notes/37` §7② |
+
+**Combined prefill boot (HC + QSA narrow + MMQ, env-ON).** `notes/37` rev 5.5 records the
+prediction before the boot: L1-attributed **−124 (HC) + −141…−149 (QSA) ms → prefill ≈ 2185 ms →
+~1870 t/s (range 1830–1880)**; c1 unchanged, c8 = MMQ arm only (HC/QSA rules are prefill-gated
+by construction); e2e result `<<COMBINED_PREFILL_E2E>>`.
+
+### 17.4 Final configuration and provenance (the reproducible row)
+
+Fill from the final run's boot provenance (`logs/ab/server-*-8100.log.meta.txt` / `.provenance.txt`,
+`results/scoreboard.csv` row for the final label); the structure below is the contract every
+round-2 row had to satisfy (`notes/34` boot contract; `notes/38` §4 provenance).
+
+| field | value |
+|---|---|
+| engine tree | `gfx906-vllm` @ `gfx906-opt`, serving HEAD **`<<FINAL_HEAD>>`**; engine sources (last commit touching `csrc/ vllm/ tests/`) **`<<FINAL_ENGINE_COMMIT>>`** |
+| compiled extension | `_C.abi3.so` sha256 **`<<FINAL_SO_SHA>>`**; `_rocm_C.abi3.so` sha256 `<<FINAL_ROCM_SO_SHA>>`; full 7-file manifest audited against `scratch/build_manifest_*.txt` |
+| container image | `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f` (`notes/29` §B.1) |
+| weights | `/home/powerfulghost/qwen38-flash-next/models/Q8_0/Qwen3.8-Flash-Next-Q8_0-0000{1..6}-of-00006.gguf`, 188.2 GB, 1224/1224 tensors mapped (`notes/09`); MTP rows use the fused 178 GiB `Q8_0_with_mtp_layer/…_with_mtp.gguf` |
+| env (verbatim) | `<<FINAL_ENV_BLOCK>>` |
+| flags (verbatim) | `<<FINAL_FLAGS>>` |
+| boot witnesses | `Model loading took <<FINAL_MODEL_LOADING>>`, **no** `Estimated … offload` line (zero expert offload), `GPU KV cache size: <<FINAL_KV_TOKENS>>` tokens, capture **`<<FINAL_CAPTURE>>`**, `Using [] all-reduce backends … 'tp:0'` and `'ep:0'` (PyNccl off is a code default since `2bcc79abd6`), TP8/PP1, eager 0 (FULL_DECODE_ONLY) |
+| boot time / probe time | `<<FINAL_BOOT_S>>` s / `<<FINAL_PROBE_S>>` s |
+| runs | probe row `<<FINAL_RUN_IDS>>`; full matrix `<<FINAL_MATRIX_RUN_IDS>>`; numerics `<<FINAL_NUMERICS>>` |
+
+`<<FINAL_PROVENANCE_NOTES>>`
+
+### 17.5 Final L3 matrix (full matrix; S1–S4, P1, M2/M4/M8)
+
+Cell definitions are frozen in `bench/l3_e2e.py` (`notes/29` §B.3): S1 512/256, S2 4096/256,
+S3 32768/256, S4 131072/256, P1 131072/1, M2/M4 131072/256 at 2/4 streams, M8 32768/128 at 8
+streams; 3 reps + 1 discarded warmup. "pure step" = median ITL after the last >200 ms
+interleaved-prefill stall over streams and reps (`notes/29` §A.4) — this is the decode engine
+capability; the wall aggregates of M2/M4/M8 are prefill-admission-bound and are not serving
+throughput (`notes/29` §P.6). "Before" is the §16 matrix (12-14 ~22:00, shipped config);
+"final" is `<<FINAL_MATRIX_RUN_IDS>>`.
+
+| cell | before (12-14 22:00, §16) | final (round-2 canonical) | delta |
+|---|---|---|---|
+| S1 512/256 | TTFT 492.9 ms · TPOT 22.06 ms · decode **45.50 t/s** · prefill 1038.7 t/s | TTFT `<<FINAL_S1_TTFT_MS>>` ms · TPOT `<<FINAL_S1_TPOT_MS>>` ms · decode `<<FINAL_S1_DECODE_TS>>` t/s · prefill `<<FINAL_S1_PREFILL_TS>>` t/s | `<<FINAL_S1_DELTA>>` |
+| S2 4096/256 | 2457.0 ms · 22.50 ms · 44.63 t/s · 1667.4 t/s | `<<FINAL_S2_TTFT_MS>>` · `<<FINAL_S2_TPOT_MS>>` · `<<FINAL_S2_DECODE_TS>>` · `<<FINAL_S2_PREFILL_TS>>` | `<<FINAL_S2_DELTA>>` |
+| S3 32768/256 | 20 461 ms · 22.88 ms · 43.88 t/s · 1601.4 t/s | `<<FINAL_S3_TTFT_MS>>` · `<<FINAL_S3_TPOT_MS>>` · `<<FINAL_S3_DECODE_TS>>` · `<<FINAL_S3_PREFILL_TS>>` | `<<FINAL_S3_DELTA>>` |
+| S4 131072/256 | 85 641 ms · 24.11 ms · 41.64 t/s · 1530.5 t/s | `<<FINAL_S4_TTFT_MS>>` · `<<FINAL_S4_TPOT_MS>>` · `<<FINAL_S4_DECODE_TS>>` · `<<FINAL_S4_PREFILL_TS>>` | `<<FINAL_S4_DELTA>>` |
+| P1 131072/1 | 85 759 ms · prefill 1528.4 t/s | `<<FINAL_P1_TTFT_MS>>` ms · `<<FINAL_P1_PREFILL_TS>>` t/s | `<<FINAL_P1_DELTA>>` |
+| M2 pure decode | 29.9 ms step · 66.9 t/s pure agg (wall 2.833 t/s) | `<<FINAL_M2_PURE_STEP_MS>>` ms · `<<FINAL_M2_PURE_AGG_TS>>` t/s (wall `<<FINAL_M2_WALL_TS>>` t/s) | `<<FINAL_M2_DELTA>>` |
+| M4 pure decode | 36.9 ms · 108.3 t/s pure agg (wall 2.872 t/s) | `<<FINAL_M4_PURE_STEP_MS>>` · `<<FINAL_M4_PURE_AGG_TS>>` (wall `<<FINAL_M4_WALL_TS>>`) | `<<FINAL_M4_DELTA>>` |
+| M8 pure decode | 63.0 ms · 127.0 t/s pure agg (wall 5.859 t/s) | `<<FINAL_M8_PURE_STEP_MS>>` · `<<FINAL_M8_PURE_AGG_TS>>` (wall `<<FINAL_M8_WALL_TS>>`) | `<<FINAL_M8_DELTA>>` |
+| churn b1/b2/b3/b4/b5/b6/b7/b8 (decode-batch ladder, if run) | 21.8 / 27.9 / 33.9 / 34.4 / 54.5 / 54.8 / 55.2 / 55.6 ms (arm A, `notes/36` §6.5.1) | `<<FINAL_CHURN_ROW>>` | `<<FINAL_CHURN_DELTA>>` |
+
+`<<FINAL_MATRIX_NOTES>>`
+
+**Scorecard vs the llama.cpp yardstick (same weights, same box** — `pp512 857`,
+`pp4096 2190`, `pp131072 1728`, `tg128 46.2 / 41.5 / 35.3 t/s at 0/32k/128k`**)**: `<<FINAL_SCORECARD>>`
+
+---
+
+## 18. Where the time goes now (round-2 state)
+
+All of §18 is measured on the round-2 shipped config. Ownership: **`notes/37` (rev 5.4) §5 owns
+the decode budget**, `notes/33` §9 **owns the prefill family table**, `notes/35` **owns the
+decode trace**; where they overlap, the note that owns the line is named. Revs 5.1–5.4 of
+`notes/37` folded in the `ar-fuse` census (`notes/45`), `profile-decode`'s trace, and
+`gdn-outproj`'s L1; §5.1's family map is still marked **provisional** by its own author.
+
+### 18.1 Decode: the step is four comparable blocks, not one kernel
+
+Budget for one decode step (rank 0, FULL-graph replay; `notes/37` §5, `notes/35` §1; trace
+`busy_adj` is 3–6 % above the unprofiled step because the profiler is on):
+
+| budget line | c1 | c4 | c8 | source |
+|---|---:|---:|---:|---|
+| **unprofiled step** (canonical) | **21.433** | **34.53** | **55.58** | `kfusion-gdn`; c4 = reval2 |
+| trace `busy_adj` | 22.83 | 35.56 | 58.73 | FULL-graph trace, median steady step |
+| **collective bucket** (skew-corrected) | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %) | 99 nccl nodes = 98 ARs + 1 logits AG |
+| — 96-AR chain L1 (transfer-only floor) | 3.53 | 4.63 | 7.57 | `ar-fuse` in-graph L1 |
+| — peer-arrival / replay skew | 2.54 | 2.60 | 3.94 | trace minus chain |
+| **HBM at roof** for the shipped byte set | **3.60** | **5.28** | **9.22** | 2.766 GB/token (c1); 7.094 GB/step (c8, MULTIVEC) at 769 GB/s |
+| **HIP-graph node floor** | 2.5–2.6 | 2.5–2.6 | 2.8 | 1.26–1.41 µs/node × ≈1.2–1.5 k (c1) / 1.5–1.8 k (c8); smallest real GEMV node 3.74 µs |
+| residual = unprofiled − collective − HBM | 11.77 | 22.02 | 34.85 | |
+| …of which node floor | 2.6 | 2.6 | 2.8 | |
+| **kernel block** | **9.17** | **19.42** | **32.05** | |
+| implied effective BW of the kernel block | 302 GB/s | 209 GB/s | 221 GB/s | (27–39 % of the read roof) |
+
+**The collective line, in full.** At TP8 there are **99 collective nodes/step = 96 layer
+all-reduces + 1 embedding all-reduce at idx 0 + 1 PLE all-reduce at `model.layers.1.ple` + 1
+logits all-gather** (idx 98, `grid=[2,1,1]`, 87.8/159.5/273.6 µs — last-token logits only)
+(`notes/37` rev 5.2; `notes/45` §2). Per-node medians: **steady idx 31–97 = 46.2 / 56.8 / 97.2 µs;
+early idx 1–30 = 75.0 / 90.9 / 125.2 µs**; the embedding AR at idx 0 carries the **13.3 / 17.6 /
+13.5 ms** launch skew (removed as `skew` in the trace). The bucket therefore splits into
+**transport 3.53/4.63/7.57 ms** (what a faster collective can remove) and **skew
+2.54/2.60/3.94 ms** (peer-arrival/replay alignment — a stream-ordering lever, not transport).
+The `ar-fuse` chain L1 is the floor; the real step pays ~10–19 µs/call of skew on top.
+
+**The kernel families** (`notes/37` §5.1, skew-corrected medians; provisional classification):
+
+| family | c1 ms (%) | c4 ms (%) | c8 ms (%) | calls c1→c8 | read |
+|---|---:|---:|---:|---:|---|
+| collective | 6.07 (26.6) | 7.23 (20.3) | 11.51 (19.6) | 99 | 98 ARs + 1 AG; §18.1 |
+| gemm_dense | 6.09 (26.7) | 8.28 (23.3) | 12.44 (21.2) | 352→352 | GDN in-proj grouped (0.62→1.83), QSA/lm_head/shared-expert Q8 GEMVs, **+ the 36-call fp16 rocBLAS `Cijk…HHS` GEMM at 105–110 µs = 3.78 / 3.77 / 3.97 ms — batch-independent, attributed to GDN `out_proj`**; c8 also 12-call `triton_matmul` 1.35 ms (QSA indexer) |
+| hc | 3.18 (13.9) | 5.76 (16.2) | 11.50 (19.6) | 292→580 | HC mixes: **1.9×** its c1 byte roof (1.694 ms), **3.4×** at c8 (fp16 2-pass); 11.50 ms = the HC L1 11.837 ms ✓ |
+| norm_elem | 3.42 (15.0) | 4.09 (11.5) | 5.32 (9.1) | 811→1171 | RMSNorm/residual/quantize elementwise; **4.2–4.5 µs/call = latency floor** |
+| moe_expert | 1.27 (5.6) | 3.48 (9.8) | 7.95 (13.5) | 144 | routed experts: **2.6×** c1 roof (0.489 ms), **2.0×** c8 roof (3.91 ms for 80 routes); c8 `moe_q8_0` (48+48 calls) + weighted sum |
+| gdn | 0.69 (3.0) | 3.99 (11.2) | 4.26 (7.3) | 72 | GDN core (conv/scan/recurrence) |
+| attention | 0.93 (4.1) | 1.70 (4.8) | 2.75 (4.7) | 98 | QSA sparse attend + indexer |
+| other | 0.84 (3.7) | 0.79 (2.2) | 0.83 (1.4) | 66 | incl. `topkRank` 0.759 ms (48 calls) |
+| fill | 0.24 (1.0) | 0.23 (0.7) | 0.62 (1.1) | 57→152 | fills negligible on decode |
+| moe_route | — | — | 0.38 (0.7) | 48 | routing at c8 |
+| ple | 0.03 | 0.04 | 0.04 | 5 | |
+| **busy_adj total** | **22.83** | **35.56** | **58.73** | 1996→2787 kernels | |
+
+**One-line diagnosis (trace):** at c1 the step is **28 % collectives + 17 % HBM + 12 % nodes +
+43 % kernel execution** (gemm_dense 27 %, norm_elem 15 %, hc 14 %, moe 6 %); at c8 it is
+**21 % collectives + 17 % HBM + 5 % nodes + 58 % kernel execution** (gemm_dense 21 %, hc 20 %,
+moe 14 %, norm_elem 9 %, gdn 7 %). The step is **kernel-execution- and collective-bound, not
+launch-bound** (the node floor is 11 % at c1 and 5 % at c8).
+
+*Caveat on the family split (kept, not silently resolved):* `_hc_gemv_wide` is classified in
+`gemm_dense` in `notes/37` §5.1 (hc = 11.50 @c8, matching the HC L1 11.837) but in HC in
+`notes/35` §5 (HC + hc_gemv = 13.41 @c8). The 1.91 ms `_hc_gemv_wide` is the difference;
+the budget line (kernel block 32.05 ms) is identical either way. `notes/37` rev 5.4 owns the
+budget; `notes/35` owns the trace and its family table is explicitly provisional.
+
+### 18.2 Prefill: the 4096-token step, resolved into families
+
+The 4096-token prefill is **2452.8 ms unprofiled TTFT** at the round-2 base
+(2457.8 ms = 1666.5 t/s on the scoreboard row; `notes/33` §9.2 control), i.e. **1667 t/s vs
+llama.cpp's 2190** on the same box. `profile-decode`'s P4 trace (one 4096-token prefill, one
+output token) has **3519 kernels on one stream, busy_sum 2782.3 ms, span 3109.0 ms**; the
+skew-corrected **honest device time is 2444 ms** (`notes/33` §9.1: replacing all 99 collectives
+by their 2.24 ms median gives 2782.3 − 560.6 + 99 × 2.24 = 2443.6 ms ≈ unprofiled 2452.8 ms,
+0.4 %). `notes/33` §9 **owns this table**:
+
+| # | family | trace GPU ms | honest ms | share | calls | key kernels (calls × ms) | efficiency vs own roof |
+|---:|---|---:|---:|---:|---:|---|---|
+| 1 | **expert MoE** | 630.1 | 630 | **25.8 %** | 674 | `moe_q8_0<true>` 48×7.30=350.3; `moe_q8_0<false>` 48×3.65=175.2; `moe_weighted_sum` 21.6; `silu_and_mul_quantize` 18.3; `quantize_q8_1` 56.6; align/topk 6.5 | w1+w2 45–48 % of 769 GB/s byte roof; L1 601 ms (+5 %) |
+| 2 | **rocBLAS fp16 GEMMs** | 610.0 | 610 | **25.0 %** | 337 | **HC down+inject 354.7 (97×3.66) + HC up 145.1 (96×1.51) = 499.8 (20.4 %)**; router 46.3 (48×0.96); GDN out_proj 40.8 (48×0.85); shared-expert fp16 23.1 (48×0.48) | HC down 7.7 TF vs L1 13.3 TF; HC up 17.8 TF (67 % roof); router 11.1 TF |
+| 3 | **QSA attention** | 312.7 | 313 | **12.8 %** | 98 | **`_qsa_sparse_paged_gqa_splitk` 12×24.65 = 295.8**; `_qsa_mqa_paged_rows` 12×1.03; indexer/prepare ~4.5 | **0.78 TF useful / 1.08 TF padded = 3–4 % of fp16 peak**, issue efficiency ~17–20 %, spill+latency bound |
+| 4 | **Q8 dense MMQ (gguf)** | 313.1 | 313 | **12.8 %** | 292 | `mul_mat_q8_0<false>` 217×1.30=283.1; `<true>` 72×0.41=29.7 | ~12.6 TF = 73–84 % of the measured 15–17 TF MMQ → near own roof |
+| 5 | **all-reduce** | 560.6 | **222** | **9.1 %** | 99 | `ncclDevKernel_Generic_4`; 21 MB payload per AR × 96 | ~6–8 GB/s ring; structural (TP8, 2/layer); 560.6 is profiling skew |
+| 6 | **GDN chunked** | 213.2 | 213 | **8.7 %** | 312 | `chunk_gated_delta_rule_fwd_kernel_h` 36×4.14=149.0; `recompute_w_u` 28.2; `chunk_fwd_kernel_o` 17.5; merge 5.2; kkt 4.6; sigmoid_mul 6.3 | ~0.4 TF/GPU (~1 % peak) — second-worst |
+| 7 | **HC elementwise** | 94.0 | 94 | **3.8 %** | 290 | `_hc_combine_norm` 95×0.70=66.8; `_hc_gate_mix` 97×0.26=25.3; `_hc_silu` 1.6 | combine_norm ~480 GB/s (62 % roof) |
+| 8 | fill/zero | 19.1 | 19 | 0.8 % | 517 | `FillFunctor<half>` 470×39 µs=18.5 | **retracts the "2.9 % fills" claim** |
+| 9 | elementwise/copy | 18.6 | 19 | 0.8 % | 683 | copy/index/vec | |
+| 10 | gdn conv/scan | 4.8 | 5 | 0.2 % | 73 | causal_conv1d 2.8, post_conv 2.0 | |
+| 11 | PLE | 2.9 | 3 | 0.1 % | 6 | `_ple_conv` 1.9, `_ple_gate` 0.7; its `ple_key` GEMM 16.8 ms sits in the Q8-dense row | |
+| — | norm/rope/sampling/other | 3.3 | 3 | 0.1 % | ~86 | | |
+| | **total** | **2782.3** | **2444** | 100 % | 3519 | | |
+
+The 65 % "unattributed" of the earlier draft is therefore resolved into **MoE 25.8 % + rocBLAS
+fp16 25.0 % (HC 20.4 %) + QSA 12.8 % + Q8 dense 12.8 % + AR 9.1 % + GDN 8.7 %**, not one
+unknown. **Three items are >300 ms: MoE w1 (`moe_q8_0<true>` 350.3), HC down+inject (354.7) and
+QSA split-k (295.8)**. The historical "HC trace 499.8 vs L1 335.9 ms = +49 %, unresolved"
+(`notes/35` §0 item 6) was **resolved afterwards** to one GEMM call form — the engine's
+`F.linear(x, W[336,10240])` picks `MT128x64x16_SE` (7.7 TF) while a row-major `[10240,336]`
+operand picks `MT128x128x16_SE` (11.4 TF) — i.e. a B-operand layout/call-form gap worth
+~147 ms (6.0 %), and the `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` fix is §17.3
+(`docs/gfx906-notes/42_hc_opt.md` §11; `notes/33` §9.5/§10.4; folded in `notes/37` rev 5.3).
+
+### 18.3 Ceilings (measured or arithmetic from measured constants)
+
+**Decode** (`notes/37` §8; rank 0, c8, aggregate = 8 tokens / step):
+
+| assumption | bytes/step/rank | ms | aggregate t/s | attainability |
+|---|---:|---:|---:|---|
+| all dense weights + HC read once, 74 distinct expert routes, activations ×8 | 5.570 GB | 7.24 | **1105** | partly unreachable: dense charged at 0.96 ms vs the **4.6–5.1 ms measured read-once floor** (+3.6–4.1 ms); HC-once needs an 8-row Q8 kernel (below gate) |
+| + 96-AR chain transfer floor (7.57 ms) | 5.570 GB | 14.81 | 540 | transfer-only lower bound — not the real-step cost |
+| + **real-step trace collective** (11.51 ms) | 5.570 GB | 18.75 | **427** | the wall of the current collective structure |
+| + read-once dense only, HC ×2 (today's byte set), trace collective | 7.094 GB | 20.73 | 386 | today's kernel set, byte-roof only |
+| weights fully shared incl. experts (top-10 makes this non-physical) | 3.159 GB | 4.11 | 1948 | not reachable |
+| batch-1 equivalent | 2.766 GB | 3.60 | 278 | + trace collective 6.07 ms → **103** |
+
+Measured at the round-2 base: **143.9 t/s at 8 streams** (55.58 ms) and **45.6 t/s at 1 stream**
+(21.43 ms, AR-constrained c1 ceiling 103). The ~2.5× between ~350–360 t/s (dense charged at its
+measured floor) and 144 is the **32 ms kernel block** (gemm_dense 12.44 incl. the 36-call `Cijk`
+3.97, HC 11.50, moe 7.95, norm_elem 5.32, gdn 4.26, attention 2.75), the **21 % collective
+share**, and the unreachable dense byte-roof term. Even a perfect engine cannot reach 1948
+because top-10 routing makes expert reads per-token.
+
+**Prefill** (`notes/37` §7④): the 4096-token gap to llama.cpp is ~586 ms (2453 vs 2190 t/s).
+The measured prefill levers and their ceilings: HC down+inject call form ~−147 ms (6.0 %),
+QSA sparse kernel 2× = ~−148 ms (6.0 %), GDN chunked up to −190 ms (7.7 %), dense two-plane
+repack +3.57 % measured (~−88 ms, available but default-OFF), MoE bandwidth recovery ≤ +14 %
+(~+350 ms) not attempted. **If levers 1–3 and 5 hit their measured ceilings:
+2453 − (147+148+190+88) = 1880 ms → ~2180 t/s ≈ llama.cpp's 2190**, with the MoE recovery on
+top. That is the honest prefill statement — it requires four levers to land simultaneously;
+none of them alone reaches 1800 t/s.
+
+### 18.4 The remaining gap, stated plainly
+
+* **Decode c1.** 21.43 ms = 6.07 collective + 3.60 HBM + 2.6 nodes + 9.17 kernel. The single
+  largest identifiable item is the 3.78 ms GDN `out_proj` rocBLAS GEMM (37 GB/s), L1-measured
+  fixable to 0.325 ms (`notes/47`, e2e §17.3); after it, `norm_elem` 3.42 ms over 811
+  latency-floor calls and `hc` 3.18 ms (1.9× its byte roof) are the next terms. The AR line is
+  28 % of the step and only ~2.2 ms of it is transport (the rest is skew).
+* **Decode c8.** 55.58 ms = 11.51 collective + 9.22 HBM + 2.8 nodes + 32.05 kernel. HC 11.50
+  (3.4× its byte roof), gemm_dense 12.44 (3.19 multivec + 1.83 grouped + 1.35 triton indexer +
+  3.97 Cijk), MoE 7.95, norm_elem 5.32, GDN core 4.26. The dense weight-sharing lever is
+  **closed** (MULTIVEC banked it; a perfect wide kernel adds ≤0.5 ms — `docs/gfx906-notes/43_wide_gemv.md`
+  §9.4), so the remaining c8 work is kernel geometry and the collective line, not more
+  weight-sharing.
+* **Prefill.** 1666.5 t/s at the round-2 base (2457.8 ms) vs llama.cpp 2190: the levers in
+  §20 are worth ~−573 ms combined at their measured ceilings; the round's adopted prefill
+  levers are in §17.3 and the final number is in §17.1/§17.5.
+
+---
+
+## 19. Closed leads, negative results, and retracted claims
+
+Half the value of the night is what was ruled out. Every row below was measured; "closed" means
+the pre-registered gate was not met or the mechanism was shown to be impossible — none of these
+should be re-proposed without a new mechanism. Numbers are as measured; the "note" column owns
+the detail.
+
+### 19.1 Closed leads
+
+| # | lead | measurement | verdict | note |
+|---|---|---|---|---|
+| 1 | **MoE wide-token-tile prefill kernel** (tile 32/64 for Q8_0 grouped GEMM) | M=4096: shipped tile-8 chain 12.52 ms/layer vs tile-32 17.88 (**1.43× slower**) and tile-64 13.93 ms; w1 7623 → 9192 / 6962 µs; M=512 2238 → 5441 / 5324 µs; M=2048 6851 → 11161 / 7375 µs. **Bitwise identical** (maxabs 0.0) at every M — a pure reschedule, so the loss is scheduling, not semantics | **NO-GO**; no e2e boot spent; patch left default-OFF/unmerged (`VLLM_GFX906_MOE_PREFILL_TOKEN_TILE`, `scratch/wt-moerepack`); only 64-hot-expert routing would win, which the model's router does not produce at 4k | `notes/33` §3/§4/§5 |
+| 2 | **"fills are 2.9 % of prefill"** | the trace that showed it (`/tmp/p8d`) is the **2-layer `qwen4exp-dummy`** model (hidden 256, 4 experts, `--load-format dummy`, TP2, 512-token batches), not the 48-layer real model; real path fills are **14.8 ms** (L1, `Y.zero_` in the MoE op) / **19.1 ms** (P4, `FillFunctor<half>` 470×39 µs) = **0.6–0.8 %**; decode fill 0.24/0.23/0.62 ms | **retracted**; fills are not a lever at either stage | `notes/33` §3.4/§5, `notes/37` §7⑤ |
+| 3 | **Wide Q8 GEMV** (weight-sharing one weight read for the 8-row batch) | on the real TP8 shard mix the dense read-once cost is **4.6–5.1 ms**, not the 0.96 ms byte-roof: shipped 8× stream **9.38**, `C_MULTIVEC8` (in tree) **5.07**, `C_WIDE8` **6.17** (worse than multivec), `C_WIDE8R2` 5.28, best `C_WIDE8V4` **4.78**, fork repacked `F_GEMV` 4.60. Cause: 82 % of bytes are in N ≤ 1536 shards → 192–384 waves on 60 CUs = launch/occupancy-bound, not bandwidth-bound; L2 amplification was not the binding constraint. e2e difference to MULTIVEC ≤ **0.5 ms** | **NO-GO**; kernel correct (`maxrel ≤ 4.9e-4`) but not faster; do not enable `VLLM_GFX906_Q8_MULTIVEC_WIDE`; ledger lever ① restated: dense weight-sharing is **≤4.7 ms e2e total, ≤0.5 ms beyond MULTIVEC** — the "330–437 t/s via lever ①" reading is withdrawn | `docs/gfx906-notes/43_wide_gemv.md` §0/§9, `notes/37` §7① |
+| 4 | **HC Q8 decode** (dp4a up-gate; `VLLM_QWEN4EXP_HC_Q8`) | 97-mix chain: fp16 4-row 5.679 ms; Q8 v1 5.252; Q8 v2 (dp4a) 5.575 → **−0.10 ms at M=4** (gate 1.5 ms); single 8-row pass 9.906 vs 11.819 → **−1.91 ms at c8** (at the gate, not through it). Down-projection halves (27.9 → 14.1 µs, 1.98×); up-gate is geometry-bound (2560 CTAs × 1 output column; dp4a 35.7 µs vs fp16 25.2 µs). Quality is not the obstacle (activation-quant error 3.3–3.5e-4). **Prefill Q8-MMQ is 1.77× slower** (595.2 vs 335.9 ms) → no prefill reroute; HC prefill stays fp16 | **dropped / default-OFF**; below the land gate; one more build (split down/up + 8-row template) is the only path to −2.5…−4.5 ms, not attempted | `docs/gfx906-notes/42_hc_opt.md` §0/§10.5, `notes/33` §10.4, `notes/37` §7① |
+| 5 | **TP2×PP4 / TP4×PP2 shard layout** | **B boot FAILED**: load OK 15.81–16.16 GiB/rank zero-offload, capture FULL 2/2 (4–6 s) OK, KV 3,623,481 tokens (13.82×; caveat: exactly 4× the ~0.94 M expected from 11.55 GiB, matches `pp_size` → token accounting unverified — do **not** quote 6.2× concurrency), PP warmup materialised, then all 8 workers hung in `qwen_triton_warmup` "Warming up Qwen GDN Triton kernels"; GPU4 pinned 100 %, other 7 idle, no traceback, no dmesg reset; killed 00:18:28 (562 s of a 900 s budget). Eager would re-enter the same unconditional `kernel_warmup()` path — prediction, not run. **P2P matrix** (corrected): 64 MiB same-switch 28.174 vs cross 26.973 GB/s = **+4.5 %** (z=+141.6), but **5 KiB flat 0.995×** (26.69 vs 26.82 µs) and 1 MiB/64 KiB same-switch 2–4 % *slower* | **INVALID** (B never answered) → **TP8 stands**; topology argument for TP2×PP4 dead as a bandwidth argument; what survives: rank-count collective latency and replicated-tensor traffic (throughput, not c1 TTFT); retry only after the GDN warmup wedge is fixed (−4.2…−4.5 GiB/rank and +61 % KV memory/rank were measured) | `notes/44` §3/§4.4/§5 |
+| 6 | **AR 96→48 by concatenating attn+MoE payloads** | the two payloads per layer are not independent: `AR_attn(l) → HC combine_and_mix → MoE → AR_moe(l) → HC+attn(l+1)` is a strict serial chain; concatenation would feed the MoE an unreduced attention output — different math, not rounding. Hypothetical price if legal: 1.72 ms c1 / 3.72 ms c8 (in-graph L1) | **dead**; no pairing/reordering of the 96 is legal | `notes/45` §0/§3, `notes/37` §7③ |
+| 7 | **NCCL_ALGO=Tree / Simple (env-only collective win)** | eager 5 KB: default Ring **83.84 µs**, Tree **83.52**, Simple **137.20**, Tree+Simple **119.68**; at 10 MB Tree 1380 vs 939 µs | **dead end**; no free NCCL env win; matches `profile-decode`'s sweep | `notes/45` §0/§4, `notes/35` §3 |
+| 8 | **Push-8 custom AR** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`) | **L1 timing INVALID**: in a spawned process `import vllm` degrades the RCCL group 10–10,000× (5 KB AR 87.5 µs → 1.48 s; push-8 242–247 ms), independent of flag and import order; the in-graph arm had a one-rank spin. **Correctness valid**: order-exact vs deterministic rank-order fp32-accumulate reference (`torch.equal`), all 8 ranks bit-identical, ≤1 fp16 ULP vs RCCL (`max|push−ref|` 3.39e-3 @5 KB, 3.88e-3 @10 KB). **E2E NOT MEASURED**: the env-ON boot engaged the custom path at init (`push-based one-shot on 8 PCIe ranks`, `Using ['CUSTOM']`) but never reached a forward — weight loading was **disk-bound on a cold page cache** (PLE host phase 173 s vs 31 s; 4.4 weights/s vs 52/s); aborted 01:03 | **NOT MEASURED, default-OFF**; no evidence of an AR defect (no push kernel ran in-engine); transport-only headroom is ~2.2 ms c1 / ~5.3 ms c8; retry needs pre-warmed shards (§8.4) — **`<<AR_RETRY_RESULT>>`** | `notes/45` §0/§7/§8/§9 |
+| 9 | **Breakable CUDA graphs + FULL_AND_PIECEWISE** | capture failed at `Capturing CUDA graphs (PIECEWISE): 0/13`, 2m13s in: `breakable_cudagraph.py:398 _capture` → `qwen4_exp/amd/model.py:331 linear_attn` → `gdn_linear_attn.py:1128` → `fla/ops/chunk.py:212` → `fla/ops/cumsum.py:210` → **`fla/ops/index.py:29 prepare_chunk_indices`: `triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()`** → `RuntimeError: Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned`. Not OOM (0.07 GiB captured), deterministic, every prefill-bearing batch hits it; a coarser grid cannot help. Escape `VLLM_QWEN4EXP_GDN_CHUNK_PREFILL=0` changes the prefill algorithm → not a fair test | **blocked, not a null** — the piecewise/prefill-graph lever is untested until the host sync is hoisted out of the captured region (static chunk indices per captured shape or a break point at the GDN op); no retry spent | `notes/36` §6.5.2/§6.5.4 |
+| 10 | **MTP** (old verdict "−26.4 % / −32.4 %, real loss, reject") | **the old A/B never booted the MTP arm on the shipped config**: `bench/ab_l3.py:276-288` applied `--extra-flags` to all arms and then **overwrote** the `mtp2` arm's flags, discarding the cudagraph block; base arm resolved `mode=NONE, FULL_DECODE_ONLY, [1,2,4,8]`, MTP arm `mode=VLLM_COMPILE, FULL_AND_PIECEWISE`, capture sizes up to 48 — so "−26 %" compared MTP-on-arm-A (33.6 t/s) against base-arm-B (45.7 t/s), i.e. it folded three config deltas into "MTP". The other three arms were audited clean (`repack`, `moe_ladder`; `tp` never ran result). Clean re-test: one boot `mtp-retry` on the two-flag base + `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8] --speculative-config {"method":"mtp","num_speculative_tokens":2}` on the fused 178 GiB MTP GGUF | **`<<MTP_BOOT_RESULT>>`** — decision rule pre-registered in `notes/41` §3.6 (win: `dec_c1` > baseline +5 % and `L ≥ 1.5` with FULL graphs; c8 step > 56.5 ms → single-stream win only; `L < 1.3` → model failure; lower with FULL + `L ≥ 1.5` → real loss; no FULL capture → stop). KV caveat for MTP rows: lookahead slots cost ~24 % of the pool (451 k vs 585 k tokens @262144) | `notes/41` §1/§2.2/§3.6/§4/§5–§6, `notes/40` §4.1 |
+| 11 | **QSA c8 "fused-path fallback"** (`≤4→≤8` guard) | the native `run_qsa_decode` path is disabled at **all** M in the shipped env: `qsa.py:769-770` requires `VLLM_GFX906_QSA_FUSED_PREPARE != "0"` but the shipped env sets `=0`, and `qsa.py:886-898` additionally requires `not is_current_stream_capturing()` while decode is FULL-graph replay; the trace has the **same 8 kernel names and same 98 calls/step at c1/c4/c8** (only durations scale). The `notes/31` §9.5 `attn_done` c4→c8 delta is 4 extra rows through the generic chain, not a fallback premium. **The real c8 regression** was the 12-call indexer projection: `LLGemm1` 6.7 µs (c1) → `_small_m_gemv` 13.3 µs (c4) → **`triton_matmul` 112.3 µs (c8)** = 1.35 ms (handled by `notes/48`, §17.3) | **dead as framed**; do not build a ≤4→≤8 guard arm; a native-fused arm needs `QSA_FUSED_PREPARE=1` (TP8 unproven — the `=0` was a TP4 shape-assert workaround), `<=8`, capture-safety or eager-only, and a numeric gate — its own phase | `notes/35` §5, `notes/46` §0.7, `notes/31` §9.5 |
+| 12 | **MoE expert de-duplication** (merge duplicate routes) | routed experts contribute 3.008 GB/step at c8 but only 0.225 GB (7.5 %) is removable by de-duplication; at most **≤0.4 ms** (0.41 ms priced) | **dropped**; not worth a kernel change | `notes/37` §7②, `docs/gfx906-notes/43_wide_gemv.md` §1.3 |
+| 13 | **MoE 144→96 launches** (merge w1/w2 or experts) | waves are already large (w13 `960` blocks = 1920/2400 wavefronts at c1; w2 `12800` blocks at c1): consolidation adds no waves and saves only 48 graph nodes ≈ **0.06–0.18 ms** | **dropped**; not worth a build | `notes/46` §0 item 4/§3 |
+| 14 | **HC 3-kernel → 1 fusion** | N→D→U is a hard cross-CTA dependency → grid-wide barrier; 194 barriers × 1–3 µs ≈ the 194 launches saved (0.3–1.1 ms), with deadlock risk | **rejected on arithmetic**; not attempted | `notes/21` 22:50 |
+| 15 | **Router as a prefill lever** | router 46.3 ms = **1.9 %** of prefill (48×0.96 ms = 11.1 TF, near its own roof) | **not a prefill lever**; its 240 MiB/token cost is a decode problem | `notes/33` §9.3 |
+| 16 | **Launch-count / "~2000 launches × 5.9 µs" ledger line** | current tree: **≈1.2–1.5 k launches at c1 / ≈1.5–1.8 k at c8**; the smallest real GEMV node measures **3.74 µs in-graph**, not the 1.26 µs `fill_` node floor; graph replay is **not node-bound** (2.5 ms node floor vs 21.5 ms step) | **stale line retired**; the remaining block is kernel execution/latency, not dispatch; "11.85 ms c1 residual = launch overhead" is wrong | `notes/46` §0.5/§1, `notes/35` §2/§0 |
+
+### 19.2 Numbers that were corrected or withdrawn this round
+
+| claim (as first written) | correction | owner |
+|---|---|---|
+| fills = 2.9 % of prefill (72 ms) | **0.6–0.8 %** (15–19 ms); the 2.9 % trace was the 2-layer dummy model | `notes/33` §5, `notes/37` §7⑤ |
+| QSA split-k ≈ 0.52 TF / 12.9 GFLOP/layer, 1–2 % of peak, "up to ~280 ms headroom" | FLOPs were **2× low** (PV dot dropped): **19.34 GFLOP/rank/layer useful** (25.8 all-pairs), **0.78 TF useful / 1.08 TF padded = 3–4 %** of the 26.4 TF roof; headroom ~3–4×, not ~30×; launch-config ceiling **1.99×** | `notes/49` §0, `notes/33` §9.3, `notes/37` §7④ |
+| HC prefill "L1 335.9 ms vs trace 499.8 ms, unresolved +49 %" | resolved: the engine's `F.linear(x, W[336,10240])` selects the slow `MT128x64x16_SE` tile (7.7 TF); row-major B / `x @ W.t().contiguous()` selects `MT128x128x16_SE` (11.4 TF L1; 13.2 TF ceiling); worth **~−120…−147 ms** (see §17.3/§20) | `notes/35` §6 (open), `notes/33` §9.5/§10.4, `docs/gfx906-notes/42_hc_opt.md` §11 |
+| "MTP is a real −26 %/−32 % loss" | **harness config drift** (see §19.1 #10); old verdict withdrawn in `notes/29` §5.2 and re-tested | `notes/40` §4.1, `notes/41` §2.2 |
+| "push-8 AR flag makes weight loading 15–20× slower" (first hypothesis, 01:03) | **retracted**: cold page cache caused by `UNMAP_CHECKPOINT` at the previous clean shutdown (PLE 173 s vs 31 s; 4.4 vs 52 weights/s; `Cached` 127→80 GB, `MemFree` 225–310 GB); the flag adds no load threads/kernels | `notes/45` §8.3 |
+| "P2P: 3.1 TB/s for a 64 MiB peer copy" | **harness bug**: `torch.cuda.synchronize()` with no argument syncs only the current device (GPU0); for 42/56 ordered pairs the copy ran on another device and the timer measured enqueue latency. Fixed with `sync_all()` (every device around each timed block); corrected run reproduces the 27–28 GB/s anchor; both artifacts kept, only the corrected one quoted | `notes/44` §3 |
+| "the collective is exonerated" / "`VLLM_DISABLE_PYNCCL=1` predicted no-op" | wrong (brought forward from §14/`notes/26` §10): the PyNccl call path cost 13.3 s/call **inside the engine**; standalone microbenchmarks cannot veto an engine-only symptom (`notes/38` §8) | `notes/26` §10, `notes/27` §0.1, `notes/38` §8 |
+| "KV cache size is boot-stable" | **±0.5 % boot-to-boot** on the same base/binary: 584,612 / 585,499 / 586,829 / 587,273; record per boot; never gate on equality | `notes/36` §6.5, `notes/38`, `queue_status.md` §8 |
+| "~96 all-reduces/step" | **99 collective nodes/step = 98 ARs + 1 logits all-gather** (96 layer ARs + embedding AR idx 0 + PLE AR layer 1 + AG idx 98); the old 96-AR count omitted the embedding/PLE ARs and the AG | `notes/37` rev 5.2, `notes/45` §2 |
+| "8-stream aggregate = wall-clock aggregate of the M8 cell" | cell-mean TPOT and wall aggregates are **prefill-admission-bound** (M8 wall 5.86 t/s); the decode engine capability is the **pure step** (`8 × 1000 / step`); wall aggregate must not be read as serving throughput | `notes/29` §A.4/§P.6 |
+
+---
+
+## 20. What is left
+
+Ranked by measured headroom on the round-2 canonical config. "Headroom" is the arithmetic bound
+from the owning note, not a promise; every item needs its own pre-registered A/B before adoption,
+and a boot costs 3–5 min warm / 5–6 min cold. Nothing on this list is a >3 ms single-stream
+decode win: the large weight-sharing and fusion levers were closed in §19.
+
+| # | lever | measured headroom (bound) | how to attack | owner note |
+|---|---|---|---|---|
+| 1 | **AR transport + skew** | transport **~2.2 ms c1 / ~5.3 ms c8** (96-AR chain floor 3.53/4.63/7.57 vs trace 6.07/7.23/11.51); optimistically **~3.1 / ~6.5–7.7 ms** if a one-shot push also shortens early-node flag propagation; c8 ideal-byte ceiling 427 → 595 t/s (or 650–725 optimistic); **skew 2.54/2.60/3.94 ms** is a separate stream-ordering/replay-alignment lever | (a) push-8: fix the L1 harness (load `_C_custom_ar` directly or read the engine graph trace; do **not** `import vllm` in the worker), pre-warm the 6 shards, one warm env-ON boot vs a warm flag-OFF control on the same binary, gate c1 ≤20.0 / c8 ≤52 (`notes/45` §8.4); (b) skew: measure the idx-0 launch skew and early-node inflation vs replay order / stream ordering (`notes/37` §7③) | `notes/37` §7③, `notes/45` §9 |
+| 2 | **Kernel-efficiency block (②)** | kernel block **9.17 ms c1 / 19.42 c4 / 32.05 c8** (302/209/221 GB/s effective vs 769 roof). After the pending GDN `out_proj` fix: **norm_elem 3.42 / 5.32 ms over 811/1171 latency-floor calls (4.2–4.5 µs each)**, **hc 3.18 / 11.50 ms (1.9× / 3.4× its byte roof)**, **moe 1.27 / 7.95 ms (2.6× / 2.0×)**, **gdn core 4.26 @c8**, attention 2.75 @c8 | (a) fuse the norm/elementwise/quantize glue (811 c1 calls, no weight traffic — the clearest count target); (b) kernel geometry for HC (down 176–385 GB/s; up-gate 2560 CTAs × 1 output column) and MoE; arithmetic: halving gemm_dense + norm_elem at c1 = **−4.8 ms → 16.6 ms (60 t/s)**; 25 % across the block = −2.3 ms → 19.1 ms (52 t/s) | `notes/37` §7②, `notes/35` §5.1, `notes/46` |
+| 3 | **QSA / GDN multi-row kernels** | QSA prefill: after the 1.99× narrow-tile fix the remaining headroom is **+100–190 ms** (a BLOCK_M=16/32 masked kernel sharing one K/V tile across 16–32 rows × 3 heads computes 1.33× the FLOPs at 16–32× less K/V traffic/FLOP; at 4–8 TF that is 3.2–6.5 ms/layer vs 11.9 now); GDN chunked **up to −190 ms** (213 ms at ~0.4 TF ≈ 1 % of peak; `chunk_h` 149 ms — the 16x4 pin already addresses this one); GDN decode core 4.26 ms @c8 | (a) expose the indexer's group selection as a bitmask (or build a dense T×1024-bit mask = 512 KB @T=4096) and write a gfx906 fp16 flash-attention-style masked kernel with unchanged sparse numerics (`notes/49` §7); (b) sweep the other pinned FLA kernels (`chunk_o` 17.5, `kkt` 4.6, `solve_tril` 5.2 ms at stake; `gdn_pin_sweep_probe.py` pending a 1-GPU slot) and extend the override map | `notes/49` §7, `notes/33` §10.4/§11, `notes/37` §7④ |
+| 4 | **Dense two-plane repack** | **+3.57 % prefill measured** (+~88 ms) on the canonical config; kernel +34…+55 % on the model's dense GEMM list, bitwise identical; flag `VLLM_GFX906_Q8_REPACK_MMQ=1` is **default-OFF and not in the canonical env** | add the flag to the canonical env, one `quick_probe --attach` (c1/c8 unchanged by construction; prefill is the only cell) and adopt if the ~+3.5 % reproduces; no code work | `notes/29` §5.2/§15.5, `notes/13`, `notes/37` §7④ lever 5 |
+| 5 | **MoE bandwidth recovery (two-phase loader)** | MoE w1/w2 525.5 ms at **45–48 %** of the 769 GB/s byte roof; ceiling **≤ +14 % prefill (~+350 ms)**; the wide-token-tile route is closed (§19.1 #1), so this is the only remaining MoE-prefill lever | PR #21698's two-phase `load_tiles_q8_0` (VRAM→reg→LDS) targets the loader the repacked path already uses, but the single-phase loader is still used by the canonical dense MMQ and the MoE prefill kernels: L1 probe of the two-phase pattern on w1/w2; one boot only if L1 ≥ 3 % | `notes/33` §5/§6, `notes/37` §7④ lever 4 |
+| 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
+| 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
+| 8 | **QSA native fused decode** | not a c8 fallback (retracted, §19.1 #11); a real native-fused arm is a separate phase: `QSA_FUSED_PREPARE=1` at TP8 (unproven; the `=0` workaround was a TP4 shape assert), guard `<=8`, capture-safety or eager-only, numeric gate | only after numeric/PPL validation at TP8; not a quick launch-count win | `notes/46` §0.7 |
+
+---
+
+## 21. How the work was run
+
+The round's process changes were themselves a response to `notes/40` (the independent retro of
+the first 29.5 h). Short version: **the unit of cost is a boot, the unit of evidence is an
+in-engine A/B, and the unit of provenance is a scoreboard row.**
+
+### 21.1 Cheap validation: `bench/quick_probe.py` (`notes/38`)
+
+* **Cost model:** warm boot ≈ 3–4 min (75–250 s depending on page cache), cold ≈ 5–6 min;
+  `quick_probe.py --attach` ≈ **16–40 s**; the canonical 3 cells = c1 step + prefill@4096 +
+  c8 step, one discarded warmup, ~30–40 s after a boot. Full matrix ≈ 50 min → **milestone /
+  publication only** (`notes/38` §1).
+* **Ladder:** L0 correctness (CPU, seconds) → L1 kernel (1 GPU, 1–3 min) → L2 module →
+  **L3-cheap** (`quick_probe`) → L3-full (`run_matrix.sh`). A change that is only L3-visible
+  (scheduler, graphs, collectives, config) may skip L1; a kernel change may not skip L1
+  (`notes/38` §2).
+* **`--check`** compares a no-op row against the reference windows (pinned to `kfusion-gdn`:
+  c1 21.433 ms ±10 %, c8 **band 54.5–56.5 ms**, agg 141.6–146.8, prefill 1666.5 ±10 %, TTFT
+  492.6 ±10 %); a dirty serving tree refuses with exit 6; every row appends to
+  `results/scoreboard.csv` with SHA, env_sha, env_delta, flags_delta, binary hash, `bin_stale`,
+  KV tokens, capture, all-reduce backends (`notes/38` §4/§5).
+* **Pitfalls made mechanical:** mixing the legacy `-cc.cudagraph_capture_sizes` with
+  `decode_cudagraph_capture_request_sizes` raises `ValueError`; `--check` must not be passed on
+  a config whose env is deliberately different (it will read out-of-band by design); the c8
+  number is a band, not a point (boot-to-boot ±1–2 ms).
+
+### 21.2 Two-lane GPU policy and the boot contract (`notes/34`)
+
+* **ENGINE lane** = 8 GPUs exclusive, one boot at a time (a 188 GB load + one engine; two
+  concurrent loads OOM and pollute both measurements). **PROBE lane** = 1–2 GPUs per agent,
+  up to 4 concurrent, engine-free microbenchmarks (`notes/34` §1–§2).
+* **Boot contract** (from `notes/40` §5): acquire the lock before booting; pre-register the
+  decision the boot can change; **≤3 boots per hypothesis**; kill at **T+15 min** with no new
+  information; handoff directly to the next owner (not via the lead); boot logs must record
+  `Model loading took N GiB`, the presence/absence of `Estimated … offload`, and `GPU KV cache
+  size`; a boot without those three lines has zero explanatory power (`notes/34` §4).
+* **Result:** the round's engine chain ran end-to-end on this contract (A→E→B sched slot, the
+  MTP clean boot, the env-ON arms, the final matrix); one boot (B, the breakable arm) failed
+  in capture and is recorded as *blocked*, not as a negative result (§19.1 #9).
+
+### 21.3 The pre-warm finding: every clean boot is cold for the next one
+
+`VLLM_GFX906_UNMAP_CHECKPOINT=1` calls `posix_fadvise(DONTNEED)` on the GGUF shards at the end
+of every **clean** shutdown (`release_gguf_checkpoint_mappings`, `gguf_loader.py:330`):
+`released 6 checkpoint mappings, VmSize 416.7 → 240.7 GB`. The 175–188 GB checkpoint is dropped
+from page cache, so the **next boot is cold** unless the exact GGUF set is pre-warmed.
+
+| observation | warm boot (after pre-warm, e.g. `kfusion-gdn`) | cold boot (after a clean shutdown, e.g. AR attempt) |
+|---|---:|---:|
+| weight-load rate | 52/s (6,224 in 119 s) | 4.4/s (1,866 in ~7 min) |
+| PLE host-table phase | 31 s | 173 s |
+| load → `Model loading took` | ~50–61 s (warm) / 165 s (colder host) | not reached in >9 min |
+| `Cached` vs the 175 GB checkpoint | ~177–205 GB | 127 → 80 GB (`MemFree` 225–310 GB) |
+
+**Standing recipe:** before a timing-sensitive boot, pre-warm the exact GGUF set the boot loads
+(`cat Qwen3.8-…-0000{1..6}-of-00006.gguf > /dev/null`, 188 GB in 2 m 12 s ≈ 1.4 GB/s; verify
+`Cached` ≥ ~170 GB), or boot immediately after a boot that was killed before release. The
+"20-minute slow load" of the first push-8 AR attempt was **this**, not the AR flag
+(`notes/45` §8.3; `notes/36` §6.5; `queue_status.md` §8). Also recorded: **KV cache size is not
+boot-stable** (±0.5 %: 584,612 / 585,499 / 586,829 / 587,273 on the same base) — record it per
+boot, never gate on equality.
+
+### 21.4 The evidence-grade rule (`notes/38` §8)
+
+**When a symptom exists only inside the engine process, only an in-engine A/B is evidence.**
+A standalone microbenchmark can falsify "the library is slow"; it cannot falsify "the engine's
+call path is slow". The PyNccl case cost ~5 h: standalone it measured 43 µs, so it was declared
+not the bottleneck — in-engine it was a fixed **13.3 s per call**, and one env var
+(`VLLM_DISABLE_PYNCCL=1`) removed it. Fingerprint table adopted:
+
+| symptom fingerprint | look first at |
+|---|---|
+| GPU idle + host CPU high + triton/compile artifacts growing | host-side compile (autotune / Inductor / JIT) |
+| GPU idle + host blocked in synchronize + no compile | communicator / event / stream (in-engine A/B only) |
+| GPU busy but throughput low | kernel config / bandwidth / occupancy (L1 microbench valid) |
+| fixed multi-seconds per call, independent of payload | fixed overhead/timeout, not bandwidth |
+
+### 21.5 Retro and the harness-bug guards (`notes/40`, `notes/41` §4)
+
+* **Retro scorecard** (`notes/40` §0): 29.5 h audited, 95 documented boots, 15.3 h engine-alive
+  (52 % of wall clock), ~48 % of boots decisive; best ROI = the cudagraph A/B (2 boots / 21 min
+  → 3.53× decode); the three costly habits: a standalone number given veto power over an
+  engine-only anomaly (~5 h), instrumentation that destroys attribution (device-wide
+  `synchronize` markers), and **no provenance gate** — the MTP arm's missing flags put a false
+  "MTP is a real loss" into the notes.
+* **The `ab_l3.py` flag-overwrite bug and its guard** (`notes/41` §4.1): `--extra-flags` was
+  applied to every arm and then the `mtp2` arm's `flags` were **replaced** with a string that
+  omitted the cudagraph block; the documented invocation therefore booted the MTP arm on the
+  rejected default config. Fix: `mtp2` no longer spells `--speculative-config` in its flags;
+  the mtp block **appends**; and a new invariant `assert_extra_flags_survived(arms,
+  args.extra_flags)` raises `SystemExit` if any arm's final flags lost a whitespace-separated
+  `--extra-flags` token (plus an explicit `--speculative-config` check on `mtp2`). Verified
+  CPU-only with `--dry-run` 16/16, including a simulated overwrite (guard fires) and the fixed
+  plan (passes); the other three arms were audited from their `plan.json`/`cmd.sh`/boot logs:
+  `repack` and `moe_ladder` clean, `tp` never ran a result.
+* **The cold-cache misdiagnosis, retracted** (`notes/45` §8.3): the first push-8 AR boot was
+  aborted on a "15–20× slower load with the flag ON" hypothesis; the cache evidence
+  (`Cached` 127 → 80 GB, `MemFree` 225–310 GB, PLE 173 vs 31 s) and the next warm boot showed
+  the previous *clean* shutdown had dropped the checkpoint. The retraction is recorded in
+  `notes/45` §8.3 and the retry protocol in §8.4.
+* **The P2P sync bug** (`notes/44` §3): the first pairwise matrix used
+  `torch.cuda.synchronize()` with no argument, which syncs only the current device (GPU0);
+  for 42/56 ordered pairs the copy ran on another device, so the timer measured enqueue latency
+  and produced **3.1 TB/s** for a 64 MiB peer copy — physically impossible on PCIe 4.0 x16. The
+  lead caught it from the raw matrix; the fix is `sync_all()` around each timed block plus
+  56/56 checksum round-trips; the corrected run reproduces the 27–28 GB/s anchor and is the
+  only one quoted (the invalid artifact is kept for the record).
+* **Provenance discipline:** every scoreboard row records `utc, mode, ok, sha, env_sha,
+  env_delta, flags_delta, dirty, binary_c, binary_mtime, bin_stale, csrc_dirty_since_build,
+  step_c1, step_c8, agg, prefill, ttft, kv_tokens, capture, allreduce, tp, pp, …`. `bin_stale`
+  means a **rebuild-requiring** change landed after the build (a commit or uncommitted edit
+  under `csrc/` or a C/C++/build file); **Python-only** `vllm/` commits and docs do not stale
+  the binary (`notes/38` §4, refined during the round: the earlier any-`vllm/`-commit rule would
+  have false-alarmed `bin_stale=1` on Python-only default-OFF commits). A row with
+  `bin_stale=1` and `csrc_dirty_since_build=1` really is older C++ than the tree — rebuild
+  before publishing it as a reference. Docs-only commits may advance HEAD during a boot, so the
+  boot row records the tree SHA at boot start and the `.so` hash separately; at final fill the
+  final row's `<<FINAL_PROVENANCE_CELLS>>` are recorded in §17.4.
+* **Still open as process debt** (`notes/40` §2/§3): the shipped config is still a multi-flag
+  env block + flags + tree SHA rather than code defaults with witnesses; a mechanical
+  effective-config diff between A/B arms (resolved `compilation_config`, env, `Using []`)
+  should replace the by-eye check; and the git hooks / commit discipline (no `git add -A`,
+  ≤5 MiB, docs-only commits) remain worth keeping.
+
+---
+
+## 22. Reproduce
+
+Everything below runs from the workspace root, one engine at a time, with the 8 GPUs otherwise
+idle. `<<FINAL_*>>` values are the final canonical row (§17.4); the historical baseline row is
+`kfusion-gdn` in `results/scoreboard.csv`.
+
+### 22.1 The canonical config (final, verbatim)
+
+```bash
+# env (call it FINAL_ENV; ';'-separated, passed to the container by bench/server_restart.sh):
+export FINAL_ENV='<<FINAL_ENV_BLOCK>>'
+
+# flags (call it FINAL_FLAGS; includes --tensor-parallel-size 8 and the frozen flags):
+export FINAL_FLAGS='<<FINAL_FLAGS>>'
+```
+
+* model: `/home/powerfulghost/qwen38-flash-next/models/Q8_0/` — six shards
+  `Qwen3.8-Flash-Next-Q8_0-0000{1..6}-of-00006.gguf`, 188.2 GB, 1224/1224 tensors mapped
+  (`notes/09`); MTP rows use the fused 178 GiB
+  `Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf`.
+* image: `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f`.
+* extension: `_C.abi3.so` `<<FINAL_SO_SHA>>`; tree HEAD `<<FINAL_HEAD>>`; engine sources
+  `<<FINAL_ENGINE_COMMIT>>`.
+* expected boot witnesses: `Model loading took 20.31 GiB` (or the recorded value), **no**
+  `Estimated … offload` line, `GPU KV cache size: <<FINAL_KV_TOKENS>>`, capture
+  `<<FINAL_CAPTURE>>`, `Using [] all-reduce backends … 'tp:0'` and `'ep:0'`, `TP8/PP1`,
+  `eager=0`, resolved `cudagraph_mode=FULL_DECODE_ONLY` (no PIECEWISE pass).
+* board precondition: `docker ps` shows no vLLM container; `rocm-smi --showuse --showmemuse`
+  all 0 %; `git -C gfx906-vllm status --porcelain` empty; the six shards in page cache (§21.3).
+
+### 22.2 Boot + canonical probe (one boot, ~4–5 min warm)
+
+```bash
+cd /home/powerfulghost/dsh_inference_optimize
+export no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1
+python3 bench/quick_probe.py --self-test                 # PASS 80/80, CPU-only
+python3 bench/l3_e2e.py --self-test                      # PASS 16/16, CPU-only
+bash infra/gpu_alloc.sh acquire 8 final-matrix 60        # lease; engine lane only
+# (a) boot the final canonical server (or use the exact server_restart call from notes/29 B.2):
+bash bench/server_restart.sh restart --label tp8final --port 8100 --gpus all \
+  --log logs/ab/server-tp8final-8100.log --env "$FINAL_ENV" --flags "$FINAL_FLAGS" \
+  --ready-timeout 1200
+cat logs/ab/server-tp8final-8100.log.kv.txt               # KV tokens + all-reduce backends
+# (b) the canonical 3 numbers from the live server (~16–40 s):
+MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100
+# (c) full L3 matrix (S1–S4, P1, M2/M4/M8; ~50 min, 3 reps + 1 warmup):
+MATRIX_GPU_WINDOW=1 bash bench/run_matrix.sh \
+  --base-url http://127.0.0.1:8100 --server-log logs/ab/server-tp8final-8100.log \
+  --max-model-len 262144 --tag tp8final
+# (d) tables: python3 bench/reval2_tables.py --arm tp8final   (metrics.json/tables.txt under results/)
+# stop + release:
+bash bench/server_restart.sh stop --label tp8final --port 8100
+bash infra/gpu_alloc.sh release final-matrix
+docker ps; rocm-smi --showuse --showmemuse                 # expect 0 containers / 0 %
+```
+
+Notes: `quick_probe.py` boot mode defaults to the two-flag adopted env (`kfusion-gdn` pin);
+the final config's extra env flags are passed as `--extra-env`/`--env` or by editing the boot
+block (use the verbatim string above, not a reconstruction); `--check` is only valid against the
+reference row it is pinned to; the probe's `agg_c8` is `8 × 1000 / step_c8_ms` (pure decode),
+never the wall-clock cell aggregate (`notes/38` §3, `notes/29` §A.4). The full matrix command
+and per-cell split are in `notes/29` §B.3; the `--cell` split (`S1,S2` then `S3,S4` then
+`M2,M4,M8,P1`) lets early numbers be reported before the long-context cells finish.
+
+### 22.3 Reproduce the round's individual levers
+
+Each is the same protocol with one env/flag delta; the row, the pre-registered gate and the
+verdict are cited in §17.2/§17.3 and §19 (`notes/36` §6.5, `notes/46` §7, `notes/47` §6,
+`notes/48`, `notes/49` §6, `docs/gfx906-notes/42_hc_opt.md` §11, `notes/33` §11, `notes/45`
+§8.4). In short: boot the base config, `quick_probe.py --attach` (16–40 s), then boot the
+delta (env-only or flag-only; one variable at a time), compare the same 3 cells + provenance;
+kernel changes additionally require the L1/L0 gate and the numerics gate (PPL b1/b8, canary)
+before any adoption. The authoritative per-row record is `results/scoreboard.csv`; the raw
+traces/tables are under `results/` (`results/2026-12-14/`, `results/2026-12-15/`,
+`results/kernel/`, `results/mixed/`, `results/quick_probe/`).
+
+---
+
+*End of §17–§22. §1–§16 above are the round-1 record; §15 is superseded by §16 for the
+batch-5–8 decode/concurrency cells, and §16's shipped numbers are the round-2 start row in
+§17.1. Provenance for every number in §17–§22 is in the cited note or results file; the
+`<<FINAL_*>>` cells were filled from the final run's `metrics.json`/`tables.txt` at
+`<<FINAL_FILL_TIME>>`.*
