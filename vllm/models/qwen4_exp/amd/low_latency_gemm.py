@@ -15,7 +15,19 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
-def _thin_gemv_ladder(rows: int, k: int, num_m: int) -> tuple[int, int]:
+def _hc_gemv_uses_wide(num_m: int) -> bool:
+    """Whether the wide (single K row) kernel handles this row count.
+
+    `_hc_gemv_kernel` builds its token axis with ``tl.arange(0, NUM_M)``, and
+    Triton requires a power of two there, so a 3-row batch (e.g. four
+    concurrent sequences completing one at a time) would fail to compile. Any
+    count other than 1/2/4 is routed to the wide kernel, which iterates the
+    token axis with ``tl.static_range`` and accepts any count.
+    """
+    return num_m not in (1, 2, 4)
+
+
+def _thin_gemv_ladder(rows: int, k: int, wide: bool) -> tuple[int, int]:
     """(BLOCK_K, num_warps) for a CTA-per-output-row GEMV.
 
     The K block is capped so the weight row is streamed in slices instead of
@@ -26,7 +38,7 @@ def _thin_gemv_ladder(rows: int, k: int, num_m: int) -> tuple[int, int]:
     """
     # `_hc_gemv_wide_kernel` keeps one K-sized row in registers, so it needs the
     # whole row; the blocked kernel trades that for a streaming K loop.
-    block_k = triton.next_power_of_2(k) if num_m > 4 else min(1024, triton.next_power_of_2(k))
+    block_k = triton.next_power_of_2(k) if wide else min(1024, triton.next_power_of_2(k))
     warps_env = os.getenv("VLLM_QWEN4EXP_THIN_GEMV_WARPS")
     if warps_env:
         num_warps = max(1, int(warps_env))
@@ -102,7 +114,8 @@ def _hc_gemv_kernel(
 def _hc_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     rows, k = weight.shape[0], weight.shape[1]
     num_m = x.shape[0]
-    block_k, num_warps = _thin_gemv_ladder(rows, k, num_m)
+    wide = _hc_gemv_uses_wide(num_m)
+    block_k, num_warps = _thin_gemv_ladder(rows, k, wide)
     out = x.new_empty((num_m, rows))
     common = dict(
         N=rows,
@@ -113,7 +126,7 @@ def _hc_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         num_stages=1,
         enable_fp_fusion=False,
     )
-    if num_m <= 4:
+    if not wide:
         _hc_gemv_kernel[(rows,)](
             x,
             weight,
