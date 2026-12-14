@@ -636,7 +636,7 @@ baseline they must beat (up-gate <= 25 us, ideally ~13-15 us for the full -2.5 m
 ## 11. Addendum — the HC prefill GEMMs: B-operand layout (measured 5.0 % prefill, Python-only)
 
 *Found by `moerepack` in the P4 4096-token engine trace, priced by its 1-GPU A/B, implemented in
-`hyperconnection.py` behind `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT` (default OFF). This is the prefill
+`hyperconnection.py` behind `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT` (default OFF, M-gated to >= 2048 rows, see 11.6). This is the prefill
 half of the HC lever that §10.4 closed as "not a precision lever": it is not precision, it is the
 rocBLAS tile selected by the B-operand layout.*
 
@@ -713,3 +713,34 @@ The same P4 trace prices the HC elementwise chain at **94 ms/step**: `hc_combine
 and 95+97+97 launches per prefill chunk. With the GEMM fix the HC prefill total goes from ~594 ms
 (24.3 % of the step) to ~470 ms (~19 %); the elementwise chain is then the dominant remainder and
 fusing/narrowing it (or the 8-row/pad layout work) is the next contained target after this one.
+
+### 11.6 First combined boot + the M-gate fix (measured 2026-12-15 02:25)
+
+The combined prefill boot (`hc-mmq`: two-flag base + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` +
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + `VLLM_GFX906_QSA_PREFILL_NARROW=1` +
+`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`, tree `77f688818c`, 3 passes) measured:
+
+| metric | baseline | combined boot | delta |
+|---|---:|---:|---:|
+| prefill_4096 | 1666.5 t/s | **2014.5-2017.1 t/s** | **-425 ms / +20.9 %** (bundle of 3 prefill levers; HC's own share is ~-124 ms by L1) |
+| step_c8 | 55.58 ms | 55.85-55.97 ms | +0.3 (MMQ arm read; inside the band) |
+| **step_c1** | **21.43 ms** | **23.19-23.21 ms** | **+1.77 ms regression** |
+| TTFT@512 | 492.6 ms | 526-540 ms | +34-48 ms |
+
+The first boot exposed a leak in this flag, now fixed: under `cudagraph_mode=FULL_DECODE_ONLY`
+the native fused HC op is **not** selected (`_use_native_decode_mix` requires
+`CUDAGraphMode.FULL`), so the Triton chain — and therefore `_hc_project_down` — runs at decode
+widths too. With the flag ON, every such call paid a ~6.9 MB weight transpose per mix: 48 layers x
+~36.7 us ~= **+1.77 ms at c1**, and at M=512 the whole prefill-call sequence paid the fixed copy
+(~0.53 ms/mix x 96 = ~51 ms) while the tile win had shrunk to ~0.2 ms/mix, i.e. **break-even is
+~1300 tokens**.
+
+Fix (commit after the boot): the layout path is gated on **`rows >= 2048`**
+(`_HC_PREFILL_LAYOUT_MIN_ROWS`), leaving ~0.4 ms/mix of margin over break-even. Expected effect:
+c1 back to 21.43, TTFT@512 back to ~492.6 ms, prefill_4096 unchanged (~2014 t/s); the isolation
+boot that re-measures the 512/4096 cells is the acceptance. Note for anyone re-deriving the HC
+ledger: **the shipped FULL_DECODE_ONLY decode graph runs the 5-kernel Triton HC chain, not the
+fused native op** — the earlier L1 native-chain numbers (§10.1) are a proxy for that path, not the
+deployed one. The isolated HC layout contribution to the -425 ms bundle remains ~-124 ms (5.0 %),
+consistent with the L1 A/B; the rest is QSA narrow (~-141 ms) and FLA tile (~-125 ms) in the same
+boot, so attribution of the bundle must stay by construction, not by sum.

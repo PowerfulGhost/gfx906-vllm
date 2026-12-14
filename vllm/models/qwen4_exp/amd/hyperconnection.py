@@ -87,18 +87,30 @@ def _hc_mix_chunk_rows() -> int:
     return _NATIVE_HC_MIX_ROWS
 
 
-def _hc_prefill_layout_enabled() -> bool:
-    """Feed the >8-row HC projections as a row-major operand (default off).
+# The layout win is a GEMM-tile selection that scales with M, while the
+# per-call transpose costs ~0.53 ms/mix; break-even is ~1300 tokens, so 2048
+# leaves ~0.4 ms/mix margin. Below it the flag must stay inert: the decode
+# graph takes this projection path when the native HC mix is not captured
+# (FULL_DECODE_ONLY does not match CUDAGraphMode.FULL), and an ungated flag
+# cost +1.77 ms at c1 and +34-48 ms at TTFT@512.
+_HC_PREFILL_LAYOUT_MIN_ROWS = 2048
+
+
+def _hc_prefill_layout_enabled(rows: int) -> bool:
+    """Feed large-M HC projections as a row-major operand (default off).
 
     `F.linear(x, W)` hands rocBLAS a transposed-B GEMM; for the HC prefill
     shapes (N=336 / N=10240, K=10240 / K=320) that picks a 7.7-TFLOPS Tensile
     tile, while the same FLOPs with a row-major transposed operand reach
-    13.3 TFLOPS. The copy is per call (~13 MB/mix, ~0.1 % of prefill), so no
-    resident transposed weight copy is kept. Prefill only: decode uses the
-    fused native op. Not for LoRA serving, where the Linear wrapper carries
-    the adapter delta.
+    11.4-13.2 TFLOPS. The copy is per call (~6.9 MB/mix, 0.36 ms), so no
+    resident transposed weight copy is kept. Prefill only (>= 2048 rows): at
+    M=512 the copy costs more than the tile wins. Not for LoRA serving, where
+    the Linear wrapper carries the adapter delta.
     """
-    return os.getenv("VLLM_QWEN4EXP_HC_PREFILL_LAYOUT", "0") == "1"
+    return (
+        rows >= _HC_PREFILL_LAYOUT_MIN_ROWS
+        and os.getenv("VLLM_QWEN4EXP_HC_PREFILL_LAYOUT", "0") == "1"
+    )
 
 
 def _hc_final_native_enabled() -> bool:
@@ -440,7 +452,7 @@ class GatedResidual(nn.Module):
         return lowrank, injection
 
     def _hc_project_down(self, xn: torch.Tensor) -> torch.Tensor:
-        if _hc_prefill_layout_enabled() and not self._hc_q8_dropped:
+        if _hc_prefill_layout_enabled(xn.shape[0]) and not self._hc_q8_dropped:
             weight = self._hc_down_weight()
             if weight is not None:
                 return torch.matmul(xn, weight.t().contiguous())
