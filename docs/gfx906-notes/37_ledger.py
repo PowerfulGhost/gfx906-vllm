@@ -99,21 +99,25 @@ print("\n-- batch 4 / batch 1 --")
 show('c4 (rows<=4: weights read once)', b4, 4)
 show('c1 ledger', total, 1)
 
-AR = 6.5   # 96 all-reduces x ~68 us (notes/30 §2)
-print("\npractical ceilings with the un-fused 96-AR chain (+%.1f ms/step):" % AR)
-for lab, b, s in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
-                  ('c8-multivec', b8_mv, 8)):
-    print(f"  {lab:12s}{ms(b):5.2f}+{AR} = {ms(b)+AR:5.2f} ms -> "
-          f"{s/(ms(b)+AR)*1e3:6.1f} tok/s")
+# In-graph 96-AR chains measured by ar-fuse 2026-12-14 23:55 (notes/45_ar_fuse.md, note 37 §A.4):
+#   96 x 5 KB = 3.53 ms (c1), 96 x 20 KB = 4.63 ms (c4), 96 x 40 KB = 7.57 ms (c8).
+# notes/30's 96 x 68 us = 6.5 ms is the eager/standalone number (overstates c1, understates c8).
+AR = {1: 3.53, 4: 4.63, 8: 7.57}
+print("\npractical ceilings with the in-graph 96-AR chain (ar-fuse L1):")
+for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
+                   ('c8-multivec', b8_mv, 8)):
+    print(f"  {lab:12s}{ms(b):5.2f}+{AR[s_]:.2f} = {ms(b)+AR[s_]:5.2f} ms -> "
+          f"{s_/(ms(b)+AR[s_])*1e3:6.1f} tok/s")
 
 # ---- measured vs roofline -------------------------------------------------------
 MEAS = {'c1': 21.95, 'c4': 34.53, 'c8': 59.72}   # reval2 ladder, 2026-12-14
 print("\nmeasured vs roofline:")
-for lab, b, s in (('c1', total, 1), ('c4', b4, 4), ('c8', b8_shipped, 8)):
+for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8', b8_shipped, 8)):
     m = MEAS[lab]
+    resid = m - AR[s_] - ms(b)
     print(f"  {lab}: measured {m:5.2f} ms | HBM roof {ms(b):5.2f} | ratio {m/ms(b):4.2f}x | "
-          f"AR {AR/m*100:4.1f}% | residual {m-AR-ms(b):5.2f} ms "
-          f"({b/((m-AR-ms(b))/1e3)/1e9:.0f} GB/s effective)")
+          f"AR {AR[s_]:.2f} ({AR[s_]/m*100:4.1f}%) | residual {resid:5.2f} ms "
+          f"({b/(resid/1e3)/1e9:.0f} GB/s effective)")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {

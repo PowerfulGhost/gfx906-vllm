@@ -20,7 +20,13 @@ Evidence base:
   segments at c4, `notes/31` §9.5;
 * L1 kernel bandwidths from `notes/08` §3 (Q8 GEMV 468–660 GB/s, HC `up` 176 / `down` 359,
   MoE 531–545 GB/s at TP1 shapes);
-* all-reduce: 96/token × ~68 µs = **6.5 ms** per step (`notes/30` §2, `notes/23` §8.2).
+* **all-reduce, corrected 2026-12-14 23:55 by `ar-fuse`** (8-GPU in-graph L1, real RCCL TP
+  group, `scratch/ar_fuse_l1.py`; data `/tmp/pd/ar_fuse_l1.json` → `results/2026-12-14/`,
+  write-up `notes/45_ar_fuse.md`): inside a captured HIP graph a 5 KB all-reduce costs
+  **36.8 µs**, not the ~68–89 µs eager/standalone figure. Chains of 96 back-to-back ARs:
+  **3.53 ms @c1 (96×5 KB)**, **4.63 ms @c4 (96×20 KB)**, **7.57 ms @c8 (96×40 KB)** —
+  `notes/30` §2's "6.5 ms" overstates c1 by ~1.8× and *understates* c8, because 40 KB RCCL is
+  disproportionately slow (78.9 µs vs 36.8 µs at 5 KB). See Appendix A.4.
 
 ---
 
@@ -33,26 +39,33 @@ Evidence base:
    — because at TP8 the HC projections are *replicated in fp16 on every rank*
    (`ReplicatedLinear` / `disable_tp=True`), not Q8 and not TP-sharded. The old ledger counted
    163 MiB for HC; the truth is 1243 MiB. The routed MoE experts are only 13.6 %.
-3. **The 22.0 ms step decomposes as ≈ 6.5 ms all-reduce + 3.6 ms HBM-at-roof + ~11.9 ms of
-   kernel fixed cost / low-effective-bandwidth work** (the non-AR, non-roof work runs at
-   **~233 GB/s effective** at batch 1 and ~340 GB/s at batch 8 — 30–44 % of the read roof).
-   The engine is *kernel-count- and latency-bound* at batch 1, and *both byte-count- and
-   bandwidth-bound* above 4 rows.
+3. **The 22.0 ms step decomposes as ≈ 3.5 ms in-graph all-reduce + 3.6 ms HBM-at-roof + ~14.8 ms
+   of kernel fixed cost / low-effective-bandwidth work** (the non-AR, non-roof work runs at
+   **~187 GB/s effective** at batch 1, 165 GB/s at c4, ~350 GB/s at c8 — 22–46 % of the read
+   roof). The engine is *kernel-count- and latency-bound* at batch 1, and *both byte-count- and
+   bandwidth-bound* above 4 rows. (AR corrected from 6.5 ms to **3.53 ms @c1** by `ar-fuse`'s
+   in-graph L1, §A.4; at c8 it is **7.57 ms** — *larger* than the old 6.5 ms.)
 4. **Batch 5–8 re-streams every dense weight 5–8×** (MMVQ generic path, `vecs>4`): at 8 rows
    the shipped kernels read **12.55 GB/rank/step** where a weight-sharing implementation would
    read 7.09 GB (multivec) or 5.57 GB (ideal). That is why the step is 34.5 ms at 4 streams and
    59.7 ms at 8 — the single biggest throughput lever in the project.
 5. **Honest HBM-only ceiling at batch 8 = 1105 tok/s aggregate** (all dense weights read once,
-   74 distinct expert routes, activations ×8), and **582 tok/s** if the un-fused 96-AR chain is
-   kept. The *weights-fully-shared* upper bound (1948 tok/s) is not physical for top-10 routing.
-   Measured today: 134 tok/s at 8 streams, 45.6 at 1.
-6. **Ranked levers** (§7): ① batch-5–8 weight-sharing kernels (+125…185 % aggregate, no
-   single-stream effect) ② HC fp16→Q8 + fewer HC kernels (−2.5…3 ms, 11–14 % single stream)
-   ③ fuse the 96 all-reduces to 48 (−3.3 ms, 15 %) ④ kernel-count reduction elsewhere
-   (−2…4 ms) ⑤ MoE-expert prefill repack (1668 → ~2100 t/s at 4 k, prefill only)
-   ⑥ fills (≤2–3 % prefill, needs the pending profile to count).
-   Levers ②③④ stack: a defensible single-stream target is **≈13–14 ms → 72–77 tok/s**
-   (1.6–1.7× llama.cpp's 46.2) without touching the MoE path.
+   74 distinct expert routes, activations ×8), and **540 tok/s** with the current 96-AR chain
+   priced at its in-graph cost (7.57 ms @c8). The *weights-fully-shared* upper bound
+   (1948 tok/s) is not physical for top-10 routing. Measured today: 134 tok/s at 8 streams,
+   45.6 at 1.
+6. **Ranked levers** (§7, re-ranked after the AR correction): ① batch-5–8 weight-sharing
+   kernels (+~125…185 % aggregate at c8, no single-stream effect) ② kernel-count reduction /
+   fusions (−2…4 ms, 9–18 % single stream; the non-AR block is now 14.8 ms = 67 % of the step,
+   so this is the largest *single-stream* lever) ③ HC fp16→Q8 + fewer HC kernels (−2.5…3 ms,
+   11–14 % single stream; −5.2 ms at c8) ④ all-reduce: now only 3.53 ms = 16 % @c1 (7.57 ms =
+   12.7 % @c8), and the 96→48 concat idea is **dead** (attn AR and MoE AR are strictly serial
+   through HC `combine_and_mix`; upper bound of the idea 1.7 ms @c1) — only multi-stream overlap
+   or a faster transport can touch it ⑤ MoE-expert prefill repack (1668 → ~2100 t/s at 4 k,
+   prefill only) ⑥ fills (≤2–3 % prefill, needs the pending profile to count).
+   Levers ②③ stack: a defensible single-stream target is **≈15–16 ms → 61–65 tok/s**
+   (1.3–1.4× llama.cpp's 46.2) without touching the MoE path, or ~67–75 tok/s if a graph-mode
+   AR/attention overlap turns out to work.
 
 ---
 
@@ -154,7 +167,7 @@ What changes:
 
 So the batch-8 step's byte count is **2.25× worse than the weight-sharing ideal purely from
 re-streaming**, and the measured 59.72 ms is **3.7× above even the shipped-kernel roofline
-(16.31 ms)** — i.e. at 8 rows the kernels execute at ~340 GB/s effective, not 769.
+(16.31 ms)** — i.e. at 8 rows the kernels execute at ~350 GB/s effective, not 769.
 
 ---
 
@@ -177,7 +190,8 @@ Only two terms in the ledger grow with context depth `D`:
   **0.52 ms of the observed +1.94 ms** at the HBM roof; the other ~1.4 ms is indexer
   scoring/top-k *compute* over D candidates, not bandwidth. This confirms the matrix's headline:
   **the depth-flatness is real and the remaining per-token cost is depth-independent** — the
-  ledger gives +0.52 ms HBM at 128 k against 16.5 ms of depth-independent traffic, i.e. **3 %**.
+  ledger adds +0.52 ms of HBM at 128 k against a 24.0 ms measured step (3.60 ms of
+  depth-independent batch-1 traffic), i.e. **~2 %** of the step.
 
 ---
 
@@ -186,27 +200,31 @@ Only two terms in the ledger grow with context depth `D`:
 | budget line | batch 1 (c1) | batch 4 (c4) | batch 8 (c8) | how measured |
 |---|---:|---:|---:|---|
 | **measured step** (reval2, shipped) | **21.95** | **34.53** | **59.72** | reval2 ladder |
-| 96 TP all-reduces | **6.5** | 6.5 | 6.5 | 96 × ~68 µs (`notes/30` §2) |
-| HBM at roof for that batch's shipped-kernel byte set | 3.60 | 5.28 (ideal byte set: ≤4 rows share weights) | 16.31 | this note |
-| **residual = kernel fixed cost + low effective bandwidth** | **11.85** | 22.75 | 36.91 | difference |
-| implied effective bandwidth of the residual work | **233 GB/s** | 180 GB/s | 340 GB/s | bytes / residual |
-| implied kernel fixed cost if ~2000 launches/step and all residual were launch latency | 5.9 µs/launch | — | — | `notes/21` launch count |
-| graph-mode speed-up over eager at c4 | — | 57.1 → 34.4 ms (launch overhead removed = 22.7 ms) | — | `notes/31` §9.5 |
+| 96 TP all-reduces, **in-graph** | **3.53** | **4.63** | **7.57** | `ar-fuse` L1: 96×5/20/40 KB, 36.8/48.2/78.9 µs per AR (§A.4, `notes/45_ar_fuse.md`) |
+| HBM at roof for that batch's shipped-kernel byte set | 3.60 | 5.28 (≤4 rows share weights) | 16.31 | this note |
+| **residual = kernel fixed cost + low effective bandwidth** | **14.82** | **24.62** | **35.84** | difference |
+| implied effective bandwidth of the residual work | **187 GB/s** | 165 GB/s | 350 GB/s | bytes / residual |
+| implied kernel fixed cost if ~2000 launches/step and all residual were launch latency | 7.4 µs/launch | — | — | `notes/21` launch count |
+| graph-mode speed-up over eager at c4 | — | 57.1 → 34.4 ms (eager launch overhead = 22.7 ms) | — | `notes/31` §9.5 |
 
 Consistency checks that make this budget trustworthy:
 
 * The eager c4 trace sums **57.1 ms of marked segments** and the graph c4 step is **34.4 ms**:
-  the *difference* (22.7 ms) is eager launch/gap cost, and the residual budget above
-  (22.75 ms at c4) reproduces it independently. Two unrelated measurements, same number.
-* 2000 kernels × 5.9 µs = 11.8 ms ≈ the entire c1 residual. On gfx906 a minimal kernel is
-  ~2–4 µs end-to-end; with the 96 AR calls and dependency chains this is the expected order.
-* The per-kernel bandwidths measured in isolation (§L1) — HC 176–359, arbitrary Q8 GEMV
-  468–660, MoE 531–545 GB/s — bracket the implied 233–340 GB/s of the whole step.
+  the *difference* (22.7 ms) is eager launch/gap cost, and the c4 residual budget above
+  (24.6 ms) reproduces it to within 8 % independently. Two unrelated measurements, same
+  number — the non-AR, non-HBM block is ~23–25 ms at c4, of which ~4 ms is sub-roof GEMV
+  bandwidth and the rest is per-kernel cost.
+* 2000 kernels × 7.4 µs = 14.8 ms ≈ the entire c1 residual. On gfx906 a minimal kernel is
+  ~2–4 µs end-to-end; with dependency chains and the 96 serialised ARs this is the expected
+  order, and the per-kernel *bandwidth* of HC (176–385 GB/s) shows part of the block is
+  sub-roof GEMV rather than launch.
+* The per-kernel bandwidths measured in isolation (§L1) — HC 176–385, arbitrary Q8 GEMV
+  468–660, MoE 531–545 GB/s — bracket the implied 165–350 GB/s of the whole step.
 
-**The one-line diagnosis: at batch 1 the step is 30 % all-reduce + 16 % HBM + 54 % kernel
-count/latency; at batch 8 it is 11 % AR + 27 % HBM + 62 % kernel inefficiency caused by
-re-streaming.** Both are attacked by the same three levers (fewer, wider, weight-sharing
-kernels), which is why the ranking below is stable.
+**The one-line diagnosis: at batch 1 the step is 16 % all-reduce + 16 % HBM + 67 % kernel
+count/latency; at batch 8 it is 13 % AR + 27 % HBM + 60 % kernel inefficiency caused by
+re-streaming.** Both are attacked by the same levers (fewer, wider, weight-sharing kernels),
+which is why the ranking below is stable.
 
 ---
 
@@ -214,7 +232,7 @@ kernels), which is why the ranking below is stable.
 
 | candidate | arithmetic from the ledger | verdict |
 |---|---|---|
-| long-context indexer / QSA | depth term = 0.52 ms at 128 k vs 16.5 ms depth-independent | **not a lever** (3 % of step at 128 k; the +1.94 ms measured growth is 1.4 ms of top-k compute, still ≤9 %) |
+| long-context indexer / QSA | depth term = 0.52 ms HBM at 128 k vs a 24.0 ms measured step | **not a lever** (~2 % of step at 128 k; the +1.94 ms measured growth is 1.4 ms of top-k compute, still ≤9 %) |
 | HBM bandwidth in general | roof is 3.60 ms of a 21.95 ms step | **not a lever at batch 1**; *is* a lever at batch ≥5 because re-streaming makes bytes 2.25× |
 | expert offload / PCIe streaming | zero offload, all expert bytes in HBM; 376 MB/token | **closed** |
 | PLE host table | layer 0 only; 33 MB weights + a few host rows | **closed** |
@@ -233,9 +251,10 @@ Ranking metric: **expected end-to-end gain on the shipped config**, then effort/
 Now: 8-row step reads **12.545 GB/rank** because dense weights are re-streamed 8× and HC 2×.
 * Read-once dense (a working multivec/row-tile at ≥400 GB/s) + once-per-step HC:
   bytes **12.545 → 7.09 GB (multivec as-is) → 5.57 GB (ideal)**.
-* Time at a realistic 400 GB/s (between today's 340 and the 769 roof):
-  `7.09 GB / 0.4 TB/s + 6.5 ms AR = 24.2 ms` → **8 / 24.2 ms = 330 tok/s** vs **134 today**
-  (+146 %). At a tuned 600 GB/s: `11.8 + 6.5 = 18.3 ms → 437 tok/s` (+226 %).
+* Time at a realistic 400 GB/s (between today's ~350 and the 769 roof), with the in-graph AR
+  cost at c8 (7.57 ms): `7.09 GB / 0.4 TB/s + 7.57 = 25.3 ms` → **8 / 25.3 ms = 316 tok/s**
+  vs **134 today** (+136 %). At a tuned 600 GB/s: `11.8 + 7.57 = 19.4 ms → 413 tok/s`
+  (+208 %). Ideal byte set (5.57 GB) at 400 GB/s: `13.9 + 7.57 = 21.5 ms → 372 tok/s`.
 * Delta accounting from the ladder: c4 = 34.5 ms → c8 = 59.7 ms is **+25.2 ms for 4 extra rows**
   with *identical* weight bytes. The 4-row trend extrapolated (+2.8 ms/row) is 45.6 ms; the
   measured residual above it is ~14 ms and is pure re-streaming.
@@ -254,37 +273,41 @@ HC is 1.303 GB/rank/token (47 % of the ledger) and measured in isolation at 176�
 * There is already a switch for half of it (`VLLM_QWEN4EXP_GGUF_HC_UP_QUANT` covers `up` only);
   extending it to `down+inject` covers 100 %.
 * Rejected alternative: TP-sharding HC (8× fewer bytes, 163 MB like the old ledger assumed).
-  It needs one extra 2560-wide all-reduce per mix = 96 extra ARs/layer-set ≈ **+6.5 ms of
-  transport** to save ~1.3 ms of HBM — strictly negative. Quantise, do not shard.
+  It needs one extra 2560-wide all-reduce per mix = 96 extra ARs/layer-set ≈ **+3.5 ms of
+  in-graph transport at c1** (36.8 µs each) / **+7.6 ms at c8** (40 KB, 78.9 µs each) to save
+  ~1.3 ms of HBM — strictly negative. Quantise, do not shard.
 * Free extra: the 336-column pad (12 all-zero columns × 96 mixes) is **23.6 MB/step (0.9 %)** of
   HC traffic; a compact 324 column layout removes it.
 
-### ③ Fuse the 96 all-reduces to 48 — **−3.3 ms single stream (15 %)**
-96 calls × ~68 µs = **6.5 ms = 29.6 % of the 21.95 ms step**. Two calls per layer
-(o_proj/ssm_out reduce + MoE reduce), each a 2560-wide fp16 payload (5 KB).
-* Concatenate the two payloads and issue one 10 KB all-reduce per layer: 48 calls.
-  Latency-dominated: 48 × ~68 µs (payload is still tiny) = **3.3 ms saved** →
-  21.95 → **18.7 ms = 53.5 tok/s (+17 %)**; at c8 the same −3.3 ms is −5.5 %.
-* This is the cheapest lever: it is a graph/structure change, no kernel work, no numerics change
-  (a sum of two independent sums). Caveat: the two tensors have different producers, so the
-  fusion needs a scratch concat captured in the graph (2 extra copies of 5 KB/token, ~0.01 ms)
-  and must be verified under FULL-graph capture (RCCL capture already works, `notes/30` §6).
-* Longer shot: replace RCCL with a custom one-shot push (P2P 27–28 GB/s, ~40 µs class) — the
-  fork's custom AR is disabled at TP8 by the "≤2 PCIe ranks" guard (`notes/26` §4), and the
-  measured PyNccl/RCCL paths are all ~22 GB/s / 60–68 µs (`notes/23` §8.2), so the win is the
-  call count, not the transport.
-
-### ④ Kernel-count reduction (fusions) — **−2…4 ms single stream (9–18 %)**
-The c1 residual is **11.85 ms for ~2000 launches ≈ 5.9 µs/launch**. Removing 1000 of them at a
-conservative 3 µs effective = **−3 ms → 18.9 ms (52.9 tok/s, +16 %)**. Concrete targets, in
-launch order:
+### ③ Kernel-count reduction (fusions) — **−2…4 ms single stream (9–18 %); the largest c1 lever after ①**
+The c1 residual is **14.82 ms for ~2000 launches ≈ 7.4 µs/launch** (upper bound; part of it is
+sub-roof GEMV bandwidth). Removing 1000 launches at a conservative 3 µs effective =
+**−3 ms → 18.9 ms (52.9 tok/s, +16 %)**; if the block really is launch-dominated (7.4 µs) the
+same 1000 launches are worth up to **−7 ms**. Concrete targets, in launch order:
 * HC 3-kernel chain × 97 mixes = **291 launches** → 1 kernel per mix (−194);
 * GDN in-projections: 4 GEMVs/layer × 36 = **144** → 1 fused multi-weight GEMV (−108);
 * MoE 3-kernel chain × 48 = **144** → 2 (−48);
 * residual/RMSNorm/AR epilogues (~50/layer ⇒ ~2400 candidate launches, of which ~500–900 are
   below the "worth fusing" size).
-Note ① and ④ overlap on HC; do not double count. ④ is the *independent* part (norms,
+Note ① and ③ overlap on HC; do not double count. ③ is the *independent* part (norms,
 residuals, GDN in-proj, MoE chain).
+
+### ④ All-reduce: **3.53 ms @c1 (16 % of the step), 4.63 @c4, 7.57 @c8 (13 %)** — and *not* a top lever
+Corrected by `ar-fuse`'s in-graph L1 (`notes/45_ar_fuse.md`, §A.4). Two 2560-wide fp16
+(5 KB @c1) ARs per layer; the per-AR cost is payload-dependent, not constant:
+36.8 µs @5 KB → 48.2 µs @20 KB → **78.9 µs @40 KB**.
+* **The 96→48 concat idea is dead.** The attn AR (o_proj/ssm_out) and the MoE AR are strictly
+  serial through the HC `combine_and_mix`: the MoE's input is the HC-mixed *attn output*, so
+  both payloads cannot be in flight at once. The upper bound of the idea, had it been legal:
+  48×10 KB = 1.81 ms @c1 (saves 1.72 ms) and 48×80 KB = 3.86 ms @c8 (saves 3.7 ms) — and it is
+  not implementable. `NCCL_ALGO=Tree` is neutral at 5 KB and worse at ≥10 KB; `Simple` is
+  137 µs @5 KB — dead ends.
+* **What is left:** (a) **multi-stream overlap** — run the MoE AR on a second stream while the
+  next layer's HC/attention prep runs, captured under FULL graph; upper bound 3.5 ms @c1
+  (16 %), untested and graph-capture-risky; (b) a faster 8-rank small-payload transport
+  (measured P2P 27–28 GB/s, RCCL 22 GB/s busbw; PyNccl/RCCL/custom paths all ~60–70 µs
+  standalone, `notes/23` §8.2) — no demonstrated win exists. **Do not budget AR savings**;
+  the 16 % @c1 is a floor of the current collective structure unless (a) works.
 
 ### ⑤ MoE-expert prefill repack — **prefill 1668 → ~2100 t/s at 4 k (decode unchanged)**
 Measured: pp4096 = 1668 t/s (0.76× llama.cpp's 2190); the dense two-plane repack already gave
@@ -312,7 +335,8 @@ a 19 s window, arranged as 8 bursts of ~220 — i.e. **prefill-side, one burst p
 ### ⑦ Concurrency plateau / prefill admission — **not a hardware lever; it is ① + scheduler**
 Two different things are conflated in "100 tok/s at 4 streams vs 45.6 at 1":
 * The **4-stream plateau itself is expected and healthy**: c4 = 34.5 ms vs 5.28 ms byte-roof +
-  6.5 AR. Its gap is ①/③/④, not a separate limit. c4 aggregate is already **2.16× llama.cpp**.
+  4.63 ms in-graph AR = 9.91 ms. Its gap is ①/②/③, not a separate limit. c4 aggregate is
+  already **2.16× llama.cpp**.
 * The **cold-prefill cell** numbers (`notes/29` §A.4: M4 wall aggregate 2.855 t/s) are a
   **scheduler admission** artefact — one 131 k prefill at a time — worth ~4× on burst workloads
   with staggered arrivals, zero effect on single-stream TTFT or the ladder. `sched-throughput`
@@ -331,20 +355,23 @@ throughput if only HBM bandwidth mattered?*
 | assumption | bytes/step/rank | ms | aggregate tok/s |
 |---|---:|---:|---:|
 | all dense weights + HC read once, **74 distinct expert routes** (sparse MoE, not "shared"), activations ×8 | 5.570 GB | 7.24 | **1105** |
-| + keep the shipped un-fused 96-AR chain (6.5 ms) | 5.570 GB | 13.74 | **582** |
-| + read-once dense only via multivec, HC still ×2 | 7.094 GB | 9.22 | 867 |
+| + the current 96-AR chain at its in-graph c8 cost (7.57 ms) | 5.570 GB | 14.81 | **540** |
+| + read-once dense only via multivec, HC still ×2, + AR | 7.094 GB | 16.79 | 476 |
 | weights *fully* shared incl. experts (not physical for top-10) | 3.159 GB | 4.11 | 1948 |
 | batch 1 equivalent (the "≈ theoretical" stream rate) | 2.766 GB | 3.60 | 278 |
 
 So the project's "接近理论上限" target should be stated as: **≈1.1 ktok/s aggregate at batch 8 is
-the physical wall; ≈582 tok/s is the wall given the current collective structure; 134 tok/s is
-where we are.** The 4.3× between 582 and 134 is ①+③+④ (bytes and kernel efficiency). Note that
-even a perfect engine cannot reach the 1948 figure, because top-10 routing makes expert reads
-per-token; any plan quoting 1948 as "the ceiling" would be wrong.
+the physical wall; ≈540 tok/s is the wall given the current 96-AR chain; 134 tok/s is where we
+are.** The 4.0× between 540 and 134 is ①+②+③ (bytes and kernel efficiency) plus the ~13 % AR
+share that ④ cannot remove. Note that even a perfect engine cannot reach the 1948 figure,
+because top-10 routing makes expert reads per-token; any plan quoting 1948 as "the ceiling"
+would be wrong.
 
-For reference, the same ledger at **batch 1** says 278 tok/s HBM-only, **99 tok/s** with the
-un-fused AR chain, **45.6 tok/s** measured — a 2.2× gap that ②③④ close to a ~72–77 tok/s
-single-stream target.
+For reference, the same ledger at **batch 1** says 278 tok/s HBM-only, **140 tok/s** with the
+in-graph AR chain (3.60 + 3.53 = 7.13 ms), **45.6 tok/s** measured — a 3.1× gap that ②③ close
+to a ~61–65 tok/s single-stream target (1.3–1.4× llama.cpp), with a possible ~67–75 tok/s if a
+graph-mode AR/attention overlap works. At **batch 4** the same arithmetic gives 4.06 GB →
+5.28 ms + 4.63 ms AR = 9.91 ms → **404 tok/s** roof vs 116 measured.
 
 ---
 
@@ -355,7 +382,7 @@ single-stream target.
 | per-rank weight bytes (ledger table) | **high** — GGUF headers + sharding code read directly; 20.15 vs 20.31 GiB boot cross-check | a tensor could be replicated that I assumed sharded (or vice versa) by ≤0.3 GiB | one `VLLM_GFX906_AR_PROBE`-style dump of `named_parameters()` shapes per rank, or the profile-decode trace grids |
 | HC is fp16-replicated (1.303 GB) | **high** — `ReplicatedLinear`/`disable_tp=True`, `quant_config=None`, and it is required to make 20.15 GiB add up | HC could be Q8 (then 0.65 GB and the step would be 0.8 ms faster) | one line in the worker log: HC param dtype/shape (or `notes/30` "FP16 HC GEMV" already states fp16) |
 | per-component measured ms | **low** — only the eager c4 wedge trace exists, launch-polluted | graph-mode device time per component may differ by ±50 % | **`profile-decode` queued run**: one inspectable trace of the shipped graph step |
-| 96 AR = 6.5 ms | medium — 68 µs/AR is the project's working number | if 8-rank 5 KB RCCL is 40 µs, AR is 3.8 ms and levers ③/① move down | `VLLM_GFX906_AR_PROBE=1` per-call host/device histogram inside the FULL graph |
+| AR = 3.53 ms @c1 / 4.63 @c4 / 7.57 @c8 | **medium-high** — 8-GPU in-graph L1 with the real RCCL TP group (`ar-fuse`, 96-AR chains, err=0) | in-graph *chain* ≠ the real step: interaction with compute kernels / stream dependencies could add or hide latency | `profile-decode` graph trace + `VLLM_GFX906_AR_PROBE=1` per-call host/device; confirm the AR node time in the real step |
 | batch-8 re-stream multiplier | **high** — `grid.y = vecs` in `gguf_mmvq_grid_vecs`, verified by L1 2.1–2.7× | HC chunk count or MMQ fallback could add another pass | profile-decode kernel-count table at c8 |
 | fill volume on shipped prefill | **low** | could be 0 or 3 % | profile-decode prefill window, count `FillFunc` bytes |
 
@@ -410,6 +437,35 @@ The old 2.83 ms / 353 tok/s TP4 number understated the true TP4 ledger by **75 %
 the real 2.77 GB/rank: corrected, batch-1 decode is **6.1× above its HBM roof** and **2.2×
 above its AR-constrained practical roof**. Still very far from optimal — but the gap is a
 *known list of four levers*, not "everything".
+
+### A.4 All-reduce correction (`ar-fuse`, 2026-12-14 23:55)
+
+8-GPU L1 with the real RCCL TP group (`scratch/ar_fuse_l1.py`; raw `/tmp/pd/ar_fuse_l1.json` →
+`results/2026-12-14/`; full write-up `notes/45_ar_fuse.md`). Eager/standalone per-call vs
+in-graph chain (96 back-to-back ARs = the 48-layer × 2 decode count; fp16 sum exact, err = 0):
+
+| payload | eager p50 | in-graph per-AR | 96-AR chain |
+|---|---:|---:|---:|
+| 5 KB (c1) | 88.9 µs | **36.8 µs** | **3.53 ms** |
+| 10 KB | 84.1 µs | 37.7 µs | — |
+| 20 KB (c4) | 95.2 µs | 48.2 µs | 4.63 ms |
+| 40 KB (c8) | 136.6 µs | **78.9 µs** | **7.57 ms** |
+| 80 KB | 137.4 µs | 80.3 µs | — |
+| 10 MB | 941 µs | — | — |
+
+`notes/30` §2's 96×~68 µs = 6.5 ms is the eager/standalone number: it **overstates c1**
+(3.53 ms) and **understates c8** (7.57 ms), because 40 KB RCCL is disproportionately slow
+(79 µs vs 37 µs at 5 KB). Consequences folded into §§0, 5, 7-④, 8:
+* AR share = **16 % @c1**, 13 % @c4, 13 % @c8;
+* non-AR/non-HBM residual = **14.8 / 24.6 / 35.8 ms** → implied effective bandwidth
+  187 / 165 / 350 GB/s;
+* the 96→48 concat idea is **not implementable** (serial through HC `combine_and_mix`);
+  hypothetical 48×10 KB = 1.81 ms @c1, 48×80 KB = 3.86 ms @c8;
+* `NCCL_ALGO=Tree` neutral @5 KB / worse ≥10 KB, `Simple` 137 µs @5 KB — dead ends;
+* remaining AR levers: multi-stream overlap (≤3.5 ms @c1, untested) or a faster transport
+  (none demonstrated).
+Caveat: the in-graph chain is the best available L1; `profile-decode` is being asked to confirm
+the AR node time inside the real step trace.
 
 ### A.3 Reproduce
 
