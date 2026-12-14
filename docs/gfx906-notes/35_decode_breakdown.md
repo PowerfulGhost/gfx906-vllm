@@ -523,3 +523,118 @@ unchanged.
 * **MTP**: notes/41/09 now carry measured MTP results (c1 +43.4 %/+77.6 %, c5–c8 ~−55 %,
   single-stream only). That is a different decode regime; all §4–§7 numbers here are the
   non-MTP shipped base at `f8aaab7400`.
+
+
+---
+
+## 11. Coherent final-binary re-take (2026-12-15 04:18–04:23; boot `tp8prof`)
+
+The c8 family map of §5 was measured on the **build#2** base (`b4fe2226cb37`), whose
+batch-8 decode outputs were corrupt (rows 5–8); notes/37 rev 5.10 voided the c8 timing
+column. This section is the **coherent re-take on the fixed binary** (`.so ff25938d2c7d`,
+engine `95bee55420`, csrc/build `d8c175c0f0`) with the **final adopted env/flags**
+(`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`,
+`VLLM_GFX906_QSA_PREFILL_NARROW=1`, `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`,
+`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`, `GDN_GROUPED_MMVQ` M=1-only, `[1..8]` split decode
+grid; ENV verbatim from `logs/tp8final/venue_note.md`), taken after the final matrix boot
+was down, on a flagged warm boot (`tp8prof`, port 8100, `--profiler-config` CUDA-only,
+`torch_profiler_dir=/tmp/pd_final`). Method identical to §1 (`pd_final.sh`: warmup,
+unprofiled T1/T8, `/start_profile` F1/F8/F8b, `pd_breakdown` + `pd_adjust` skew correction).
+
+**Boot provenance**: 04:18:07 start → 04:20:27 ready; `/start_profile` GET = **405**; KV
+**592,596** (2.26×); `Model loading took 20.31 GiB` ×8 (61.3–61.8 s warm); FULL capture
+**2/2 + 8/8**; `Using [] all-reduce`; `Profiler with mode 'torch'` warning; zero offload.
+Teardown 04:23:36: container removed, lease `tp8prof` released, `docker ps` empty, 8/8 GPUs
+rocm 0 %. Artifacts: `logs/tp8final/trace/` (24 trace gz = F1/F8/F8b × 8 ranks, client
+JSONs, `breakdown_*`/`adjust_*`/`analyze_*`/`diff_F1F8.*`/`summary_F1F8.md`/`provenance.txt`).
+
+**Workload**: 128-token prompts (Qwen filler, identical across streams, temperature 0),
+16 output tokens for the traces (15 decode steps; 12–13 steady), 32 output for the
+unprofiled controls. Trace: **F1 = 1996 kernels/step** (same count as build#2);
+**F8 = 3003 kernels/step** (+216 vs 2787 — GDN in-proj ungrouped at M>1).
+
+**Unprofiled controls (same boot/window)**: T1 **17.858 / 18.115** (mean 17.986) ms;
+T8 **50.441 / 50.494** (mean **50.468** ms, agg 158.5 tok/s). Matrix cells for reference:
+attach `tp8final` c1 17.867 / c8 **52.195** (512-in/128-out); ladder c1 17.89 / c8 **52.97**
+(512-in/256-out); churn b8 50.70. **The 1.7–2.5 ms c8 spread between 128-in and 512-in is
+prompt/routing-dependent MoE** — see caveat below; c1 does not move (17.86–18.11 ≈ 17.89).
+
+**Trace overview (skew-corrected)**: F1 busy_adj **19.05** ms (AR 5.93, noncol 13.20;
+control−busy = −1.06); F8 busy_adj **51.83** ms (F8b 51.96; AR 11.22, noncol 40.50;
+gap −1.36). Node floor 2.51 / 3.78 ms (1.26 µs/node).
+
+**Family map — coherent final binary (skew-corrected medians, ms/step):**
+
+| family | c1 ms | c1 share | c1 calls | c8 ms | c8 share | c8 calls | Δ c8−c1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| collective | 5.93 | 31.1 % | 99 | 11.22 | 21.6 % | 99 | +5.29 |
+| hc | 3.17 | 16.6 % | 292 | 11.48 | 22.1 % | 580 | +8.31 |
+| gemm_dense | **2.71** | 14.2 % | 352 | **9.24** | 17.8 % | 460 | +6.54 |
+| norm_elem | 3.39 | 17.8 % | 811 | 5.75 | 11.1 % | 1279 | +2.36 |
+| moe_expert | 1.26 | 6.6 % | 144 | **5.28** | 10.2 % | 144 | +4.01 |
+| gdn | 0.68 | 3.6 % | 72 | 4.23 | 8.2 % | 72 | +3.54 |
+| attention | 0.88 | 4.6 % | 98 | 2.67 | 5.2 % | 98 | +1.79 |
+| other | 0.83 | 4.3 % | 66 | 0.77 | 1.5 % | 66 | −0.05 |
+| fill | 0.23 | 1.2 % | 57 | 0.62 | 1.2 % | 152 | +0.39 |
+| moe_route | 0.00 | 0.0 % | 0 | 0.38 | 0.7 % | 48 | +0.38 |
+| ple | 0.03 | 0.2 % | 5 | 0.04 | 0.1 % | 5 | +0.01 |
+
+5-way: c1 = other 7.41 (38.9 %), GEMM/GEMV 3.97 (20.9 %), collectives 5.93 (31.1 %),
+attn/indexer 1.57 (8.2 %), fills 0.23; c8 = other 18.42 (35.5 %), GEMM/GEMV 14.52 (28.0 %),
+collectives 11.22 (21.6 %), attn/indexer 6.90 (13.3 %), fills 0.62.
+Top c8 kernels: `mul_mat_vec_q8_0_q8_1_multivec` 254×20.7 µs = **5.27** (144 extra GDN
+in-proj GEMVs); `hc_down_vec<4>` 192×26.7 = 5.13; `hc_up_gate<4>` 192×23.8 = 4.57; FLA GDN
+`packed_decode` 73 calls = 4.23 (`void` entry in the top table; family total = gdn);
+`moe_q8_0<true>` 48×74.4 = 3.57; `_hc_gemv_wide` **134**×20.1 = 2.69 (98 HC lowrank + **36
+GDN out_proj**); `hc_norm` 188×9.3 = 1.75; QSA `splitk` 12×142.0 = 1.70; `moe_q8_0<false>`
+48×26.8 = 1.29; `quantize_q8_1` 266×4.0 = 1.07; topkRank 48×14.4 = 0.69; QSA `mqa_rows`
+12×50.5 = 0.61.
+
+**What the adopted levers did (vs the build#2 trace map; c1 valid then):**
+* **c1: gemm_dense 6.09 → 2.71 (−3.38).** The 36 `Cijk…HHS` GDN `out_proj` calls
+  (3.78 ms) are gone; `_hc_gemv_kernel` grew 98 → **134** calls / 0.50 → 0.80 ms = HC
+  lowrank 0.50 + GDN out_proj 36 calls ≈ **0.30 ms** (8.4 µs/call). Everything else within
+  ±0.05 ms (hc 3.18→3.17, moe 1.27→1.26, gdn 0.69→0.68, attn 0.93→0.88); AR 6.07→5.93.
+  Total trace busy 22.83 → 19.05.
+* **c8: gemm_dense 12.44 → 9.24 (−3.20).** out_proj 3.97 → ≈0.78 (inside
+  `_hc_gemv_wide` 98→134 calls, 1.91→2.69 = HC 1.91 + 36 out_proj ≈0.78 at 21.7 µs/call);
+  QSA indexer `triton_matmul` 12×112.3 → `_small_m_gemv` 12×~13 µs (−1.19);
+  `grouped_multivec` 48×1.83 gone and `multivec` 110→254 calls / 3.19→5.27 (+2.08) as
+  GDN in-proj is ungrouped at M>1; `grouped_same_type` 48→12 calls (0.83); norm_elem
+  5.32→5.75 (+0.43; quantize 158→266 calls). Kernels 2787→3003.
+* **c8 MoE 7.95 → 5.28 — routing-dependent, not a lever.** Same kernel set
+  (`moe_q8_0<true>` 48 + `<false>` 48); per-call 108.9→74.4 and 48.7→26.8 µs. The old B8
+  trace had rows 5–8 corrupted → dispersed expert routing; with coherent identical
+  128-token prompts all 8 streams decode the same tokens and coalesce onto one expert set
+  (10 experts × 8 rows). The matrix 512-prompt c8 cells (52.20–52.97) sit 1.7–2.5 ms above
+  the 128-prompt T8 (50.47) — that spread is routing/prompt-dependent MoE (+ possible
+  minor context term); a heterogeneous real 8-stream batch should approach the old 7–8 ms
+  MoE. So: **50.47 / 5.28 MoE is the homogeneous-128-prompt map; matrix headline c8
+  52.195–52.97; the family breakdown of the ~2 ms gap is not in the traced families'
+  128→512 delta** (attention +0.08 only) → attributed to MoE routing (unconfirmed by
+  direct route counts; trace has no routing data).
+* hc 11.50→11.48, gdn 4.26→4.23, attention 2.75→2.67, fill 0.62→0.62 unchanged (the HC
+  prefill layout is M-gated ≥2048 rows → no decode effect); AR 11.51→11.22.
+
+**c8 wall/gap arithmetic on the coherent base (notes/37 §8 form; byte set unchanged:**
+7.094 GB → 9.22 ms @769; c1 2.766 GB → 3.60 ms):
+| term | c1 | c8 |
+|---|---:|---:|
+| unprofiled step (ms) | 17.99 | 50.47 |
+| AR, trace skew-corrected (ms) | 5.93 | 11.22 |
+| HBM floor, byte set @769 GB/s (ms) | 3.60 | 9.22 |
+| node floor, 1.26 µs × kernels (ms) | 2.51 | 3.78 |
+| **kernel block = step − AR − HBM − nodes (ms)** | **5.95** | **26.24** |
+| kernel block bandwidth (GB/s) | 465 | 270 |
+| trace noncol (busy_adj − AR) (ms) | 13.20 | 40.50 |
+| trace noncol − HBM − nodes (ms) | 7.09 | 27.49 |
+| trace busy_adj − control (ms) | +1.06 | +1.36 |
+Build#2 map: c8 kernel block 32.05 ms / 221 GB/s → **26.24 ms / 270 GB/s (−5.81)**; c1
+kernel block 9.17 → 5.95. Versus fixed control `iso-revert` (21.478 / 56.66): −3.49 / −6.19.
+
+* **c1 match to matrix**: T1 17.99 ≈ attach 17.867 / ladder 17.89 (Δ ≤ 0.13 ms, within the
+  profiler/run-order band).
+* **Caveat**: 50.47 is the 128-token-prompt c8; the matrix c8 headline is 52.195 (attach) /
+  52.97 (ladder). Use the matrix rows for throughput claims and this family map for
+  "where the time goes" at 128-prompt c8 (MoE 5.28; add ~1.7–2.5 ms to MoE for the
+  512-prompt/heterogeneous case).
