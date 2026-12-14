@@ -55,12 +55,14 @@ __global__ void qwen4exp_hc_down_vec_kernel(
 }
 
 template <int Tokens>
-static torch::Tensor qwen4exp_hc_down(torch::Tensor x, torch::Tensor weight) {
-  auto out = torch::empty({Tokens, 336}, x.options());
-  qwen4exp_hc_down_vec_kernel<Tokens><<<336, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
-      reinterpret_cast<const half*>(weight.data_ptr<at::Half>()),
-      reinterpret_cast<half*>(out.data_ptr<at::Half>()), 336);
+static torch::Tensor qwen4exp_hc_down(torch::Tensor x, torch::Tensor weight,
+                                      int64_t rows) {
+  auto out = torch::empty({Tokens, rows}, x.options());
+  qwen4exp_hc_down_vec_kernel<Tokens>
+      <<<(unsigned)rows, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(weight.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)rows);
   return out;
 }
 
@@ -182,7 +184,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
                   tokens >= 1 && tokens <= 8 && residual.size(1) == 10240 &&
                   residual.is_contiguous(),
               "HC mix requires contiguous FP16 [1..8,10240]");
-  TORCH_CHECK(down.sizes() == at::IntArrayRef({336, 10240}) &&
+  const int64_t down_rows = down.size(0);
+  TORCH_CHECK(down.dim() == 2 && down.size(1) == 10240 &&
+                  (down_rows == 320 || down_rows == 336) &&
                   up.sizes() == at::IntArrayRef({10240, 320}) &&
                   down.is_contiguous() && up.is_contiguous(),
               "HC mix requires the padded 320/4 projection shapes");
@@ -228,7 +232,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
   }
   auto output = torch::empty({tokens, 2560}, residual.options());
   const auto project = [&]<int Tokens>() {
-    auto projected = qwen4exp_hc_down<Tokens>(normalized, down);
+    auto projected = qwen4exp_hc_down<Tokens>(normalized, down, down_rows);
     qwen4exp_hc_up_gate_kernel<Tokens><<<2560, 64, 0, stream>>>(
         ptr(normalized), ptr(projected), ptr(up), ptr(output));
     return projected;
@@ -244,7 +248,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     case 7: projected = project.template operator()<7>(); break;
     case 8: projected = project.template operator()<8>(); break;
   }
-  return {materialized, output, projected.narrow(1, 320, 4)};
+  return {materialized, output,
+          down_rows > 320 ? projected.narrow(1, 320, 4)
+                          : projected.narrow(1, 0, 0)};
 }
 
 
