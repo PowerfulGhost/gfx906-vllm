@@ -293,3 +293,24 @@ device-bound (GPUs 99-100 % @1725 MHz, host flat 24.8-25.4/32 cores at batch 1/2
 **~73 ms remains open** at 5+ streams, device-bound and fixed-per-step (eager 5→8 rows costs only
 +4.8 ms/row, while *crossing* the 4-row line costs 86-94 ms). `batch8` is enumerating the remaining
 row-count-keyed switches in the AMD path.
+
+### 14:10 — SECOND root cause of the concurrency cliff, and it was the dominant one
+`_mmvq_safe_batch()` (`layers/quantization/gguf.py`) capped every dense Q8_0 weight with ≤5120 output
+rows at **6 activation rows**, above which the op falls through to the dense MMQ grouped GEMM. At TP8
+every dense projection except `lm_head` is under that threshold, and the `[8]` decode graph pads every
+5–8-request step to 8 rows — so nearly every dense projection in the step took the MMQ path. That is
+device-bound and fixed-per-step, exactly matching the signature.
+
+| config | c5 | c8 | aggregate c8 |
+|---|---:|---:|---:|
+| shipped baseline | 128.6 | 128.4 | 62.3 t/s |
+| + HC chunking (landed) | 110.7 | 110.0 | 72.7 t/s |
+| **+ MMVQ band widened to 8 (landed)** | **57.4** | **59.7** | **134.0 t/s** |
+| + both + `Q8_MULTIVEC=1` | 55.2 | 57.1 | ≈140 t/s |
+
+**128.4 → 57.1 ms/step (−56 %), 62 → ~140 tok/s aggregate (2.25×)**, unchanged at ≤4 streams
+(22.0 / 28.7 / 34.4 ms). Both fixes are default-on: `7931337d1d`, `2e7b28514f`, `15199cfa9c`.
+
+Residual: 57.1 ms vs the 4-row trend's 45.6 ms = +11.5 ms of padded-batch overhead (8× dense weight
+re-streaming + doubled attention/MoE). The 30 ms / 267 t/s target would need weight sharing across rows
+beyond these GEMV kernels; no dispatch cliff remains.
