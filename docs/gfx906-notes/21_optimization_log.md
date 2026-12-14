@@ -444,3 +444,30 @@ accumulation order + staggered admission (same spread in the pre-fix dumps), not
 
 Provenance: arm2 KV 586,829; arm3 KV 584,612; capture FULL 2/2 -> 4/4; `Using []` tp:0+ep:0;
 20.31 GiB/rank; no offload line; measured `.so` sha256 4b3cb104.
+
+### 23:50 — 两个决定性的负面结果，把主战场重新定位
+**预填：宽 tile MoE 内核是干净的负面（`moerepack`, 2.5 分钟 L1 probe, GPU0）。**
+* legacy tile=8 实测 w1 367 GB/s / w2 349 GB/s（45-48 % 字节屋顶），并非贴着屋顶。
+* tile 32/64 在**所有 M 上都更慢**：M=4096 链条 17.9/13.9 ms vs legacy 12.5 ms（慢 1.43x/1.11x）；
+  M=512 慢 2.4x。机制：Q8_0 宽 tile **不是带宽受限**（4-6 TFLOPS = dot4 峰值的 8-12 %），
+  它的每 token 激活 staging / 内层循环才是瓶颈；该 kernel 为 Q4/Q5/IQ 调优，Q8_0（2x payload,
+  K=96 down-proj 只有 3 个 block）是它最差的情形。**不接线、不提交。**
+* 数值 **逐位相同**（maxabs=0）——是正确的重排，只是这里更慢。唯一占优的情形是 64 个热门
+  expert 的路由偏斜（tile 64 在 w1 上快 1.41x），不是我们的均匀路由。
+* **关键重定位**：专家链 = 12.52 ms/层 x 48 = **601 ms = 预填的 24.5 %**，dense 约 9.6 %，
+  MoE 内部两次 fill 仅 14.8 ms（**0.6 %**，证实 fill 不是问题）。所以**预填的约 65 % 既不是 dense
+  也不是专家 GEMM**——是 attention/GDN/PLE/HC/collective/launch。1668 vs llama.cpp 2190 t/s 的
+  差距在那里，而不在 GEMM。
+
+**decode：权重共享 GEMV 是第二个干净的负面（`wide-gemv`, L1, GPU2, 无需编译）。**
+* 设计正确（WIDE8: 4 lanes/block, 权重行整批读一次, `float acc[8][4]`），数值 maxrel ≤ 4.9e-4。
+* 但按真实 TP8 shard 组合字节加权：dense c8 成本 shipped **9.38 ms** → multivec 5.07 → WIDE8 6.17
+  → WIDE8V4 **4.78** → fork 参考 4.60 ms。最好的宽变体只比**已在树里的 multivec** 好 0.3 ms，
+  叠加 L2 掩蔽后 e2e **≤0.5 ms**，低于 2 ms 落地门槛。**不启用、不为此花 boot。**
+* 原因（对账本的重要修正）：**82 % 的 dense 字节在 N ≤ 1536 的 shard 上**，ROWS=4 时只发射
+  192-384 waves（填满 60 CU 需要 ~480），所以**所有**内核（包括 fork 的）在那里都只有 84-151 GB/s。
+* **账本修正：lever ① 的 dense read-once 上限是 4.6-5.1 ms/step，不是 0.96 ms；`134 → 330-437 tok/s`
+  的定价不可达。** 剩余 dense 时间（~216 次 768-1536 行 shard 的 launch，10-25 µs/次）是
+  **kernel-count 问题（lever ④）**，不是带宽问题。`step_c8 < 40 ms` 需要 **④ + HC ②**。
+
+**新增两个专项**：`ar-fuse`（96 次 AR → 48，c1 −3.3 ms = 15 %）、`kernel-fusion`（launch 数，④）。
