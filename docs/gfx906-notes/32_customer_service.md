@@ -60,7 +60,7 @@ journalctl -u llama-webui.service -f            # 代理访问日志（含每次
 | 构建 | llama.cpp fork `gfx906-opt` @ `9e8fd6141` | 含 gfx906 自定义 all-reduce / repack / fused MoE |
 | 切分 | **TP2×PP4**（`GFX906_TP_SIZE=2`，`-sm tensor`） | 本机实测最快的部署形态 |
 | GPU | 8× MI50 32GB，`-ngl 99` 全部层上卡 | |
-| 上下文 | `-c 65536 -np 2` → **2 个并发槽，每槽 32768 tokens** | 加大要同时调 `-c`/`-np` |
+| 上下文 | **`-c 262144 --kv-unified -np 2`** → **单会话可用满 256k**，2 个槽共享一个大 KV 池 | 模型训练上下文即 262144 |
 | KV | `-ctk f16 -ctv f16`，`-fa on` | |
 | batch | `-b 16384 -ub 1024` | 短 prompt 的 TTFT 主要靠它 |
 | 加载 | `-lm mmap` | 首次加载 ~2-3 min，热重启 ~75 s |
@@ -116,14 +116,16 @@ Qwen3.8-Flash-Next 是**带思维链**的模型，llama.cpp 会把思考过程�
 |---|---|
 | 解码 | **~40-46 tok/s**（实测一次 157 token 生成 3.97 s，含 64 token prompt → 39.6 tok/s） |
 | prefill | pp512 857 t/s、pp4096 2190 t/s、pp131072 1728 t/s |
-| 并发 | 2 个槽（`-np 2`） |
+| 并发 | 2 个槽（`-np 2`），KV 统一共享池 |
+| 上下文 | **262144 (256k) 实测可用**：262,000 token 提示词 prefill **1277 t/s**、205 s 完成；131,072 token **1325 t/s**、99 s |
 | 冷启动 | 首次 ~2-3 min（188 GB 权重），热重启 ~75 s |
 
 ## 7. 调整入口
 
 改 `infra/run_llama_service.sh` 里的参数后 `sudo systemctl restart llama-server.service`：
 
-* 更大上下文 / 更多并发：`-c 131072 -np 4`（每槽 32k），注意显存。
+* 更多并发：`-np 4` 配合 `--kv-unified`（共享同一 256k 池），注意显存。
+* 更大上下文需 RoPE 扩展（`--rope-scale`），模型原生上限就是 262144。
 * 关思考：加 `--reasoning-format none`。
 * 加鉴权：加 `--api-key <key>`（客户请求需带 `Authorization: Bearer <key>`）；当前未设，
   因为远端监听只绑在 `203.88.125.79` 的 127.0.0.1 上，只有该主机本地可达。
