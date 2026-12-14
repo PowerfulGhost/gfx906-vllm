@@ -597,3 +597,75 @@ per-call tcontig both 4.048 ms -> 388.6 ms (saving 121.3 ms; copy cost
   3.768/1.544 = 5.31 (+2.7 % contention/profiler), so in-engine saving from (A)
   ~ (3.66 - 2.4) x 96 ~ 120 ms. Acceptance prefill_4096 >= 1700 t/s needs
   only -49 ms, so (A) should clear it.
+
+### 10.4 MEASURED: the pinned FLA config is the slowest one — BV=16/w=4 is 6-7x faster and bitwise identical
+
+Root cause found in `vllm/model_executor/layers/fla/ops/gfx906_pin.py`: an
+earlier compile-time workaround (default **ON**, `VLLM_GFX906_FLA_SINGLE_CONFIG=1`)
+pins the FLA chunk-prefill autotune config sets to `configs[:1]` because a full
+autotune first call compiled 36+27+12+16+16+12+4+6 variants (>120 s host CPU,
+GPU idle). `configs[:1]` is the **first** entry of each search list, and for
+`chunk_gated_delta_rule_fwd_kernel_h_blockdim64` that is BV=32, num_warps=2,
+num_stages=2 — which the sweep shows is the *slowest* option. The engine's
+trace (block=(128,1,1) = 2 ROCm warps, grid=(4,6)) is exactly this pinned
+config; the pin works as designed, it just pins a bad tile.
+
+Probe `kernels/gfx906_moe/gdn_prefill_probe.py` (1 GPU, M/T=4096, H=6, Hg=2,
+K=V=128, BT=64, 5 reps, `--gpus all` + in-process `--dev`; raw
+`results/kernel/moe/gdn-prefill-20261215-0148/` and `-0149/`). Forcing one
+config at a time through the inner `Autotuner`:
+
+| config | ms/layer | TF | % fp16 roof | x36 | numeric vs pinned |
+|---|---:|---:|---:|---:|---|
+| **BV=32, w=2** (pinned today; trace 4.14 ms) | **4.078** | 0.395 | 1.5 % | **146.8 ms** | reference |
+| BV=32, w=4 | 1.546 | 1.04 | 3.9 % | 55.7 ms | — |
+| BV=16, w=2 | 1.708 | 0.94 | 3.6 % | 61.5 ms | — |
+| **BV=16, w=4** | **0.582-0.668** | 2.4-2.8 | 9-10 % | **21.0-24.0 ms** | **bitwise identical** (h, v_new, final_state: maxabs=0, rms=0) |
+| BV=8, w=4 | 1.115 | 1.44 | 5.5 % | 40.1 ms | — |
+| BV=8, w=8 | 1.078 | 1.49 | 5.7 % | 38.8 ms | — |
+| BV=16, w=8 | 0.951 | 1.69 | 6.4 % | 34.2 ms | — |
+| BV=64, w=4 | 4.518 | 0.36 | 1.4 % | 162.6 ms | — |
+
+`h` ring of the table is the `chunk_gated_delta_rule_fwd_h` kernel alone.
+Full chain `chunk_gated_delta_rule_fwd` at TP8 with the pinned config =
+**5.462 ms/layer** (x36 = 196.6 ms; trace GDN chunked = 213.2 ms including
+6.3 ms `scalar_sigmoid_mul` + a little contention); with chunk_h at
+0.58-0.67 ms the chain is ~2.0-2.1 ms/layer -> **x36 ~= 72-75 ms vs trace 213
+-> in-engine saving ~= 125 ms = 5.1 % of the 2455 ms prefill**.
+Head-count scaling at the pinned BV=32/w=2: H=6 4.07, H=12 5.15, H=24 9.82,
+H=48 20.16 ms -> per-head cost drops 1.6x from H=6 to H=12+ (24 CTAs is one
+wave of 60 CUs, so occupancy is a secondary factor); the dominant defect is
+the 2-warp pinned config. The other pinned kernels are `chunk_fwd_kernel_o`
+(pinned BK=32/BV=32/w=2; 0.49 ms/layer, 17.5 ms), `chunk_scaled_dot_kkt`
+(pinned BK=32/w=2; 4.6 ms), `solve_tril` merges (5.2 ms) and
+`chunk_local_cumsum` (~0) — same `configs[:1]` pin, so a quick sweep may find
+smaller wins (17.5 + 4.6 + 5.2 ms at stake, plan: `gdn_pin_sweep_probe.py`).
+`recompute_w_u` is NOT in the pin list; its autotuner runs and picks BV=64/w=4
+(0.78 ms/layer).
+
+**Infra note (`HSA_TOOLS_LIB=0`):** the full-`import vllm` segfault seen in
+earlier bare-container probe attempts (my HC elementwise harness) is caused by
+`HSA_TOOLS_LIB` being unset. The engine launcher sets `HSA_TOOLS_LIB=0`; with
+`--env HSA_TOOLS_LIB=0` passed to `drun`, `import vllm` and the FLA Triton
+kernels run fine in the plain probe container. The GDN probes above all ran
+that way (`run_gdn_probe.sh` passes the engine envs).
+
+## 11. The GDN fix (staged): override the pinned chunk_h tile, env `VLLM_GFX906_FLA_CHUNK_H_TILE`
+
+Patch (Python-only, no build, ~25 lines; `vllm/model_executor/layers/fla/ops/gfx906_pin.py`):
+an override table keyed by kernel name; `VLLM_GFX906_FLA_CHUNK_H_TILE=<BV>x<warps>`
+pins `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` to
+`triton.Config({"BV": BV}, num_warps=warps, num_stages=2)` instead of
+`configs[:1]`. Unset/empty = current first-config pin (unchanged behaviour);
+no autotune re-enable (the pin exists for the >120 s compile storm).
+`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` is the measured best config.
+Expected with only the flag: chunk_h 149 -> ~22 ms, **prefill_4096 1666.5 ->
+~1757 t/s**; on the combined `hc-mmq` boot (with
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` = -123.9 ms and
+`VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` decode-only) expect **~1840-1850 t/s**;
+with prefill-attn's QSA narrow-tile flag too, the three prefill levers could
+reach ~1950-2000 t/s (llama.cpp 2190). Acceptance: prefill_4096 >= 1700 t/s
+with the flag, c1/c8 unchanged; numerics bitwise-identical for chunk_h by
+construction (same per-tile work, different CTA partition -> verified maxabs=0
+in the probe). Sweep of the other pinned kernels (`gdn_pin_sweep_probe.py`)
+pending a 1-GPU slot; extend the override map only if a config wins.
