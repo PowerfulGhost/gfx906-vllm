@@ -62,19 +62,14 @@ DENSE_KEYS = ['shexp', 'gdn', 'gdn_extra', 'qsa', 'indexer_p', 'hc', 'lm_head',
 ACT_KEYS = ['attn_gather', 'qsa_kv_write', 'gdn_state_rw', 'indexer_cache']
 
 total = sum(B.values())
-print("REV 5.11 c8 STATUS: batch-8 corruption FIXED on the reverted build (.so ff25938d2c7d).")
-print("  Fixed-base control (iso-revert): c1 21.478, c8 56.66, agg 141.19 (batch-8 coherent).")
-print("  Corrupt-base kfusion-gdn (c1 21.433 / c8 55.58 / 143.94) RETIRED; fixed-base c8 = +1.08 ms.")
-print("  The 01:11 trace c8 column is still build#2 timing-only; +1.08 ms lands in the c8 kernel")
-print("  block (32.05 -> ~33.1 est.); re-trace optional, delta vs fixed control is the robust number.")
-print("  Arm expected: c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150 (pending fixed-build arm row).")
-print("  Final bundle (fixed bin + out_proj rows 1-8 + SMALL_M=8 + prefill flags): batch-8 numerics")
-print("  GREEN (b8 PPL [1.072,1.251,1.214,1.18,1.218,1.133,1.15,1.118] x2, coherence 8/8, prompt")
-print("  PPL 1.2318803027669676, b1 1.1195 = old arm); rows-5-8 _hc_gemv coherent on correct base.")
-print("  EARLY timing (ladder; attach row pending ~04:05-04:10): c1 17.97/17.89 -> 17.93; c8 52.92/52.86 -> 52.89")
-print("  vs fixed control 21.478/56.66: c1 -3.55 (-16.5 %), c8 -3.77 (-6.7 %); churn b1..b8")
-print("    17.9/24.3/27.5/31.0/41.2/43.6/49.5/50.7 ms; attribution out_proj ~-3.4 + SMALL_M ~-0.37")
-print("  agg ~151 expected; kernel block early: c1 5.66 (489 GB/s), c8 29.36 (242 GB/s).\n")
+print("REV 5.14 FINAL: final bundle tp8final attach row (04:12:17, HEAD 551bce3909b0, env_sha a9cee315,")
+print("  .so ff25938d2c7d, KV 589491): c1 17.867 / c8 52.195 / agg 153.271 / prefill_4096 2004.677 /")
+print("  TTFT@512 462.017 / TTFT@4096 2043.222; batch-8 numerics GREEN (b8 PPL [1.072..1.251] x2, coh 8/8).")
+print("  Fixed control iso-revert attach (03:16:12): c1 21.484 / c8 56.642 / agg 141.238 / prefill 1668.265 /")
+print("  TTFT@512 491.314 / TTFT@4096 2455.246; deltas attach-vs-attach: c1 -3.617 (-16.8 %), c8 -4.447 (-7.9 %),")
+print("  agg +12.03 (+8.5 %), prefill +336.4 (+20.2 %), TTFT@4096 -412.0 ms.")
+print("  Corrupt-base kfusion-gdn (55.58/143.94) RETIRED (+1.08 ms shift); 01:11 trace c8 column is build#2")
+print("  timing-only (delta vs fixed control is the robust number); corrupt rows retired; ② closed.\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -113,11 +108,13 @@ show('c4 (rows<=4: weights read once)', b4, 4)
 show('c1 ledger', total, 1)
 
 # ---- rev 5: canonical shipped base + FULL-graph trace collectives -------------------
-# Fixed-base control row iso-revert (results/scoreboard.csv; HEAD 60e6e66ce5, .so ff25938d2c7d,
-# env_sha 9f208440, batch-8 coherent): c1 21.478 ms, c8 56.66 ms, agg 141.19 tok/s.
-# The corrupt-base kfusion-gdn row (c1 21.433 valid timing; c8 55.58 / 143.94) is RETIRED.
-# c4 is not in the row; last measured on reval2 at 34.53 ms (rows 1-4 coherent).
-MEAS = {'c1': 21.478, 'c4': 34.53, 'c8': 56.66}
+# FINAL bundle tp8final attach row (results/scoreboard.csv; attach 04:12:17, HEAD 551bce3909b0,
+# env_sha a9cee315, .so ff25938d2c7d, KV 589491, batch-8 numerics GREEN): c1 17.867, c8 52.195,
+# agg 153.271, prefill 2004.677, TTFT@512 462.017, TTFT@4096 2043.222.
+# Fixed control iso-revert attach (03:16:12): c1 21.484 (boot 21.478), c8 56.642 (56.66),
+# agg 141.238 (141.193), prefill 1668.265 (1664.996), TTFT@512 491.314, TTFT@4096 2455.246.
+# Corrupt-base kfusion-gdn row (c8 55.58 / 143.94) RETIRED. c4 = reval2 34.53 (rows 1-4 coherent).
+MEAS = {'c1': 17.867, 'c4': 34.53, 'c8': 52.195}
 BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}          # shipped byte sets (§2/§3)
 # FULL-graph trace (profile-decode, 01:11; /tmp/pd/adjust_B{1,4,8}.txt): 99 nccl nodes/step
 # = 98 ARs + 1 AG = 96 layer ARs + embedding AR (idx 0) + PLE AR (model.layers.1.ple) +
@@ -173,7 +170,7 @@ for pen in (3.6, 4.1):
           % (pen, ms(b8_ideal)+pen+11.51, 8/(ms(b8_ideal)+pen+11.51)*1e3))
 print("  full weight sharing (not physical):        8/%.2f ms = %.0f tok/s" % (ms(b8_ub), 8/ms(b8_ub)*1e3))
 
-print("\nmeasured vs roofline (fixed-base control iso-revert; c4 = reval2; c8 trace = build#2 timing):")
+print("\nmeasured vs roofline (final bundle tp8final attach; c4 = reval2; c8 trace = build#2 timing):")
 for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     m, b = MEAS[lab], BYTES[lab]
     resid = m - COL_TRACE[s_] - ms(b)
@@ -181,9 +178,9 @@ for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     print(f"  {lab}: measured {m:6.3f} ms | bytes {b/GB:5.3f} GB | HBM roof {ms(b):5.2f} | "
           f"collectives {COL_TRACE[s_]:5.2f} ({COL_TRACE[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
           f"residual {resid:5.2f} -> kernel block {kern:5.2f} ms ({b/(kern/1e3)/1e9:.0f} GB/s)")
-print(f"  fixed-base control aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s")
-print("  (corrupt-base kfusion-gdn: c1 21.433 / c8 55.58 / 143.94 retired; c8 +1.08 ms shift)")
-print("  arm on fixed build (expected, pending row): c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150")
+print(f"  final bundle aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s  (control 141.24; corrupt kfusion-gdn 143.94 retired)")
+print("  control iso-revert: c1 21.484 / c8 56.642 / agg 141.238; bundle deltas -3.617 / -4.447 ms, +12.03 t/s")
+print("  (corrupt-base kfusion-gdn: c1 21.433 valid timing / c8 55.58 / 143.94 retired; c8 +1.08 ms shift)")
 
 print("\ntrace family map (ms, provisional; sums ~ busy_adj 22.83 / 58.73; c8 column = build#2 timing):")
 for lab in ('c1', 'c8'):
@@ -235,20 +232,19 @@ print(f"    +dense repack -88 -> {anchor-88:.0f} ms ({4096/((anchor-88)/1e3):.0f
       f"+GDN -190 +repack -88 -> {anchor-278:.0f} ms ({4096/((anchor-278)/1e3):.0f} t/s, 1.07x)")
 print("  push-8: NOT viable as-is (flag slows host load ~6x even warm; no A/B row) - AR line stays")
 print("    trace-based; potential ceilings only")
-print("  GDN out_proj e2e: c1 17.952 VALID/banked; c8 re-bank pending fixed-build arm row")
-print("    c1 17.952 ms (-3.48, -16.2 %; attach 17.954) — coherent c1 output, banked; fixed build")
-print("      expects c1 ~17.95-18.0 (control 21.478; trace -3.48 -> 17.998; same rows-1 path)")
-print("    c8 fixed-base control 56.66 (iso-revert; batch-8 coherent) -> arm expected ~53.3-53.4")
-print("      (56.66 - 3.27..-3.40; trace-bounded 53.26), agg ~149-150 t/s; pending arm row + gate")
-print("    old arm c8 52.314 / agg 152.92 (+9.0) and corrupt 55.580 RETIRED (+1.08 ms shift)")
-print("    prefill 1664.6, TTFT 493.5 unchanged; PPL/NLL bit-identical (0.00 % rel); L1 relL2 <=8e-6")
-print("    c1->e2e mask 1.01; c1 kernel block 9.17->5.69 (486 GB/s); fixed-base c8 block est. ~33.1")
-print("    (arm est. ~29.7-29.9); practical c1 %.1f t/s; c8 ~149-150 agg expected (control 141.19)"
-      % (1/0.017952,))
-print("    adopt c1, hold c8 (notes/47 acca6ffce1/dc2ee21166); notes/47 §6.6 = fixed-base placeholder")
-print("    final bundle: numerics GREEN (b8 PPL [1.072..1.251] x2, coherence 8/8); out_proj rows-5-8")
-print("      c8 path e2e-validated; EARLY ladder c1 17.93, c8 52.89 -> -3.55 / -3.77 vs control;")
-print("      attribution out_proj ~-3.4 + SMALL_M ~-0.37; attach row pending ~04:05-04:10")
+print("  GDN out_proj e2e (final bundle tp8final; ② closed):")
+print("    c1 17.867 ms (-3.617, -16.8 %), c8 52.195 ms (-4.447, -7.9 %), agg 153.271 (+12.03, +8.5 %)")
+print("      vs fixed control attach 21.484 / 56.642 / 141.238 (boot-vs-boot -3.611 / -4.465 / +12.08)")
+print("    attribution: c8 -4.45 = out_proj ~-3.4 (trace-bounded 3.971->0.565; L1 36x99.3->15.7 us")
+print("      = -3.01 isolated; in-engine/L1 0.90) + SMALL_M ~-1.05; c1 -3.62 = out_proj -3.48 +")
+print("      residual -0.14 (fixed control 21.484 vs old kfusion-gdn 21.433 = +0.05)")
+print("    prefill 2004.677 t/s, TTFT@512 462.017, TTFT@4096 2043.222 -> +336.4 t/s (+20.2 %), -412.0 ms;")
+print("      prefill/TTFT deltas = HC_PREFILL+QSA_PREFILL+FLA (not out_proj/SMALL_M)")
+print("    batch-8 numerics GREEN (b8 PPL [1.072..1.251] x2, coherence 8/8, prompt PPL 1.2318803027669676)")
+print("    budget: c1 kernel block 9.21->5.59-5.60 ms (494 GB/s); c8 33.13->~28.7 ms (247 GB/s)")
+print("    practical: c1 %.1f t/s, c8 %.1f t/s aggregate; adopt rows 1-8 (notes/47 9af9aa1094)"
+      % (1/0.017867, 8/0.052195))
+print("    old build#2 rows retired: arm 17.952/52.314 (c8 void), corrupt kfusion-gdn 21.433/55.58/143.94")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
