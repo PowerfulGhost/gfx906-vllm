@@ -69,7 +69,12 @@ print("  Fixed control iso-revert attach (03:16:12): c1 21.484 / c8 56.642 / agg
 print("  TTFT@512 491.314 / TTFT@4096 2455.246; deltas attach-vs-attach: c1 -3.617 (-16.8 %), c8 -4.447 (-7.9 %),")
 print("  agg +12.03 (+8.5 %), prefill +336.4 (+20.2 %), TTFT@4096 -412.0 ms.")
 print("  Corrupt-base kfusion-gdn (55.58/143.94) RETIRED (+1.08 ms shift); 01:11 trace c8 column is build#2")
-print("  timing-only (delta vs fixed control is the robust number); corrupt rows retired; ② closed.\n")
+print("  timing-only (delta vs fixed control is the robust number); corrupt rows retired; ② closed.")
+print("REV 5.15/5.16: coherent tp8prof trace (128-prompt): c1 17.99 = 5.93 AR + 3.60 + 2.51 + 5.95;")
+print("  c8 50.47 = 11.22 + 9.22 + 3.78 + 26.24; final AR line 5.93 / 7.23 / 11.22 (c4 unchanged);")
+print("  AR 31.1 % / 21.6 % of busy (33/22 % of step) -> largest family at c1, 2nd at c8; matrix")
+print("  headline stays 17.867 / 52.195; ceilings re-based on AR 11.22: 433 / 391 / ~355-363;")
+print("  note 49 final 5914530fad; fixed-control prefill additive -390..-398 vs -412.0 (no masking).\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -130,6 +135,10 @@ COL_FLOOR = {1: 3.53, 4: 4.63, 8: 7.57}   # 96-AR chain in one graph (ar-fuse L1
 # HIP graph node cost on MI50 = 1.26 us/node (fill_) / 1.41 (add_); inventory ~1.2-1.5 k c1,
 # 1.5-1.8 k c8 (notes/46); smallest real GEMV node 3.74 us -> node floor ~2.5-2.8 ms.
 NODE = {1: 2.6, 4: 2.6, 8: 2.8}
+# FINAL-binary coherent trace (tp8prof, 128-prompt; notes/35 s11, notes/99 s18): AR c1 5.93 /
+# c4 7.23 (unchanged; no c4 re-take) / c8 11.22; node floor 2.51 / 2.6 / 3.78 (1996 / 3003
+# kernels). Matrix headline stays attach 17.867 / 52.195; trace budget c1 17.99, c8 50.47.
+FT = {'ar': {1: 5.93, 4: 7.23, 8: 11.22}, 'node': {1: 2.51, 4: 2.6, 8: 3.78}}
 
 # trace family map (ms, skew-corrected median step; provisional)
 TRACE = {
@@ -170,19 +179,35 @@ for pen in (3.6, 4.1):
           % (pen, ms(b8_ideal)+pen+11.51, 8/(ms(b8_ideal)+pen+11.51)*1e3))
 print("  full weight sharing (not physical):        8/%.2f ms = %.0f tok/s" % (ms(b8_ub), 8/ms(b8_ub)*1e3))
 
-print("\nmeasured vs roofline (final bundle tp8final attach; c4 = reval2; c8 trace = build#2 timing):")
+print("\nmeasured vs roofline (final bundle tp8final attach; final-trace AR/nodes; c4 = reval2):")
 for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     m, b = MEAS[lab], BYTES[lab]
-    resid = m - COL_TRACE[s_] - ms(b)
-    kern = resid - NODE[s_]
+    resid = m - FT['ar'][s_] - ms(b)
+    kern = resid - FT['node'][s_]
     print(f"  {lab}: measured {m:6.3f} ms | bytes {b/GB:5.3f} GB | HBM roof {ms(b):5.2f} | "
-          f"collectives {COL_TRACE[s_]:5.2f} ({COL_TRACE[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
+          f"collectives {FT['ar'][s_]:5.2f} ({FT['ar'][s_]/m*100:4.1f}%) | nodes {FT['node'][s_]:.2f} | "
           f"residual {resid:5.2f} -> kernel block {kern:5.2f} ms ({b/(kern/1e3)/1e9:.0f} GB/s)")
 print(f"  final bundle aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s  (control 141.24; corrupt kfusion-gdn 143.94 retired)")
 print("  control iso-revert: c1 21.484 / c8 56.642 / agg 141.238; bundle deltas -3.617 / -4.447 ms, +12.03 t/s")
 print("  (corrupt-base kfusion-gdn: c1 21.433 valid timing / c8 55.58 / 143.94 retired; c8 +1.08 ms shift)")
 
-print("\ntrace family map (ms, provisional; sums ~ busy_adj 22.83 / 58.73; c8 column = build#2 timing):")
+print("\ncoherent final-binary trace budget (tp8prof, 128-prompt; notes/35 s11):")
+print("  c1: 17.99 = 5.93 AR + 3.60 HBM + 2.51 nodes + 5.95 kernel (465 GB/s); busy_adj 19.05 (+1.06)")
+print("  c8: 50.47 = 11.22 AR + 9.22 HBM + 3.78 nodes + 26.24 kernel (270 GB/s); busy_adj 51.83 (+1.36)")
+print("  build#2 map: c8 kernel block 32.05 (221 GB/s) -> 26.24 (270 GB/s, -5.81); c1 9.17 -> 5.95")
+print("  family c8: hc 11.48 > AR 11.22 > gemm 9.24 > norm 5.75 > moe 5.28 > gdn 4.23 > attn 2.67")
+print("  family c1: AR 5.93 > norm 3.39 > hc 3.17 > gemm 2.71 > moe 1.26 > attn 0.88 > gdn 0.68")
+print("  attach row (512-prompt): c1 17.867 -> 5.83 (474 GB/s); c8 52.195 -> 27.98 (253 GB/s) on")
+print("  final-trace AR/nodes; +1.7 ms vs 128-prompt trace = routing-dependent MoE (moe 5.28 here)")
+print("  ceilings re-based on AR 11.22: 433 ideal byte set / 391 shipped dense / ~355-363 dense-floor")
+print("  (tables keep 427 / 386 / ~350-360 on build#2 11.51 as conservative; +1.5 %)")
+print("  skew: 2.40 / 2.60 / 3.65 (was 2.54 / 2.60 / 3.94); transport-only 2.2 / 5.3 unchanged")
+print("  prefill: final bundle 2004.68 t/s / TTFT@4096 2043.22 ms vs control 1668.27 / 2455.25")
+print("    -> +336.4 t/s (+20.2 %), -412.0 ms; fixed-control additive -390..-398 predicted -> -412.0")
+print("    = 14-22 better, no masking; parity 1870 ms needs -173: repack -88 + ~45 % GDN ceiling,")
+print("    or ~91 % GDN alone; both ceilings -> 1765 ms -> ~2320 t/s; note 49 final 5914530fad")
+
+print("\ntrace family map (ms, build#2 historical; sums ~ busy_adj 22.83 / 58.73; c8 column = build#2 timing):")
 for lab in ('c1', 'c8'):
     f = TRACE[lab]
     print(f"  {lab}: " + "  ".join(f"{k}={v:.2f}" for k, v in f.items()) + f"  (sum={sum(f.values()):.2f})")
@@ -245,6 +270,12 @@ print("    budget: c1 kernel block 9.21->5.59-5.60 ms (494 GB/s); c8 33.13->~28.
 print("    practical: c1 %.1f t/s, c8 %.1f t/s aggregate; adopt rows 1-8 (notes/47 9af9aa1094)"
       % (1/0.017867, 8/0.052195))
 print("    old build#2 rows retired: arm 17.952/52.314 (c8 void), corrupt kfusion-gdn 21.433/55.58/143.94")
+print("    coherent tp8prof decomposition (128-prompt; notes/35 s11): c1 -3.49 = out_proj -3.48")
+print("      (Cijk 3.78 -> 0.30; _hc_gemv_kernel 98->134); c8 -6.19 = kernel block -5.81:")
+print("      out_proj -3.19 (3.97 -> 0.78 in _hc_gemv_wide 98->134), indexer -1.19")
+print("      (triton_matmul 12x112.3 us -> _small_m_gemv 12x~13 us), GDN ungroup +2.08")
+print("      (grouped_multivec 48x1.83 gone; multivec 110->254), norm_elem +0.43 (quantize")
+print("      158->266), MoE routing -2.67 (7.95 -> 5.28); AR -0.29, nodes +0.98, residual -1.08")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
