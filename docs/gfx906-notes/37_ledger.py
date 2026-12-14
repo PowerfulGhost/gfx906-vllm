@@ -70,8 +70,11 @@ print("  block (32.05 -> ~33.1 est.); re-trace optional, delta vs fixed control 
 print("  Arm expected: c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150 (pending fixed-build arm row).")
 print("  Final bundle (fixed bin + out_proj rows 1-8 + SMALL_M=8 + prefill flags): batch-8 numerics")
 print("  GREEN (b8 PPL [1.072,1.251,1.214,1.18,1.218,1.133,1.15,1.118] x2, coherence 8/8, prompt")
-print("  PPL 1.2318803027669676, b1 1.1195 = old arm); rows-5-8 _hc_gemv coherent on correct base;")
-print("  expected c8 ~52.3-52.4 / agg ~153 (control 56.66 - out_proj ~3.3 - SMALL_M ~1.0); timing pending.\n")
+print("  PPL 1.2318803027669676, b1 1.1195 = old arm); rows-5-8 _hc_gemv coherent on correct base.")
+print("  EARLY timing (ladder; attach row pending ~04:05-04:10): c1 17.97/17.89 -> 17.93; c8 52.92/52.86 -> 52.89")
+print("  vs fixed control 21.478/56.66: c1 -3.55 (-16.5 %), c8 -3.77 (-6.7 %); churn b1..b8")
+print("    17.9/24.3/27.5/31.0/41.2/43.6/49.5/50.7 ms; attribution out_proj ~-3.4 + SMALL_M ~-0.37")
+print("  agg ~151 expected; kernel block early: c1 5.66 (489 GB/s), c8 29.36 (242 GB/s).\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -244,7 +247,8 @@ print("    (arm est. ~29.7-29.9); practical c1 %.1f t/s; c8 ~149-150 agg expecte
       % (1/0.017952,))
 print("    adopt c1, hold c8 (notes/47 acca6ffce1/dc2ee21166); notes/47 §6.6 = fixed-base placeholder")
 print("    final bundle: numerics GREEN (b8 PPL [1.072..1.251] x2, coherence 8/8); out_proj rows-5-8")
-print("      c8 path e2e-validated numerically; expected bundle c8 ~52.3-52.4 / agg ~153; timing pending")
+print("      c8 path e2e-validated; EARLY ladder c1 17.93, c8 52.89 -> -3.55 / -3.77 vs control;")
+print("      attribution out_proj ~-3.4 + SMALL_M ~-0.37; attach row pending ~04:05-04:10")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
