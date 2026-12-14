@@ -21,8 +21,9 @@ this box. The companion operational docs are
 | 512-token prompt × 128 out, concurrency 1 | ~3 s | one probe cell |
 | 512-token prompt × 128 out, concurrency 8 | ~25 s | one probe cell (prefill admission + 128 steps) |
 | 4096-token prefill (TTFT only) | ~2.5 s | one probe cell |
-| **`quick_probe.py` measurement set after boot** | **~30–40 s** | warmup + the 3 cells above |
-| `quick_probe.py --attach` (server already up) | **~40 s** | the iteration loop: this is what you run |
+| batch-8 decode numerics gate (`notes/38 §11`) | **~60–90 s, once per boot** | MANDATORY first measurement; `quick_probe` runs it automatically on boot (`--gate auto`); an attach reuses the boot marker (0 s) or runs it (~+60 s) |
+| **`quick_probe.py` measurement set after boot** | **~15–40 s** | warmup + the 3 cells (16 s observed warm on the final config) |
+| `quick_probe.py --attach` (server already up, boot marker valid) | **~15–40 s** | the iteration loop: this is what you run |
 | full matrix S1–S4 + P1 + M2/M4/M8, 3 reps | **~50 min** | ~all of it is long-context prefills + boots, not information |
 
 Consequences:
@@ -97,7 +98,7 @@ quick_probe ok=1 mode=attach utc=2026-12-14T22:14:22+08:00 sha=deadbeef… sha_s
   env_sha=… dirty=0 bin=deadbeefdead bin_stale=0 csrc_dirty_since_build=0 \
   step_c1_ms=4.10 step_c8_ms=12.12 agg_c8_tok_s=660.1 prefill_4096_tok_s=1997 \
   ttft_512_ms=257.6 kv_tokens=586829 capture=[1,2,3,4,5,6,7,8] allreduce=[] \
-  tp=8 maxlen=262144 boot_s=- probe_s=4.9
+  tp=8 maxlen=262144 gate=GREEN boot_s=- probe_s=4.9
 ```
 
 > ⚠️ The line above is a **mock-engine self-test artifact** (fast fake timings, fake SHA),
@@ -122,6 +123,7 @@ The same row is appended to `results/scoreboard.csv` (header written on first ap
 | `kv_tokens`, `capture`, `allreduce` | provenance: `GPU KV cache size`, cudagraph capture sizes, the `Using [] all-reduce backends … 'tp:0'` list |
 | `tp`, `pp`, `max_model_len`, `max_num_seqs`, `max_num_batched_tokens`, `eager` | serving config (from the server's meta/argv) |
 | `port`, `label`, `boot_s`, `probe_s`, `note`, `tool` | run bookkeeping; `--note` is free text for an A/B arm |
+| `gate` | batch-8 decode numerics gate verdict for this row: `GREEN` (ran in this invocation), `GREEN(boot)` (attach reused the server's boot marker), `SKIPPED` (`--gate off`, debug only — timing must not be published) |
 
 Full trace (per-request ITL arrays, raw samples, cmd, env/flags, boot seconds) is written to
 `results/quick_probe/<utc>-<mode>-<sha>.json`. **No number is ever typed by hand** — the
@@ -131,28 +133,31 @@ line, the CSV row and the trace are all computed from the measured requests.
 header is from an older tool version, the next `append_scoreboard` migrates the file once
 (old rows preserved, new columns empty) under a sidecar `.lock`, then appends; the header
 and every row always align. (2026-12-15 02:0x update: +`csrc_dirty_since_build`,
-+`build_commit_iso`, +`bin_stale_commit`; the 5 existing rows are migrated on the next
-append.)
++`build_commit_iso`, +`bin_stale_commit`; 2026-12-15 04:3x update: +`gate`. The on-disk
+16-row/36-col file is rewritten to **37 columns on the next append** (then 17 rows): old
+rows keep their values with `gate=""`, the new row carries its gate verdict.)
 
 ### Reference values a no-op change must reproduce (`--check`)
 
 | field | reference | source |
 |---|---|---|
-| `step_c1_ms` | **21.433 ms** ±10 % | **`kfusion-gdn` reference row** (scoreboard 2026-12-15T00:51, shipped env + both adopted flags) |
-| `step_c8_ms` | **band 54.5–56.5 ms** → `agg_c8_tok_s` 141.6–146.8 | **55.580 ms / 143.94 t/s on the canonical `kfusion-gdn` env.** History, all now OUTSIDE the band by design: 56.7–56.9 ms with MULTIVEC only, 60.0 ms pre-MULTIVEC (arm2). Old configs are reproduced with `--no-gdn` / `--no-multivec` and compared **without** `--check`; `env_sha`/`env_delta` say which env produced every row |
-| `prefill_4096_tok_s` | **1666.5** ±10 % | `kfusion-gdn` reference row |
-| `ttft_512_ms` | **492.6 ms** ±10 % | `kfusion-gdn` reference row |
+| `step_c1_ms` | **17.867 ms** ±10 % | **`tp8final` reference row** (scoreboard 2026-12-15T04:12, FINAL bundle env + split grid, build `ff25938d2c7d`, sha `551bce3909b0`, env_sha `a9cee315`) |
+| `step_c8_ms` | **band 51.0–53.5 ms** → `agg_c8_tok_s` 149.5–156.9 | **52.195 ms / 153.27 t/s on the `tp8final` env.** History, all OUTSIDE the band by design: `iso-revert` two-flag control 56.64 ms, `kfusion-gdn` 55.58 ms (old build — void for c8, notes/29 §Q), `qsa-maxm` 54.6 ms, pre-MULTIVEC 60.0 ms. Reproduce with `--no-levers` / `--no-gdn` / `--no-multivec` and compare **without** `--check`; `env_sha`/`env_delta` say which env produced every row. **Timing at c8 is trusted only after the §11 gate is GREEN** |
+| `prefill_4096_tok_s` | **2004.7** ±10 % | `tp8final` reference row (prefill bundle: 1666 → 2004.7 t/s) |
+| `ttft_512_ms` | **462.0 ms** ±10 % | `tp8final` reference row (control 491.3) |
 | `kv_tokens` | ~584–587 k (config-dependent; record, don't assert) | notes/99 §15 / observed 586,829 |
 | `capture` | **`[1,2,3,4,5,6,7,8]`** (new default: E split grid, 8 graphs) · `[1,2,4,8]` (legacy rows) · `split:dec[…]/pre…` (split with explicit prefill) | The boot default is now the **split decode grid** `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]` **instead of** the legacy `-cc.cudagraph_capture_sizes=[1,2,4,8]` (legacy also forces the *prefill* grid to [1,2,4,8] — the trap; changes graph count for b3/b5/b6/b7, c1/c8-reachable graphs are identical so `--check` and the reference bands are unchanged). Under `FULL_DECODE_ONLY` the effective capture set **is** the decode grid, so the column shows the plain grid; with an explicit prefill grid/max it shows `split:dec[…]/pre…`. **Never set both spellings** — the tree raises `ValueError` and the tool records `INVALID:mixed-legacy+split` (strict-provenance failure). `default` = parseable argv with no explicit grid |
 | `allreduce` | `[]` | must be empty (PyNccl off); anything else is the 10-tok/s foot-gun |
 
 `--check` compares the five numbers to the table (points: `--tol`, default 10 %; c8: the
-54.5–56.5 ms band) and exits 5 on mismatch. Use it for **calibration / no-op changes**; do
+51.0–53.5 ms band) and exits 5 on mismatch. Use it for **calibration / no-op changes**; do
 not use it to judge an intentional optimisation (improvements trip it too). The canonical
-env now carries **both** adopted flags (`VLLM_GFX906_Q8_MULTIVEC=1` +
-`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, label `probe-gdn`); a row at ~60 ms or 56.7–56.9 ms is
-a deliberately reduced baseline (`--no-multivec`, `--no-gdn`) and its `env_delta` says so —
-`--check` failing there is correct, not a regression.
+env is the **FINAL bundle** (base + `VLLM_GFX906_Q8_MULTIVEC=1` +
+`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` + the five e2e levers `GDN_OUTPROJ_GEMV`,
+`HC_PREFILL_LAYOUT`, `QSA_PREFILL_NARROW`, `FLA_CHUNK_H_TILE=16x4`, `SMALL_M_GEMV_MAX_M=8`;
+label `probe-final`); a row at 21–23 ms c1 / 54–57 ms c8 is a deliberately reduced baseline
+(`--no-levers` = two-flag `iso-revert` control; `--no-gdn`/`--no-multivec` older still) and
+its `env_delta` says so — `--check` failing there is correct, not a regression.
 
 ### Reading the scoreboard
 * `step_c1_ms` **up** → single-stream decode regressed (kernels, all-reduce, graph replay).
@@ -172,7 +177,7 @@ cd /home/powerfulghost/dsh_inference_optimize
 export no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1
 
 # 0) CPU-only readiness gate (seconds, no GPU): plumbing + measurement-path self-test
-python3 bench/quick_probe.py --self-test          # must end: self-test PASS (101/101)
+python3 bench/quick_probe.py --self-test          # must end: self-test PASS (119/119)
 python3 bench/l3_e2e.py --self-test               # must end: self-test PASS (16/16)
 
 # 1) ONE boot of the shipped TP8 config (notes/29 B.2 (b)) + probe, ~4–5 min
@@ -190,8 +195,15 @@ MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py
 # 2) the iteration loop: attach to the SAME live server, ~40 s, no boot
 MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100
 
-# 2b) calibration of a no-op change / after a restart (must match §4 refs)
+# 2b) calibration of a no-op change / after a restart (must match §4 tp8final refs)
 MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100 --check
+
+# baseline arms: two-flag iso-revert control (keeps MULTIVEC+GDN, drops the 5 levers)
+MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --no-levers --label iso-revert \
+  --note "agent=<you> two-flag control"      # no --check on baselines
+
+# gate escape hatches (debug only): --gate on forces a fresh gate; --gate off skips
+# (row records gate=SKIPPED; never publish a SKIPPED row's c8 timing)
 
 # plan / provenance only, never measures (safe anytime, CPU-only)
 python3 bench/quick_probe.py --dry-run                       # what a boot would run
@@ -214,21 +226,30 @@ docker ps; rocm-smi --showuse --showmemuse
 ```
 
 Notes:
-* boot mode passes the **shipped config** explicitly: `MATRIX_ENV` +
-  `VLLM_GFX906_Q8_MULTIVEC=1` (adopted 2026-12-14 from reval2 arm3: c8 60.0 → 57.1 ms,
-  M8 pure step 63.0 → 59.7 ms, c1 bit-identical, TTFT/wall unchanged) +
+* boot mode passes the **FINAL shipped config** (notes/29 §Q, label `tp8final`) explicitly:
+  `MATRIX_ENV` +
+  `VLLM_GFX906_Q8_MULTIVEC=1` (adopted 2026-12-14 from reval2 arm3: c8 60.0 → 57.1 ms) +
   `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (adopted 2026-12-15 from kfusion: c1 21.97 → 21.43 ms,
-  c8 56.9 → 55.58 ms, agg 140.7 → 143.94 t/s, prefill/TTFT unchanged) +
+  c8 56.9 → 55.58 ms) +
+  the five FINAL e2e levers `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`
+  (adopted 2026-12-15 03:1x from the final matrix: c1 21.43 → 17.87 ms, c8 55.58 → 52.20 ms,
+  agg 153.27 t/s, prefill_4096 1666 → 2004.7 t/s, TTFT 492.6 → 462.0 ms) +
   `--tensor-parallel-size 8` + cudagraph block
   `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`
   (split grid; replaces the legacy `-cc.cudagraph_capture_sizes=[1,2,4,8]` — never set both)
   + `--max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096`.
-  `--no-gdn` / `--no-multivec` boot the pre-GDN / pre-MULTIVEC baselines (one-boot
-  escape hatches; the row's `env_delta`/`env_sha`/label marks them). `--eager` switches to
-  the notes/29 control (a). The server is left running on purpose — it is the input to the
-  next 40 s iteration. Default server label is `probe-gdn` (both flags), `probe-mv`
-  (`--no-gdn`) or `probe` (both escapes); override with `--label` so rows stay
+  `--no-levers` drops the five FINAL levers (keeps MULTIVEC+GDN) = the two-flag
+  `iso-revert` control (21.48 / 56.64 ms); `--no-gdn` / `--no-multivec` drop those flags
+  from the remaining stack. All are one-boot escape hatches; the row's
+  `env_delta`/`env_sha`/label marks them. `--eager` switches to the notes/29 control (a).
+  The server is left running on purpose — it is the input to the next 40 s iteration.
+  Default server label is `probe-final` (FINAL bundle), `probe-gdn` (`--no-levers`),
+  `probe-mv` (`--no-gdn`) or `probe` (all escapes); override with `--label` so rows stay
   distinguishable in the CSV.
+* **batch-8 numerics gate is automatic** (`--gate auto`, notes/38 §11): boot runs it as
+  the FIRST measurement before any timing (RED → stop/teardown, exit 7, no row); attach
+  reuses the GREEN boot marker `<server log>.gate.json` when `binary_c`/`env_sha`/`sha`
+  match, else runs the gate (~+60 s) before timing. `gate=` on the row says which.
 * attach mode auto-detects the server log by port from `logs/ab/*.log.meta.txt`; pass
   `--server-log <path>` if the server was launched some other way (otherwise the SHA can
   only be a local-tree guess and provenance is degraded).
@@ -280,6 +301,7 @@ Full matrix checklist (unchanged): smoke gate → S1–S4 → M2/M4/M8/P1 → re
 | 4 | measurement failure (cell pending/partial, too few clean ITLs, missing provenance) |
 | 5 | `--check` outside tolerance (regression vs notes/29+99 refs) |
 | 6 | board refusal (no `MATRIX_GPU_WINDOW=1` / foreign GPU container running / serving tree dirty) |
+| 7 | batch-8 decode numerics gate RED (notes/38 §11): boot is torn down / attach leaves the server alone; **no timing from this boot is trusted, no row appended** |
 
 Failures are printed as one `quick_probe ok=0 mode=… ERROR=…` line (details on stderr) and
 are **not** appended to the scoreboard as OK rows.
@@ -312,7 +334,7 @@ are **not** appended to the scoreboard as OK rows.
 ## 10. Status / first calibration (pending)
 
 2026-12-14 ~22:20: tooling done and gated **without an engine**:
-* `python3 bench/quick_probe.py --self-test` → **PASS (101/101)** — mock SSE engine exercises
+* `python3 bench/quick_probe.py --self-test` → **PASS (119/119)** — mock SSE engine exercises
   the c1/c8/prefill cells, ITL/step extraction, line + CSV + trace production, CSV header
   and append, SHA/KV/capture/`Using []` provenance propagation, dead-server non-zero exit,
   board refusal/dry-run, the c8 54.5–56.5 ms band detector, env-delta provenance, all cudagraph
@@ -321,21 +343,37 @@ are **not** appended to the scoreboard as OK rows.
   default split grid `[1,2,3,4,5,6,7,8]`, the clean/dirty serving-tree preflight, and the
   stale-binary detector (python-only commit ≠ stale; csrc/build-file commit = stale;
   build-commit anchor from `vllm/_version.py`; uncommitted csrc edit = stale), scoreboard
-  schema migration (old header → current header, values preserved, no misalignment), and
-  proves the real `results/scoreboard.csv` is untouched;
+  schema migration (old header → current header, values preserved, no misalignment), the
+  batch-8 gate helpers (marker reuse only on matching binary/env/sha; RED marker never
+  reused; GREEN marker written next to the server log; verdict script RED on an ungated
+  dir), the tp8final reference windows, the FINAL env/levers and label rules, and proves
+  the real `results/scoreboard.csv` is untouched;
 * attach-mode provenance parser validated against the **live shipped-config log** of the
   reval2 matrix server (`logs/ab/server-reval2-8100.log`): SHA `a7bd9ce49…`,
   `kv_tokens=586829`, `capture=[1,2,4,8]`, `allreduce=[]`, `tp=8/pp=1`, eager=0.
 
-**Calibrated 2026-12-15:** the first real rows were taken on the adopted MULTIVEC=1 env
-(step_c1 21.97/22.02, step_c8 56.87/56.78, agg 140.7/140.9, prefill 1663/1671,
-ttft 497/493; `--check` PASS, rep spread ≤1.3 %). After the GDN adoption the canonical
-reference is scoreboard row 4, label **`kfusion-gdn`** (env = both flags):
-step_c1 **21.433**, step_c8 **55.58** (agg **143.94**), prefill **1666.5**, ttft **492.6**,
-KV 584,612, capture `[1,2,4,8]`, `Using []`, SHA `41b5b24f87`, `env_sha=83b30def`,
-`bin=b4fe2226cb37 bin_stale=0`. Future iterations default to this env and `--check`
-against these windows; reproduce the older MU/T/MULTIVEC-only baselines with `--no-gdn`
-`--no-multivec` and no `--check`. Any deviation outside the windows, or provenance drift
+**Calibrated 2026-12-15 (history):** the first rows were taken on the MULTIVEC=1 env
+(21.97 / 56.87 ms), then the GDN adoption moved the reference to `kfusion-gdn` (21.433 /
+55.58 ms, build `b4fe2226cb37`). **Current canonical reference = `tp8final`** (scoreboard
+2026-12-15T04:12, FINAL bundle env + split grid, build `ff25938d2c7d`, `bin_stale=0`,
+`build_commit=d8c175c0f`, sha `551bce3909b0`, `env_sha=a9cee315`, KV **589,491**,
+capture `[1,2,3,4,5,6,7,8]`, `Using []`):
+
+| field | `tp8final` | `iso-revert` control (same build, two-flag, `--no-levers`) |
+|---|---|---|
+| step_c1 | **17.867 ms** | 21.484 ms |
+| step_c8 | **52.195 ms** (agg **153.27 t/s**) | 56.642 ms (141.24 t/s) |
+| prefill_4096 | **2004.677 t/s** | 1668.265 t/s |
+| TTFT@512 | **462.017 ms** | 491.314 ms |
+
+`--check` now pins these windows (c1 17.867 ±10 %, c8 **band 51.0–53.5 ms**, agg
+149.5–156.9, prefill 2004.677 ±10 %, TTFT 462.017 ±10 %). Reproduce older configs with
+`--no-levers` (two-flag control), `--no-gdn`, `--no-multivec` and compare **without**
+`--check`. **Important:** `kfusion-gdn` c8 55.58 was measured on build#2 (`.so`
+`b4fe2226cb37`, 00:27–03:06) whose c5–c8 decode output was corrupted; notes/29 §Q declares
+its c8 void and its c1–c4/M2/M4/prefill/TTFT valid. Every boot must pass the §11
+batch-8 numerics gate before any timing is trusted; quick_probe enforces that
+automatically. Any deviation outside the windows, or provenance drift
 (`sha`/`env_sha`/`capture`/`kv_tokens`/`binary_c`), is a regression/config report to the
 coordinator before anyone trusts a scoreboard row.
 
@@ -410,3 +448,21 @@ clean-control boot (`iso-fix2`) and for any future fusion/lever boot (`notes/46`
 §19.3/§21.6). Consequence for build#2 rows: c5-c8 ladder and M8 outputs are void, and their step
 times are routing-affected garbage-token timings -> void as timings; c1-c4/M2/M4 and all
 prompt/prefill/TTFT numbers are unaffected.
+
+**`quick_probe.py` integration (2026-12-15 04:3x, tool default `--gate auto`):** the gate
+is no longer a manual step for probe boots.
+* **boot mode** runs the full §11 sequence right after provenance and before the warmup —
+  `b8_token_dump.py` c1+c8 → `scratch/reval2_numerics.py --n-out 128 --reps 2` →
+  `bench/ppl.py` b1 + 8×b8 → `scratch/numerics_gate.py` (criteria A–G; ~60–90 s) — in
+  `logs/quick_probe/gate-<utc>-<label>/`. **RED → server stopped (`docker rm -f`), exit 7,
+  no scoreboard row** (no timing is trusted).
+* **attach mode**: if a GREEN boot marker `<server log>.gate.json` exists and its
+  `binary_c`/`env_sha`/`sha` match the live server, the gate is skipped (0 s,
+  `gate=GREEN(boot)`); otherwise it runs the gate before timing and writes the marker on
+  GREEN (~+60 s, once per server). RED on attach leaves the server alone, exits 7, no row.
+* The verdict is on the scoreboard line and CSV: `gate=GREEN`, `GREEN(boot)` or
+  `SKIPPED` (`--gate off`, debug only — never publish a SKIPPED row's c8 timing);
+  `--gate on` forces a fresh gate even when a marker exists. Trace `gate` holds the gate
+  dir/JSON/output tail.
+* Gate dirs: `logs/quick_probe/gate-<utc>-<label>/` (numerics, tokens, ppl logs,
+  `numerics-gate.out`, `numerics_gate-quick.json`); marker: `logs/ab/server-<label>-<port>.log.gate.json`.
