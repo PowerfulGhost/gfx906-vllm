@@ -548,9 +548,14 @@ limit**, not a dispatch limit:
   branch + ilp; also `not is_int8 and not is_int4` so only fp16 caches take it),
   `tests/gfx906/test_qsa_prefill_narrow_dispatch.py` (new, 10 CPU-only tests pass),
   `.gitignore` (+1 allowlist line), `docs/gfx906-notes/49_prefill_attn.md`
-  (+ workspace `notes/49`). `git diff a154805d8d..HEAD -- csrc` empty → no rebuild.
-  Default OFF (`VLLM_GFX906_QSA_PREFILL_NARROW=1` enables). Follow-up docs-only
-  commit adds the §5 dispatch check + §6.1 e2e (`docs/gfx906-notes/49` only).
+  (+ workspace `notes/49`). `git diff a154805d8d..9cad80af02 -- csrc` empty → the
+  QSA change needs **no rebuild** (the `.so` stayed `b4fe2226cb37` through the
+  `hc-mmq` boot); the later fixed binary `ff25938d2c7d` (engine `d8c175c0f0`) comes
+  from the batch-8 csrc revert, unrelated to QSA. Default OFF
+  (`VLLM_GFX906_QSA_PREFILL_NARROW=1` enables; it is in the adopted FINAL_ENV).
+  Follow-up docs-only commits add the §5 dispatch check, §6.1 e2e and §6.2 final
+  bundle row (`docs/gfx906-notes/49` only): `bb56248d27`, `e49d5de655`,
+  `bca89f2361`.
 * **Correction broadcast**: `roofline-model` (notes/37 rev 5.3 → 5.6/5.7 with the
   measured combined row), `moerepack` (notes/33 §9.2/§9.3), `profile-decode`
   (notes/35 §10), lead; notes/37's "QSA headroom up to 2×" now reads "1.99×
