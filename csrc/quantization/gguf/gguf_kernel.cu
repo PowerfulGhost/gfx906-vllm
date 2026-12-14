@@ -1114,6 +1114,16 @@ static int q8_0_multivec_rows() {
   return rows;
 }
 
+// [gfx906-wide-gemv] Q8_0 wide decode arm (vecs 5..8, one weight read for the whole batch).
+// 0 = off, 1 = 4 rows/wave, 2 = 2 rows/wave.
+static int q8_0_multivec_wide() {
+  static const int mode = [] {
+    const char* env = std::getenv("VLLM_GFX906_Q8_MULTIVEC_WIDE");
+    return env == nullptr ? 0 : std::max(0, std::atoi(env));
+  }();
+  return mode;
+}
+
 template <typename scalar_t>
 static bool try_mul_mat_vec_k45_planar_wide(
     const void* W, const void* quant_X, scalar_t* dst, int col, int row,
@@ -1363,7 +1373,19 @@ static void ggml_mul_mat_vec_q8_dispatch(
       mul_mat_vec_q5_1_q8_1_cuda<scalar_t>(
           W, quant_X, dst, col, row, vecs, stream, dst_stride);
       break;
-    case 8:
+    case 8: {
+      // [gfx906-wide-gemv] vecs 5..8: 4 lanes per 32-value block, all activation columns held in
+      // registers, 4 weight rows per wave -> one weight read per step instead of one per token.
+      if (vecs >= 5 && vecs <= 8 && q8_0_multivec_wide() > 0 && col % QK8_0 == 0) {
+        if (q8_0_multivec_wide() == 2) {
+          mul_mat_vec_q8_0_q8_1_wide_cuda<scalar_t, 2, 8>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+        } else {
+          mul_mat_vec_q8_0_q8_1_wide_cuda<scalar_t, 4, 8>(
+              W, quant_X, dst, col, row, vecs, stream, dst_stride);
+        }
+        break;
+      }
       // [gfx906-q8ops] vecs 5..8: one weight read for all activation columns.
       // The generic path splits nvecs>4 across grid.y (gguf_mmvq_grid_vecs),
       // which re-streams the weight row once per token.
@@ -1396,6 +1418,7 @@ static void ggml_mul_mat_vec_q8_dispatch(
           break;
       }
       break;
+    }
     case 10:
       mul_mat_vec_q2_K_q8_1_cuda<scalar_t>(
           W, quant_X, dst, col, row, vecs, stream, dst_stride);
