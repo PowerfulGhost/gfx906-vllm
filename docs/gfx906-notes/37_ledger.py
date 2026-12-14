@@ -62,11 +62,12 @@ DENSE_KEYS = ['shexp', 'gdn', 'gdn_extra', 'qsa', 'indexer_p', 'hc', 'lm_head',
 ACT_KEYS = ['attn_gather', 'qsa_kv_write', 'gdn_state_rw', 'indexer_cache']
 
 total = sum(B.values())
-print("REV 5.10 c8 CAVEAT: all build#2 c8 timings (kfusion-gdn 55.58, 01:11 trace c8 column,")
-print("  hc-mmq 55.847, gdn-outproj 52.314) are TIMING-ONLY on a batch-8-corrupt-output base")
-print("  (build#2 grouped-multivec rows 5-8; root cause d8c175c0f0). c1/c4 coherent. c8 baselines")
-print("  VOID pending fixed-base control; expected fixed-base c8 56.2-58 base / 54.1-54.7 arm")
-print("  (delta ~-3.3 ms, L1-bounded -3.40). Byte/roof arithmetic below is unaffected.\n")
+print("REV 5.11 c8 STATUS: batch-8 corruption FIXED on the reverted build (.so ff25938d2c7d).")
+print("  Fixed-base control (iso-revert): c1 21.478, c8 56.66, agg 141.19 (batch-8 coherent).")
+print("  Corrupt-base kfusion-gdn (c1 21.433 / c8 55.58 / 143.94) RETIRED; fixed-base c8 = +1.08 ms.")
+print("  The 01:11 trace c8 column is still build#2 timing-only; +1.08 ms lands in the c8 kernel")
+print("  block (32.05 -> ~33.1 est.); re-trace optional, delta vs fixed control is the robust number.")
+print("  Arm expected: c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150 (pending fixed-build arm row).\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -105,9 +106,11 @@ show('c4 (rows<=4: weights read once)', b4, 4)
 show('c1 ledger', total, 1)
 
 # ---- rev 5: canonical shipped base + FULL-graph trace collectives -------------------
-# Canonical row kfusion-gdn (results/scoreboard.csv row 5): c1 21.433 ms, c8 55.58 ms,
-# agg 143.94 tok/s.  c4 is not in the canonical row; last measured on reval2 at 34.53 ms.
-MEAS = {'c1': 21.433, 'c4': 34.53, 'c8': 55.58}
+# Fixed-base control row iso-revert (results/scoreboard.csv; HEAD 60e6e66ce5, .so ff25938d2c7d,
+# env_sha 9f208440, batch-8 coherent): c1 21.478 ms, c8 56.66 ms, agg 141.19 tok/s.
+# The corrupt-base kfusion-gdn row (c1 21.433 valid timing; c8 55.58 / 143.94) is RETIRED.
+# c4 is not in the row; last measured on reval2 at 34.53 ms (rows 1-4 coherent).
+MEAS = {'c1': 21.478, 'c4': 34.53, 'c8': 56.66}
 BYTES = {'c1': total, 'c4': b4, 'c8': b8_mv}          # shipped byte sets (§2/§3)
 # FULL-graph trace (profile-decode, 01:11; /tmp/pd/adjust_B{1,4,8}.txt): 99 nccl nodes/step
 # = 98 ARs + 1 AG = 96 layer ARs + embedding AR (idx 0) + PLE AR (model.layers.1.ple) +
@@ -163,7 +166,7 @@ for pen in (3.6, 4.1):
           % (pen, ms(b8_ideal)+pen+11.51, 8/(ms(b8_ideal)+pen+11.51)*1e3))
 print("  full weight sharing (not physical):        8/%.2f ms = %.0f tok/s" % (ms(b8_ub), 8/ms(b8_ub)*1e3))
 
-print("\nmeasured vs roofline (canonical kfusion-gdn; c4 = reval2):")
+print("\nmeasured vs roofline (fixed-base control iso-revert; c4 = reval2; c8 trace = build#2 timing):")
 for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     m, b = MEAS[lab], BYTES[lab]
     resid = m - COL_TRACE[s_] - ms(b)
@@ -171,9 +174,11 @@ for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     print(f"  {lab}: measured {m:6.3f} ms | bytes {b/GB:5.3f} GB | HBM roof {ms(b):5.2f} | "
           f"collectives {COL_TRACE[s_]:5.2f} ({COL_TRACE[s_]/m*100:4.1f}%) | nodes {NODE[s_]:.1f} | "
           f"residual {resid:5.2f} -> kernel block {kern:5.2f} ms ({b/(kern/1e3)/1e9:.0f} GB/s)")
-print(f"  canonical aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s")
+print(f"  fixed-base control aggregate c8 = {8/MEAS['c8']*1e3:.2f} tok/s")
+print("  (corrupt-base kfusion-gdn: c1 21.433 / c8 55.58 / 143.94 retired; c8 +1.08 ms shift)")
+print("  arm on fixed build (expected, pending row): c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150")
 
-print("\ntrace family map (ms, provisional; sums ~ busy_adj 22.83 / 58.73):")
+print("\ntrace family map (ms, provisional; sums ~ busy_adj 22.83 / 58.73; c8 column = build#2 timing):")
 for lab in ('c1', 'c8'):
     f = TRACE[lab]
     print(f"  {lab}: " + "  ".join(f"{k}={v:.2f}" for k, v in f.items()) + f"  (sum={sum(f.values()):.2f})")
@@ -223,15 +228,17 @@ print(f"    +dense repack -88 -> {anchor-88:.0f} ms ({4096/((anchor-88)/1e3):.0f
       f"+GDN -190 +repack -88 -> {anchor-278:.0f} ms ({4096/((anchor-278)/1e3):.0f} t/s, 1.07x)")
 print("  push-8: NOT viable as-is (flag slows host load ~6x even warm; no A/B row) - AR line stays")
 print("    trace-based; potential ceilings only")
-print("  GDN out_proj e2e (gdn-outproj; HEAD 08cccc14e9, env_sha 935ef39f, dirty 0): c1 VALID / c8 VOID")
-print("    c1 17.952 ms (-3.48, -16.2 %; attach 17.954) — coherent c1 output, banked")
-print("    c8 52.314 / agg 152.92 / -3.27 / +9.0 — VOID pending fixed-base control (build#2 base")
-print("      batch-8 corrupt, root cause d8c175c0f0; expected fixed-base arm c8 54.1-54.7, delta ~-3.3)")
-print("    prefill 1664.6, TTFT 493.5 unchanged; PPL/NLL bit-identical (0.00 % rel)")
-print("    L1->e2e mask 1.01 @c1 (c8 mask void); c1 kernel block 9.17->5.69 (486 GB/s); c8 block 28.78 VOID")
-print("    practical c1 %.1f t/s; c8 aggregate void (fixed-base expected 146-148 arm / 138-142 base)"
+print("  GDN out_proj e2e: c1 17.952 VALID/banked; c8 re-bank pending fixed-build arm row")
+print("    c1 17.952 ms (-3.48, -16.2 %; attach 17.954) — coherent c1 output, banked; fixed build")
+print("      expects c1 ~17.95-18.0 (control 21.478; trace -3.48 -> 17.998; same rows-1 path)")
+print("    c8 fixed-base control 56.66 (iso-revert; batch-8 coherent) -> arm expected ~53.3-53.4")
+print("      (56.66 - 3.27..-3.40; trace-bounded 53.26), agg ~149-150 t/s; pending arm row + gate")
+print("    old arm c8 52.314 / agg 152.92 (+9.0) and corrupt 55.580 RETIRED (+1.08 ms shift)")
+print("    prefill 1664.6, TTFT 493.5 unchanged; PPL/NLL bit-identical (0.00 % rel); L1 relL2 <=8e-6")
+print("    c1->e2e mask 1.01; c1 kernel block 9.17->5.69 (486 GB/s); fixed-base c8 block est. ~33.1")
+print("    (arm est. ~29.7-29.9); practical c1 %.1f t/s; c8 ~149-150 agg expected (control 141.19)"
       % (1/0.017952,))
-print("    adopt c1, hold c8 (notes/47 acca6ffce1/dc2ee21166); base row stays kfusion-gdn")
+print("    adopt c1, hold c8 (notes/47 acca6ffce1/dc2ee21166); notes/47 §6.6 = fixed-base placeholder")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
