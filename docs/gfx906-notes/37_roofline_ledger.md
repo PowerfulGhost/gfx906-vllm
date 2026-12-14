@@ -108,6 +108,19 @@ worse). Numerics: `_hc_gemv` ≡ rocBLAS (hc-vs-rocblas relL2 7e-6…1.6e-5, cos
 → expected c1 17.98 ms (55.6 t/s), c8 52.18 ms (153.3 t/s aggregate)**; ±0.15 ms until the
 env-ON boot (gate c1 ≤18.5, c8 ≤52.5). §5.1/§7②/§8/§9/A.5 updated.
 
+**Rev 5.5 — 2026-12-15 02:35 (`prefill-attn` QSA launch-config L1; combined prefill boot running).**
+QSA row corrected to: **1.99× launch-config ceiling; ~1.99× achieved on the kernel (L1), e2e
+pending** — narrow `block_n=16, num_warps=1` **+ `amdgpu-sched-strategy=iterative-ilp`** gives
+**11.92 ms/layer, 1.62 TF, 557 GB/s** vs 23.9 ms base (−47.8 %; second run 23.43 → 11.93 = 1.96×).
+Expected e2e saving **−141…−149 ms = 5.8–6.1 %** → if run alone prefill_4096 **1666 → ~1765–1775
+t/s**; remaining headroom (up to ~100–190 ms) is the multi-row masked kernel (`notes/49` §7), not
+launch config. HC call-form: use **moerepack's A/B −124 ms** (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`;
+0.84× of the P4/L1 −147 ms ceiling). QM folded `VLLM_GFX906_QSA_PREFILL_NARROW=1` +
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` into the combined prefill
+boot: e2e delta = **combined HC+QSA (+MMQ if it helps prefill)**, attributed additively from L1:
+**−124 + −141…−149 ms → predicted prefill ≈ 2185 ms → ~1870 t/s (range 1830–1880)**; c1 unchanged,
+c8 = MMQ arm only (QSA/HC rules are prefill-gated by construction). §0.6/§7④/§9/A.5 updated.
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
@@ -194,13 +207,16 @@ Evidence base:
    (24.5 %, wide tile negative), HC fp16 336 ms (13.7 %, stays fp16), dense 240 ms (9.8 %),
    fills 15 ms (0.6 %), **residual ~51 % pending P4**; levers = dense repack **+3.5 % available
    but default-OFF**, P4 residual, MoE bandwidth recovery ≤+14 % not attempted
-   ④ **prefill** (P4-measured, rev 5.3): expert MoE 630 (25.8 %), rocBLAS/HC fp16 610 (25.0 %,
-   incl. HC down+inject call-form gap ~147 ms = 6.0 %), QSA 313 (12.8 %; sparse splitk at 3–4 %
-   of fp16 roof, 2× win = −148 ms), Q8 dense 313, AR 222 honest (9.1 %), GDN chunked 213
-   (8.7 %, ~1 % of peak), fills 19 (0.8 %); levers = HC call-form −147 ms, QSA 2× −148 ms, GDN
-   chunked −190 ms, MoE bandwidth ≤+14 %, dense repack +3.5 % (default-OFF) → together ≈
-   llama.cpp parity (~2180 t/s vs 2190); ⑤ fills **closed** (0.8 %). The rev-3 "59–62 tok/s"
-   target is **withdrawn** with ①.
+   ④ **prefill** (P4-measured): expert MoE 630 (25.8 %), rocBLAS/HC fp16 610 (25.0 %, incl. HC
+   down+inject call-form gap), QSA 313 (12.8 %; sparse splitk at 3–4 % of fp16 roof), Q8 dense
+   313, AR 222 honest (9.1 %), GDN chunked 213 (8.7 %, ~1 % of peak), fills 19 (0.8 %). Levers
+   with their current numbers: HC call-form **−124 ms** (moerepack A/B; P4 ceiling −147), QSA
+   **1.99× launch-config ceiling, ~1.99× achieved on the kernel (L1), e2e pending = −141…−149 ms
+   = 5.8–6.1 % → ~1765–1775 t/s alone**, GDN chunked up to −190 ms, MoE ≤+14 %, dense repack
+   +3.5 % (default-OFF). **Combined prefill boot running** (two-flag + QSA narrow + HC layout +
+   MMQ=64): predicted **≈ 2185 ms → ~1870 t/s (1830–1880)**; adding GDN+repack → ~1905 ms →
+   ~2150 t/s (≈0.98× llama.cpp 2190); ⑤ fills **closed** (0.8 %). The rev-3 "59–62 tok/s" target
+   is **withdrawn** with ①.
 
 ---
 
@@ -585,16 +601,22 @@ Corrections this table carries:
   GFLOP/rank/prefill; full L1/disassembly in `notes/49_prefill_attn.md`, in progress).
 * **HC fp16 GEMMs are 20.4 % of prefill**, not the L1-probe 13.7 %: the engine's
   `F.linear(xn, W[336,10240])` runs down+inject at **3.66 ms/mix vs 2.12 ms/mix in the L1 probe**
-  (13.3 TF, 50 % of roof) — a call-form/layout gap worth **~147 ms (6.0 % prefill) with no new
-  kernel**; `up` is near its L1 best (1.51 vs 1.38).
+  (13.3 TF, 50 % of roof) — a call-form/layout gap with a **−147 ms P4/L1 ceiling**; **moerepack's
+  A/B measured −124 ms** (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`, 0.84× of ceiling). `up` is near
+  its L1 best (1.51 vs 1.38).
 * The MoE family reconciles with the L1 probe (630 vs 601 ms, +5 %); fills 19 vs 15 ms; both
   measured.
 
 **Ranked prefill levers (measured headroom):**
-1. **HC down+inject call form** — 3.66 → 2.12 ms/mix = **−147 ms (−6.0 %)**, no new kernel
-   (row-major `[10240,336]` operand / pre-transposed weight; 30 s L1 A/B then one e2e boot).
-2. **QSA sparse-attention kernel** (owner: `prefill-attn`): 295.8 ms at 3–4 % of roof; a **2× win
-   = −148 ms (−6.0 %)** → prefill_4096 **1666 → ~1780 t/s**; headroom ~3–4×.
+1. **HC down+inject call form** — P4 3.66 → L1 2.12 ms/mix (ceiling −147 ms); **moerepack's A/B
+   measured −124 ms** (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`; 0.84× of the ceiling). No new kernel;
+   folded into the combined prefill boot.
+2. **QSA sparse-attention kernel** (owner: `prefill-attn`) — **1.99× launch-config ceiling;
+   ~1.99× achieved on the kernel (L1), e2e pending.** Narrow `block_n=16, num_warps=1` **+
+   `amdgpu-sched-strategy=iterative-ilp`** → **11.92 ms/layer, 1.62 TF, 557 GB/s** vs 23.9 ms
+   base (−47.8 %; second run 23.43 → 11.93 = 1.96×). Expected e2e saving **−141…−149 ms =
+   5.8–6.1 %** → if run alone prefill_4096 **1666 → ~1765–1775 t/s**. The remaining headroom
+   (up to ~100–190 ms) is the **multi-row masked kernel** (`notes/49` §7), not launch config.
 3. **GDN chunked** — 213 ms at ~0.4 TF; up to **−190 ms (−7.7 %)**.
 4. **MoE bandwidth recovery** — 45–48 % of roof → **≤ +14 % (+~350 ms ceiling)**, not attempted;
    the committed wide-token tile is a measured negative (1.11–1.43× slower).
@@ -602,8 +624,14 @@ Corrections this table carries:
    in the canonical `MATRIX_ENV`/`env_delta`.
 6. The prefill all-reduce (222 ms, 9.1 %) is structural (99 × 21 MB); its raw trace 560.6 ms is
    skew, not transport.
-If levers 1–3 and 5 hit their measured ceilings: 2453 − (147+148+190+88) = **1880 ms → ~2180 t/s
-≈ llama.cpp's 2190**; the MoE recovery (lever 4) is on top.
+**Combined prefill boot (running; QM):** two-flag base + `VLLM_GFX906_QSA_PREFILL_NARROW=1` +
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`. The e2e prefill delta
+is therefore a **combined HC+QSA (+MMQ if it helps prefill)** number; attribution is
+additive-with-L1: **HC −124 ms (A/B) + QSA −141…−149 ms (L1) → predicted prefill ≈ 2185 ms →
+~1870 t/s (range 1830–1880)**; **c1 unchanged, c8 = MMQ arm only** (the QSA/HC rules are
+prefill-gated by construction). Adding GDN chunked (−190 at ceiling) and dense repack (+88) →
+~1905 ms → **~2150 t/s (≈0.98× llama.cpp's 2190)**; the MoE bandwidth recovery (≤ +14 %) is on
+top.
 
 ### ⑤ Memory fills — **CLOSED: 19 ms = 0.8 % of prefill (P4; L1 15 ms); the "fills dominate" trace is retracted**
 The earlier sub-budget here ("220 fills × 0.326 ms = 72 ms = 2.9 %") is **retracted**: it cited
@@ -688,7 +716,8 @@ Removing that stale-allowlist GEMM plus halving `norm_elem` would approach **~�
 | canonical shipped base = c1 21.433 / c8 55.58 / 143.94 | **high** — `results/scoreboard.csv` row `kfusion-gdn`, env_sha `83b30def`, build `b4fe2226cb37` | band c8 54.5–56.5 ms (`notes/38`); c1 ±10 % | re-run `quick_probe.py --check` |
 | dense weight-sharing is exhausted | **high** — `wide-gemv` L1 on the real shard mix: 9.38 → 5.07 ms (MULTIVEC), best wide 4.78, fork 4.60; e2e ≤0.5 ms after masking (`notes/43` §9) | a fused *grouped* GEMV could beat the read-once single-shape floor by raising waves (that is lever ②, not ①) | grouped-GEMV L1 then one e2e boot |
 | HC Q8 lever is closed (below gate, default-OFF) | **high** — `hc-opt` measured down 1.98×, up geometry-bound, chain −0.10 ms M=4 / −1.91 ms c8; below the 1.5/2 ms gates (`notes/42` §0/§10.5) | a fix path (split down/up + 8-row template, one more build) could reach −2.5…−4.5 ms; not attempted | `notes/42` §10.5 build + e2e |
-| prefill ledger (P4 trace, 4096 tok) | **high** — P4 family table (`notes/33` §9): expert 630 (25.8 %), rocBLAS fp16 610 (25.0 %, incl. HC down+inject 354.7 vs 203 L1), QSA 313 (12.8 %), Q8 dense 313 (12.8 %), all-reduce 222 honest (9.1 %), GDN chunked 213 (8.7 %), HC elementwise 94, fills 19 (0.8 %); total 2444 ms honest device time (control 2452.8) | QSA FLOPs: the old notes/33 §9.3 figure (0.52 TF / 1–2 %) was wrong — corrected to 0.78/1.08 TF = 3–4 % (19.34 GFLOP/rank/layer useful); HC 13.7 % was the L1 probe, the engine spends 20.4 %; residual shares are skew-corrected estimates | `notes/49_prefill_attn.md` (in progress); notes/33 §9/§10; HC call-form A/B (30 s L1) |
+| prefill ledger (P4 trace, 4096 tok) | **high** — P4 family table (`notes/33` §9): expert 630 (25.8 %), rocBLAS fp16 610 (25.0 %, incl. HC down+inject 354.7 vs 203 L1), QSA 313 (12.8 %), Q8 dense 313 (12.8 %), all-reduce 222 honest (9.1 %), GDN chunked 213 (8.7 %), HC elementwise 94, fills 19 (0.8 %); total 2444 ms honest device time (control 2452.8) | QSA FLOPs: the old notes/33 §9.3 figure (0.52 TF / 1–2 %) was wrong — corrected to 0.78/1.08 TF = 3–4 % (19.34 GFLOP/rank/layer useful); HC 13.7 % was the L1 probe, the engine spends 20.4 %; residual shares are skew-corrected estimates | `notes/49_prefill_attn.md`; notes/33 §9/§10; P4 trace |
+| prefill e2e levers (combined boot) | **pending** — QSA **1.99× launch-config ceiling, ~1.99× achieved on the kernel (L1), e2e pending**: 11.92 ms/layer @1.62 TF/557 GB/s vs 23.9 base; e2e predicted **−141…−149 ms = 5.8–6.1 %** → ~1765–1775 t/s alone; HC A/B **−124 ms**; combined boot = two-flag + `QSA_PREFILL_NARROW` + `HC_PREFILL_LAYOUT` + `MMQ_MIN_TOKENS=64` → predicted **≈ 2185 ms → ~1870 t/s (1830–1880)**, c1 unchanged, c8 = MMQ arm only | additive-with-L1 attribution is a model, not a joint measurement; e2e delta could be masked (the multivec analogue was ~0.6× L1); the MMQ arm's prefill effect is unknown (its decode effect was −3.4 ms at c5 on the old tree) | boot row + attribution by construction; `notes/49` §6; `notes/33` |
 | dense repack is available, +3.57 %, default-OFF | **high** — arm measured (`notes/29` §5.2); flag absent from canonical env (`bench/quick_probe.py`, scoreboard env_sha) | a newer build could have changed the kernel; re-check `VLLM_GFX906_Q8_REPACK_MMQ` default | one `quick_probe` boot with the flag |
 | MoE bandwidth recovery ≤ +14 % prefill | **medium** — 601 ms at 45–48 % of roof; the wide tile was negative, a two-phase load is untested | the PR #21698 pattern may not transfer to the MoE kernel | L1 probe of `load_tiles_q8_0` on `w1`/`w2` |
 | collective line = **trace 6.07 / 7.23 / 11.51 ms**; **99 nodes = 98 ARs + 1 AG** (96 layer ARs + embedding AR idx 0 + PLE AR `model.layers.1.ple` + logits AG idx 98); steady idx 31–97 = 46.2/56.8/97.2 µs, early 1–30 = 75.0/90.9/125.2 µs, idx 0 = 13.3/17.6/13.5 ms raw; 96-chain L1 3.53/4.63/7.57 = transfer floor, skew 2.54/2.60/3.94 | **high** (census fixed by `profile-decode` 01:23 + `ar-fuse` `notes/45` `007aec0b48`); **medium** on the skew split (depends on the `skew` estimator; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step) | the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends; the skew/transport boundary is a modelling choice | confirm the last-node census with the raw trace; env-ON push-8 boot (retry after mtp) |
@@ -893,10 +922,10 @@ the measured constants at the top of this note. No GPU needed.
 | item | value | source |
 |---|---|---|
 | P4 prefill family table | honest 2444 ms (control 2452.8): expert MoE **630 = 25.8 %**, rocBLAS fp16 **610 = 25.0 %** (HC down+inject 354.7 + up 145.1 = 499.8; router 46.3; GDN out_proj 40.8; shexp fp16 23.1), QSA **313 = 12.8 %**, Q8 dense **313 = 12.8 %**, all-reduce **222 = 9.1 % honest** (raw 560.6 skew), GDN chunked **213 = 8.7 %**, HC elementwise 94 = 3.8 %, fills 19 = 0.8 % | `profile-decode` P4, `notes/33` §9, `notes/35`; workspace synced to the fork |
-| QSA sparse attention corrected | 19.34 GFLOP/rank/layer useful (25.8 all-pairs), 232/310 GFLOP/rank/prefill; **0.78 TF useful / 1.08 TF padded = 3–4 % of the 26.4 TF fp16 roof** (785/1080 GF/s), issue efficiency ~17 %, spill-bound; **295.8 ms = 12.1 %** of prefill; 2× win = **148 ms = 6.0 %** → 1666 → ~1780 t/s | `prefill-attn` 02:00; `notes/49` (in progress); old `notes/33` §9.3 (0.52 TF / 1–2 %) was wrong — dropped the PV dot, used the 8-rank upper bound |
-| HC down+inject call form | engine 3.66 ms/mix (rocBLAS `MT128x64x16`) vs L1 2.12 ms/mix (13.3 TF, 50 % roof) → **−147 ms = 6.0 % prefill reclaimable with no new kernel**; `up` 1.51 vs 1.38 | `notes/33` §9.4; P4 trace |
+| QSA sparse attention corrected | 19.34 GFLOP/rank/layer useful (25.8 all-pairs), 232/310 GFLOP/rank/prefill; **0.78 TF useful / 1.08 TF padded = 3–4 % of the 26.4 TF fp16 roof** (785/1080 GF/s), issue efficiency ~17 %, spill-bound; **295.8 ms = 12.1 %** of prefill; **rev 5.5: 1.99× launch-config ceiling, ~1.99× achieved on the kernel (L1), e2e pending** — 11.92 ms/layer @1.62 TF/557 GB/s vs 23.9 base; e2e −141…−149 ms = 5.8–6.1 % → ~1765–1775 t/s alone; remaining headroom ~100–190 ms = multi-row masked kernel (`notes/49` §7) | `prefill-attn` 02:00/02:35; `notes/49`; old `notes/33` §9.3 (0.52 TF / 1–2 %) was wrong — dropped the PV dot, used the 8-rank upper bound |
+| HC down+inject call form | engine 3.66 ms/mix (rocBLAS `MT128x64x16`) vs L1 2.12 ms/mix (13.3 TF, 50 % roof) → **−147 ms P4/L1 ceiling**; **moerepack's A/B measured −124 ms** (`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`, 0.84× of ceiling); `up` 1.51 vs 1.38 | `notes/33` §9.4; P4 trace; moerepack A/B |
 | `Cijk` 36-call GEMM attributed | **GDN `out_proj`**; cause = stale shape allowlist in `gguf.py:1155` (TP2/unsharded shapes only) so TP8 `(2560,768)` stays on `x @ w.T` at 37 GB/s; fix = fp16 row-GEMV behind `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV` (default-OFF); **L1 row in rev 5.4** | `gdn-outproj`, `notes/47` (draft) |
-| prefill levers ceiling | HC call-form −147 + QSA 2× −148 + GDN chunked −190 + dense repack +88 = **−573 ms** → 2453−573 = 1880 ms ≈ **2180 t/s ≈ llama.cpp's 2190**; MoE bandwidth (≤+14 %) on top | this note §7④ |
+| prefill levers ceiling | **combined boot (running): HC −124 (A/B) + QSA −141…−149 (L1) → ≈ 2185 ms → ~1870 t/s (1830–1880)**; + GDN chunked −190 + dense repack +88 → ~1905 ms → **~2150 t/s (≈0.98× llama.cpp's 2190)**; MoE bandwidth (≤+14 %) on top; c1 unchanged, c8 = MMQ arm only | this note §7④; `prefill-attn`/QM 02:35 |
 
 #### Rev 5.4 (2026-12-15 02:25) — GDN `out_proj` L1 row (`gdn-outproj`; e2e pending)
 
@@ -921,3 +950,13 @@ replay, rank 0 (`bench/gdn_outproj_l1.py`):
   c8 → expected c1 17.98 ms (55.6 t/s), c8 52.18 ms (153.3 t/s aggregate)**; ±0.15 ms noise
   until the env-ON boot. Gate: c1 ≤18.5, c8 ≤52.5; PPL/NLL + `--check` in the boot row.
   Prefill GDN out_proj stays rocBLAS fp16 (40.8 ms = 1.7 % of prefill).
+
+#### Rev 5.5 (2026-12-15 02:35) — QSA launch-config L1 (1.99×), combined prefill boot
+
+| item | value | source |
+|---|---|---|
+| QSA launch-config L1 | narrow `block_n=16, num_warps=1` **+ `amdgpu-sched-strategy=iterative-ilp`**: **11.92 ms/layer, 1.62 TF, 557 GB/s** vs 23.9 ms base → **1.99× / −47.8 %** (second run 23.43 → 11.93 = 1.96×). **1.99× launch-config ceiling; ~1.99× achieved on the kernel (L1), e2e pending** | `prefill-attn` 02:35; `notes/49` §6–§7 |
+| QSA expected e2e | **−141…−149 ms** (12 × 11.8–12.4) = **5.8–6.1 %** of the 2455 ms prefill; alone → prefill_4096 **1666 → ~1765–1775 t/s**; remaining headroom up to ~100–190 ms = multi-row masked kernel (`notes/49` §7), not launch config | same |
+| HC call-form measured | moerepack A/B **−124 ms** with `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (0.84× of the P4/L1 −147 ms ceiling) | moerepack A/B |
+| combined prefill boot | two-flag base + `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`; e2e delta = combined HC+QSA (+MMQ if it helps prefill); additive-with-L1 attribution: HC −124 + QSA −141…−149 → **predicted ≈ 2185 ms → ~1870 t/s (range 1830–1880)**; c1 unchanged; c8 = MMQ arm only (QSA/HC rules prefill-gated by construction) | QM/`prefill-attn` 02:35 |
+| with GDN chunked + dense repack | −190 (ceiling) + 88 → ~1905 ms → **~2150 t/s ≈ 0.98× llama.cpp's 2190**; MoE ≤+14 % on top | this note §7④ |

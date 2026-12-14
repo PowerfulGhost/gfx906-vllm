@@ -193,9 +193,17 @@ for k, (m_, sh) in PREFILL.items():
     print(f"  {k:18s}{m_:5.0f} ms {sh:5.1f} %")
 print("  QSA sparse splitk 295.8 ms = 12.1 %; 19.34 GFLOP/rank/layer useful (25.8 all-pairs)")
 print("    = 0.78 TF useful / 1.08 TF padded per GPU = 3-4 % of 26.4 TF fp16 (prefill-attn)")
-print("  levers: HC down+inject call form -147 ms, QSA 2x -148, GDN chunked -190, dense repack +88")
-proj = 2453 - (147 + 148 + 190 + 88)
-print(f"  -> {proj} ms = {4096/(proj/1e3):.0f} t/s (~llama.cpp 2190); MoE bandwidth <=+14 % on top")
+print("  QSA launch-config L1: 11.92 ms/layer @1.62 TF/557 GB/s vs 23.9 base = 1.99x (-47.8 %)")
+print("    1.99x launch-config ceiling; ~1.99x achieved on the kernel (L1), e2e pending")
+print("    e2e -141..-149 ms = 5.8-6.1 % -> alone 1666 -> ~1765-1775 t/s")
+print("  HC call-form: P4/L1 ceiling -147 ms; moerepack A/B measured -124 ms")
+hc, qsa_lo, qsa_hi = 124, 141, 149
+comb = 2455 - hc - (qsa_lo + qsa_hi) / 2
+print(f"  combined prefill boot (HC+QSA[+MMQ]): {comb:.0f} ms -> {4096/(comb/1e3):.0f} t/s "
+      "(range 1830-1880); c1 unchanged, c8 = MMQ arm only")
+proj = 2455 - hc - 145 - 190 - 88
+print(f"  + GDN chunked -190 + dense repack +88 -> {proj} ms = {4096/(proj/1e3):.0f} t/s "
+      "(~0.98x llama.cpp 2190); MoE bandwidth <=+14 % on top")
 print("  GDN out_proj L1 (gdn-outproj 02:25): rocBLAS 3.571 -> _hc_gemv 1-warp 0.325 ms c1; "
       "3.573 -> 0.565 ms c8")
 print("    model -3.45 c1 / -3.40 c8 -> c1 17.98 ms (%.1f t/s), c8 52.18 ms (%.1f t/s); e2e pending"
