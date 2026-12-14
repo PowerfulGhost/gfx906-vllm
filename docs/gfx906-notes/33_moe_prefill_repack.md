@@ -380,3 +380,95 @@ So any layout claim must say "aggregate replicated-HC work per prefill pass
 drops 4x (a throughput term); c1 TTFT does not benefit because PP serialises
 the stages". A follow-up concurrent-prefill measurement on the winning layout is
 the way to cash it in.
+
+## 9. P4 measured prefill family table (the ranked answer to "what is the 65 %")
+
+Source: `profile-decode`'s P4 trace — one 4096-token prefill (1 output token) on
+the adopted two-flag env (`VLLM_GFX906_Q8_MULTIVEC=1` +
+`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`), `.so` `b4fe2226cb37`, rank0:
+`results/2026-12-14/decode_profile/P4_dp0_pp0_tp0_pcp0_dcp0_ep0_rank0.1797268061719909580.pt.trace.json.gz`
+(8 ranks in `/tmp/pd`). Unprofiled 4096-token TTFT control, same boot:
+**2452.8 ms**. Trace: 3519 kernels on ONE stream, no overlap; busy_sum 2782.3 =
+busy_union 2782.2 ms; span 3109.0 ms; profiled TTFT 3114.3 ms.
+
+### 9.1 How to read the trace (two corrections that matter)
+
+* **The 99-collective long tail is peer-arrival skew, not transport.** 68 calls
+  are 0.31-2.8 ms (median 2.24, total 142.4 ms); 31 calls are 3.4-34.0 ms
+  (total 418.2 ms) and are interleaved per-layer ARs whose duration includes
+  waiting for the slowest rank under profiler-induced launch jitter.
+  Proof (profile-decode): replacing all 99 collectives by the 2.24 ms median
+  gives 2782.3 - 560.6 + 99*2.24 = **2443.6 ms ~= unprofiled TTFT 2452.8 (0.4 %)**.
+  So the honest AR share is **~222 ms (9.1 %)**, not 560.6 ms, and the honest
+  device time of the step is **~2444 ms**. (This also explains busy_sum > TTFT:
+  the AR kernel durations absorb the skew; it is not kernel inflation.)
+* Family shares below are against the **2444 ms** honest device time; the raw
+  trace GPU ms are given so the two views are both auditable. Reconciliation
+  with profile-decode's `pd_breakdown.py`: cross-tab in `/tmp/pd/prefill_reconcile.txt`;
+  expert-moe 630.1 vs L1 601 ms agrees within 5 %; fill 19.1 vs 15 ms agrees.
+
+### 9.2 The ranked table (4096-token prefill, per rank, measured)
+
+| # | family | trace GPU ms | honest ms | share | calls | key kernels (calls x ms) | efficiency vs own roof |
+|---:|---|---:|---:|---:|---:|---|---|
+| 1 | **expert MoE** | 630.1 | 630 | **25.8 %** | 674 | `moe_q8_0<true>` 48x7.30=350.3; `moe_q8_0<false>` 48x3.65=175.2; `moe_weighted_sum` 21.6; `silu_and_mul_quantize` 18.3; `quantize_q8_1` 56.6 (shared with dense); align/topk 6.5 | w1+w2 45-48 % of 769 GB/s byte roof; L1 601 ms |
+| 2 | **rocblas fp16 GEMMs** | 610.0 | 610 | **25.0 %** | 337 | **HC down+inject 354.7 (97x3.66) + HC up 145.1 (96x1.51) = 499.8 (20.4 %)**; router 46.3 (48x0.96); GDN out_proj (fp16) 40.8 (48x0.85); shared-expert fp16 23.1 (48x0.48) | HC down 7.7 TF vs L1 13.3 TF; HC up 17.8 TF (67 % roof); router 11.1 TF |
+| 3 | **QSA attention** | 312.7 | 313 | **12.8 %** | 98 | **`_qsa_sparse_paged_gqa_splitk` 12x24.65 = 295.8**; `_qsa_mqa_paged_rows` 12x1.03=12.4; indexer/prepare ~4.5 | ~0.5-1 TF/GPU (~1-2 % of peak) — **worst efficiency; single biggest kernel in prefill** |
+| 4 | **Q8 dense MMQ (gguf)** | 313.1 | 313 | **12.8 %** | 292 | `mul_mat_q8_0<false>` 217x1.30=283.1; `<true>` 72x0.41=29.7 | ~12.6 TF avg = 73-84 % of the measured 15-17 TF MMQ -> near own roof |
+| 5 | **all-reduce** | 560.6 | **222** | **9.1 %** | 99 | `ncclDevKernel_Generic_4`; 21 MB payload per AR x 96 | ~6-8 GB/s ring; structural (TP8, 2/layer); skew-corrected |
+| 6 | **GDN chunked** | 213.2 | 213 | **8.7 %** | 312 | `chunk_gated_delta_rule_fwd_kernel_h` 36x4.14=149.0; `recompute_w_u` 36x0.78=28.2; `chunk_fwd_kernel_o` 36x0.49=17.5; `merge_16x16` 5.2; `kkt` 4.6; `scalar_sigmoid_mul` 6.3 | ~0.4 TF/GPU (~1 % peak) — 2nd worst |
+| 7 | **HC elementwise** | 94.0 | 94 | **3.8 %** | 290 | `_hc_combine_norm` 95x0.70=66.8; `_hc_gate_mix` 97x0.26=25.3; `_hc_silu` 1.6 | combine_norm ~480 GB/s (62 % roof) |
+| 8 | fill/zero | 19.1 | 19 | **0.8 %** | 517 | `FillFunctor<half>` 470x39 us=18.5; no big `FillFunc<int>` | retracts the 2.9 % estimate |
+| 9 | elementwise/copy | 18.6 | 19 | 0.8 % | 683 | copy/index/vec | |
+| 10 | gdn conv/scan | 4.8 | 5 | 0.2 % | 73 | causal_conv1d 2.8, post_conv 2.0 | |
+| 11 | PLE | 2.9 | 3 | 0.1 % | 6 | `_ple_conv` 1.9, `_ple_gate` 0.7, lookup 0.2; its `ple_key` GEMM 16.8 ms sits in the Q8-dense row -> PLE layer 1 total ~21 ms (0.9 %) | |
+| — | norm/rope/sampling/other | 3.3 | 3 | 0.1 % | ~86 | | |
+| | **total** | 2782.3 | **2444** | 100 % | 3519 | | |
+
+The 65 % residual is therefore **not one thing**: after the measured MoE (25.8 %)
+and Q8 dense (12.8 %) + HC fp16 (20.4 %) + the other fp16 GEMMs (4.6 %), it is
+**QSA sparse attention 12.8 % + all-reduce 9.1 % + GDN chunked 8.7 % + HC
+elementwise 3.8 % + fills/elementwise/conv/ple ~2.4 %**.
+
+### 9.3 Ratio-to-own-roof, ranked (who is furthest off -> next target)
+
+| target | measured | own roof | ratio | headroom |
+|---|---:|---|---:|---|
+| **QSA sparse attention splitk** | 295.8 ms / 12 = 24.65 ms/layer | ~12.9 GFLOP/layer => 0.52 TF vs 26.4 fp16 / 51.8 dot4 | **~1-2 %** | up to ~280 ms |
+| **GDN chunked (chunk_h 149 + recompute 28 + fwd_o 17.5)** | 194 ms / 36 = 5.4 ms/layer | ~83 GFLOP/rank total => ~0.4 TF | **~1 %** | up to ~190 ms |
+| **HC down+inject call-form gap** | 3.66 ms/mix x96 = 354.7 | L1 same FLOPs 2.12 ms/mix (13.3 TF, 50 % of fp16 roof) => 203 ms | **57 %** | **~147 ms (6.0 % prefill) for a GEMM call/layout fix, no new kernel** |
+| MoE expert w1/w2 | 525.5 ms (48+48) | 45-48 % of byte roof | ~47 % | up to ~+14 % prefill (two-phase loader) |
+| HC up | 1.51 ms/mix | L1 1.38 (19.4 TF, 74 % roof) | 92 % | ~12 ms |
+| GDN out_proj / shared-expert fp16 | 40.8 + 23.1 | unknown, probably near roof | — | small |
+| router F32 | 46.3 ms (48x0.96 = 11.1 TF) | ~fp32 peak if truly F32 | ~high | **not a prefill lever (1.9 %)** — its 240 MiB/token cost is a decode problem |
+| fills | 19.1 ms | — | — | **not a lever (0.8 %)** |
+
+### 9.4 Actionable conclusions
+
+1. **HC down+inject GEMM call form: ~147 ms (6.0 % prefill) reclaimable without a
+   new kernel.** The engine's `F.linear(xn, W[336,10240])` runs rocBLAS
+   `MT128x64x16_SN` at 3.66 ms/mix; the identical FLOPs with a row-major
+   `[10240,336]` operand (`torch.matmul` in the L1 probe) run at 2.12 ms/mix
+   (13.3 TF, 50 % of fp16 roof). The up GEMM is close to its L1 best (1.51 vs
+   1.38). Fix is a weight-layout/call-form change in the HC down projection
+   (`notes/42`/`hyperconnection.py`, hc-opt) — needs a 30 s L1 A/B of
+   `F.linear(x, W[336,10240])` vs `x @ W.T.contiguous()` / pre-transposed
+   weight. (Note: `profile-decode`'s message labels the 354.7 ms `MT128x64x16`
+   call as "HC up" and the 145.1 ms `MT128x128x32` as "HC down+inject"; the
+   kernel order in the trace is `_hc_combine_norm` -> **Cijk MT128x64x16** ->
+   `_hc_silu` -> **Cijk MT128x128x32** -> `_hc_gate_mix`, and the prefill code
+   is down+inject before silu and up after, so 3.66 = down+inject (K=10240,
+   N=336) and 1.51 = up (K=320, N=10240). That makes the L1 gap 1.73x on
+   down+inject, not 2.6x on up.)
+2. **QSA sparse attention is the largest kernel in prefill** (295.8 ms, 12.8 %,
+   24.65 ms per QSA layer, ~1-2 % of peak). It needs an L1 probe of the exact
+   op/shape and a kernel redesign, not a dispatch tweak.
+3. **GDN chunked** (213 ms, 8.7 %) is the second efficiency hole (chunk_h
+   4.14 ms/layer at ~0.4 TF).
+4. **All-reduce is 9.1 % honestly** (222 ms, 96 x 21 MB); the 20.1 % raw figure
+   is profiling skew and must not be quoted. Layout (TP2xPP4: 2-rank rings,
+   21 MB/rank vs 36.75 MB/rank, 24 AR/stage) or overlap are the levers.
+5. **MoE**: 25.8 %, at 45-48 % of byte roof; the only MoE-side lever left is the
+   canonical load pipeline (~+14 % prefill ceiling, not attempted).
+6. **Not levers**: fills 0.8 %, router 1.9 % (prefill), PLE 0.9 %, HC elementwise
+   3.8 % (at 60 % of roof).
