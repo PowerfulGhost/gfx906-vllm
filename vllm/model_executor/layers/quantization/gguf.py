@@ -1377,7 +1377,15 @@ def _mmvq_safe_batch(qweight: torch.Tensor, qweight_type: int) -> int:
         else:
             cap = 2
     else:
-        cap = 6
+        # Rows in the 5..8 band used to fall through to the dense MMQ grouped
+        # GEMM, which re-reads the whole weight for a handful of rows. Under the
+        # [8] decode graph vLLM pads every 5-8 request step to 8 rows, so that
+        # fallback fired for nearly every dense projection in the step: measured
+        # 128.4 -> 57.1 ms per decode step and 62 -> 140 tok/s aggregate at 8
+        # concurrent streams with the cap at 8, no change at <=4 streams. The
+        # decode GEMV family already served <=6 rows, so this only widens the
+        # band it covers. Pin to 6 to restore the historical cut-off.
+        cap = max(2, _env_int("VLLM_GGUF_GFX906_SMALL_ROW_MMVQ_MAX_BATCH", 8))
     return 4 if planar_cap and cap > 4 else cap
 
 
