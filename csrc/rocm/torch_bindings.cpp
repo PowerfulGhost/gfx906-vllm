@@ -22,6 +22,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def("qwen4exp_hc_mix(Tensor residual, Tensor? block, Tensor? injection, "
                "Tensor norm, Tensor down, Tensor up, float eps) -> (Tensor, Tensor, Tensor)");
   rocm_ops.impl("qwen4exp_hc_mix", torch::kCUDA, &qwen4exp_hc_mix);
+  rocm_ops.def("qwen4exp_hc_q8_pack(Tensor weight) -> Tensor");
+  rocm_ops.impl("qwen4exp_hc_q8_pack", torch::kCUDA, &qwen4exp_hc_q8_pack);
+  rocm_ops.def("qwen4exp_hc_q8_dequant(Tensor q8) -> Tensor");
+  rocm_ops.impl("qwen4exp_hc_q8_dequant", torch::kCUDA, &qwen4exp_hc_q8_dequant);
+  rocm_ops.def("qwen4exp_hc_mix_q8(Tensor residual, Tensor? block, Tensor? injection, "
+               "Tensor norm, Tensor down_q8, Tensor up_q8, float eps) -> (Tensor, Tensor, Tensor)");
+  rocm_ops.impl("qwen4exp_hc_mix_q8", torch::kCUDA, &qwen4exp_hc_mix_q8);
   // Custom gemm op for matrix-vector multiplication
   rocm_ops.def(
       "LLMM1(Tensor in_a, Tensor in_b, int rows_per_block) -> "

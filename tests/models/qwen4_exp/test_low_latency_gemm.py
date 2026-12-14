@@ -352,3 +352,131 @@ def test_scalar_expert_gate_hook_opt_out(default_vllm_config, dist_init, monkeyp
         )
     enable_qwen4_exp_low_latency_gemm(model, torch.float16)
     assert type(model.shared_expert_gate.quant_method) is UnquantizedLinearMethod
+
+
+def _q8_round_trip(weight: torch.Tensor) -> torch.Tensor:
+    """Quantise a weight exactly like the HC Q8 pack op and dequantise it back."""
+    assert on_gfx906()
+    packed = torch.ops._rocm_C.qwen4exp_hc_q8_pack(weight)
+    return torch.ops._rocm_C.qwen4exp_hc_q8_dequant(packed).to(weight.dtype)
+
+
+@pytest.mark.skipif(not on_gfx906(), reason="HC Q8 kernels are gfx906-only")
+@pytest.mark.parametrize("rows,k", [(320, 10240), (324, 10240), (10240, 320)])
+@torch.inference_mode()
+def test_hc_q8_pack_is_ggml_round_trip(rows, k):
+    torch.manual_seed(7319)
+    weight = torch.randn(rows, k, device="cuda", dtype=torch.float16)
+    # A second pass over the dequantised copy must reproduce it exactly (the
+    # checkpoint stores these weights Q8_0; the repack recovers its codes).
+    once = _q8_round_trip(weight)
+    twice = _q8_round_trip(once)
+    torch.testing.assert_close(twice, once, atol=0, rtol=0)
+    # ... and the per-block error is at most half a Q8_0 step.
+    x = weight.float().reshape(rows, k // 32, 32)
+    step = x.abs().amax(dim=2, keepdim=True) / 127.0
+    err = (weight.float() - once.float()).abs().reshape(rows, k // 32, 32)
+    assert bool((err.amax(dim=2, keepdim=True) <= step * 0.5 + 1e-7).all())
+
+
+@pytest.mark.skipif(not on_gfx906(), reason="HC Q8 kernels are gfx906-only")
+@pytest.mark.parametrize("tokens", [1, 2, 4])
+@pytest.mark.parametrize("pending", [False, True])
+@torch.inference_mode()
+def test_hc_q8_mix_matches_fp16_with_the_same_weights(
+    default_vllm_config, dist_init, monkeypatch, tokens, pending
+):
+    """The Q8 op differs from the fp16 op only by dropping the fp16 weight copy.
+
+    Replace the layer weights with their packed round trip so both paths see
+    the same numbers; the remaining difference is the fp16 half2-FMA chain of
+    the fp16 up-projection versus the Q8 integer dot.
+    """
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    monkeypatch.setenv("VLLM_QWEN4EXP_GGUF_HC_UP_QUANT", "0")
+    monkeypatch.setenv("VLLM_QWEN4EXP_HC_Q8", "0")
+    torch.manual_seed(7319)
+    with torch.device("cuda"):
+        layer = GatedResidual(
+            HyperConnectionConfig(
+                hidden_size=2560,
+                hc_lowrank=320,
+                hc_count=4,
+                params_dtype=torch.float16,
+                hc_per_branch_norm=True,
+            )
+        )
+    for param in layer.parameters():
+        param.normal_(std=0.01)
+    merged = layer.input_mix_weight_down_block_inject.weight
+    up = layer.input_mix_weight_up.weight
+    merged[:324].copy_(_q8_round_trip(merged[:324]))
+    up.copy_(_q8_round_trip(up))
+
+    residual = torch.randn(tokens, 10240, dtype=torch.float16, device="cuda")
+    block = torch.randn(tokens, 2560, dtype=torch.float16, device="cuda")
+    injection = torch.randn(tokens, 4, dtype=torch.float16, device="cuda")
+
+    def run():
+        return (
+            layer.combine_and_mix(residual, block, injection)
+            if pending
+            else layer.mix(residual)
+        )
+
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "0")
+    expected = run()
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1")
+    fp16 = run()
+    monkeypatch.setenv("VLLM_QWEN4EXP_HC_Q8", "1")
+    layer.process_weights_after_loading()
+    q8 = run()
+    assert layer._hc_q8 is not None
+    for observed, reference in zip(fp16, expected):
+        torch.testing.assert_close(observed, reference, atol=2e-3, rtol=1e-3)
+    for observed, reference in zip(q8, fp16):
+        torch.testing.assert_close(observed, reference, atol=2e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not on_gfx906(), reason="HC Q8 kernels are gfx906-only")
+@pytest.mark.parametrize("q8", [False, True])
+@torch.inference_mode()
+def test_hc_mix_rows8_matches_four_row_chunks(
+    default_vllm_config, dist_init, monkeypatch, q8
+):
+    """The 8-row template must be bit-identical to two 4-row chunk calls."""
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    monkeypatch.setenv("VLLM_QWEN4EXP_GGUF_HC_UP_QUANT", "0")
+    monkeypatch.setenv("VLLM_QWEN4EXP_HC_Q8", "1" if q8 else "0")
+    torch.manual_seed(7319)
+    with torch.device("cuda"):
+        layer = GatedResidual(
+            HyperConnectionConfig(
+                hidden_size=2560,
+                hc_lowrank=320,
+                hc_count=4,
+                params_dtype=torch.float16,
+                hc_per_branch_norm=True,
+            )
+        )
+    for param in layer.parameters():
+        param.normal_(std=0.01)
+    if q8:
+        layer.process_weights_after_loading()
+    residual = torch.randn(8, 10240, dtype=torch.float16, device="cuda")
+    block = torch.randn(8, 2560, dtype=torch.float16, device="cuda")
+    injection = torch.randn(8, 4, dtype=torch.float16, device="cuda")
+    monkeypatch.setenv("VLLM_QWEN4EXP_HC_MIX_ROWS8", "0")
+    chunked = layer.combine_and_mix(residual, block, injection)
+    monkeypatch.setenv("VLLM_QWEN4EXP_HC_MIX_ROWS8", "1")
+    single = layer.combine_and_mix(residual, block, injection)
+    for observed, reference in zip(single, chunked):
+        torch.testing.assert_close(observed, reference, atol=0, rtol=0)

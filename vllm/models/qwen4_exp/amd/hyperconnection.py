@@ -61,9 +61,35 @@ from .ops.hc import (
 
 logger = init_logger(__name__)
 
-# The fused HC decode op is templated for 1..4 token rows; a wider decode
-# batch is served by running the same token-parallel op over 4-row slices.
+# The fused HC decode op is templated for 1..4 token rows by default; a wider
+# decode batch is served by running the same token-parallel op over 4-row slices.
 _NATIVE_HC_MIX_ROWS = 4
+
+
+def _hc_q8_enabled() -> bool:
+    """Read the HC projections as their checkpoint Q8_0 blocks (default off)."""
+    return os.getenv("VLLM_QWEN4EXP_HC_Q8", "0") == "1"
+
+
+def _hc_mix_chunk_rows() -> int:
+    """Token rows the fused op may take in one launch.
+
+    8-row slices read every HC weight once per decode step instead of the
+    twice the 4-row chunking costs at a padded width of 8. Both are token
+    parallel, so the math is unchanged. Requires the rebuild that adds the
+    8-row template; a tree with the old op keeps the 4-row cut-off.
+    """
+    if (
+        os.getenv("VLLM_QWEN4EXP_HC_MIX_ROWS8", "0") == "1"
+        and hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix_q8")
+    ):
+        return 8
+    return _NATIVE_HC_MIX_ROWS
+
+
+def _hc_final_native_enabled() -> bool:
+    """Run the final (use_combine=False) mixer through the fused op too."""
+    return os.getenv("VLLM_QWEN4EXP_HC_FINAL_NATIVE", "0") == "1"
 
 
 def _native_hc_mix_max_rows() -> int:
@@ -86,17 +112,21 @@ def _native_hc_mix_max_rows() -> int:
         return _NATIVE_HC_MIX_ROWS
 
 
-def _native_hc_mix(hidden_states, block, injection, norm, down, up, eps):
+def _native_hc_mix(hidden_states, block, injection, norm, down, up, eps, q8=None):
     """Run the fused HC decode op, chunking rows past its template width."""
-    if hidden_states.shape[0] <= _NATIVE_HC_MIX_ROWS:
-        return torch.ops._rocm_C.qwen4exp_hc_mix(
-            hidden_states, block, injection, norm, down, up, eps
-        )
+    if q8 is not None:
+        op = torch.ops._rocm_C.qwen4exp_hc_mix_q8
+        down, up = q8
+    else:
+        op = torch.ops._rocm_C.qwen4exp_hc_mix
+    chunk = _hc_mix_chunk_rows()
+    if hidden_states.shape[0] <= chunk:
+        return op(hidden_states, block, injection, norm, down, up, eps)
     parts = []
-    for start in range(0, hidden_states.shape[0], _NATIVE_HC_MIX_ROWS):
-        rows = slice(start, start + _NATIVE_HC_MIX_ROWS)
+    for start in range(0, hidden_states.shape[0], chunk):
+        rows = slice(start, start + chunk)
         parts.append(
-            torch.ops._rocm_C.qwen4exp_hc_mix(
+            op(
                 hidden_states[rows],
                 None if block is None else block[rows],
                 None if injection is None else injection[rows],
@@ -277,6 +307,7 @@ class GatedResidual(nn.Module):
         model_config = get_current_vllm_config().model_config
         act_dtype = config.params_dtype if model_config is None else model_config.dtype
         self.hc_two_stage_max_tokens = 0
+        self._hc_q8_dropped = False
         if (
             use_combine
             and not envs.VLLM_BATCH_INVARIANT
@@ -321,20 +352,119 @@ class GatedResidual(nn.Module):
                     w_down_inject, self.hc_norm.weight, self.hc_count
                 )
             )
+        self._pack_hc_q8()
+
+    @torch.no_grad()
+    def _pack_hc_q8(self) -> None:
+        """Repack the loaded fp16 projections as their checkpoint Q8_0 blocks.
+
+        The GGUF checkpoint already stores these projections Q8_0 and the
+        loader expands them to fp16; the packed copy is what the fused decode
+        op reads, halving the HC weight bytes without a second quantisation
+        (the repack recovers the checkpoint codes exactly, see
+        docs/gfx906-notes/42_hc_opt.md).
+        """
+        if not _hc_q8_enabled():
+            return
+        if not hasattr(torch.ops._rocm_C, "qwen4exp_hc_q8_pack"):
+            return
+        down_weight = self._hc_down_weight()
+        up_weight = self.input_mix_weight_up.weight
+        if (
+            down_weight is None
+            or up_weight is None
+            or not down_weight.is_cuda
+            or not up_weight.is_cuda
+        ):
+            return
+        # The 12 alignment-pad rows are not checkpoint weights and are dropped.
+        down_rows = min(self.hc_lowrank + self.hc_count, down_weight.shape[0])
+        pack = torch.ops._rocm_C.qwen4exp_hc_q8_pack
+        down_q8 = pack(down_weight[:down_rows])
+        self.register_buffer("_hc_down_q8", down_q8, persistent=False)
+        self.register_buffer("_hc_up_q8", pack(up_weight), persistent=False)
+        if os.getenv("VLLM_QWEN4EXP_HC_Q8_DROP_FP16", "0") == "1":
+            self._drop_hc_fp16()
+
+    def _drop_hc_fp16(self) -> None:
+        """Free the fp16 HC projections the packed copy replaces.
+
+        Decode reads the packed weights; prefill dequantises them on demand in
+        `_hc_project_down/_hc_project_up`, which costs one small dequant per
+        module per prefill call and frees a replicated 1.2 GiB at TP8.
+        """
+        self._hc_q8_dropped = True
+        if self.use_combine:
+            self.input_mix_weight_down_block_inject.register_parameter("weight", None)
+        else:
+            self.input_mix_weight_down.register_parameter("weight", None)
+        self.input_mix_weight_up.register_parameter("weight", None)
+        torch.accelerator.empty_cache()
+
+    def _hc_down_weight(self) -> torch.Tensor | None:
+        if self.use_combine:
+            return getattr(self.input_mix_weight_down_block_inject, "weight", None)
+        return getattr(self.input_mix_weight_down, "weight", None)
+
+    @property
+    def _hc_q8(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        down = getattr(self, "_hc_down_q8", None)
+        up = getattr(self, "_hc_up_q8", None)
+        return None if down is None or up is None else (down, up)
+
+    def _split_down_inject(
+        self, down_and_injection: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        sizes = [self.hc_lowrank, self.hc_count]
+        if self._hc_q8_dropped:
+            # No alignment-pad rows in the packed projection.
+            lowrank, injection = down_and_injection.split(sizes, dim=-1)
+            return lowrank, injection
+        lowrank, injection, _ = down_and_injection.split(
+            [*sizes, self.pad_size], dim=-1
+        )
+        return lowrank, injection
+
+    def _hc_project_down(self, xn: torch.Tensor) -> torch.Tensor:
+        if not self._hc_q8_dropped:
+            if self.use_combine:
+                return self.input_mix_weight_down_block_inject(xn)
+            return self.input_mix_weight_down(xn)
+        weight = torch.ops._rocm_C.qwen4exp_hc_q8_dequant(self._hc_down_q8)
+        return xn @ weight.t()
+
+    def _hc_project_up(self, lowrank: torch.Tensor) -> torch.Tensor:
+        if not self._hc_q8_dropped:
+            return self.input_mix_weight_up(lowrank)
+        weight = torch.ops._rocm_C.qwen4exp_hc_q8_dequant(self._hc_up_q8)
+        return lowrank @ weight.t()
+
+    def _native_mix(
+        self,
+        hidden_states: torch.Tensor,
+        block: torch.Tensor | None,
+        injection: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        q8 = self._hc_q8
+        down = None if q8 is not None else self._hc_down_weight()
+        up = None if q8 is not None else self.input_mix_weight_up.weight
+        out = _native_hc_mix(
+            hidden_states,
+            block,
+            injection,
+            self.hc_norm.weight,
+            down,
+            up,
+            self.config.rms_norm_eps,
+            q8,
+        )
+        return out if self.use_combine else (out[0], out[1], None)
 
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if self._use_native_decode_mix(hidden_states):
-            return _native_hc_mix(
-                hidden_states,
-                None,
-                None,
-                self.hc_norm.weight,
-                self.input_mix_weight_down_block_inject.weight,
-                self.input_mix_weight_up.weight,
-                self.config.rms_norm_eps,
-            )
+            return self._native_mix(hidden_states, None, None)
         xn = grouped_gemma_rmsnorm(
             hidden_states,
             self.hc_norm.weight,
@@ -344,15 +474,13 @@ class GatedResidual(nn.Module):
 
         if self.use_combine:
             # produce injection logits for combine
-            split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
-            down_and_injection = self.input_mix_weight_down_block_inject(xn)
-            lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+            lowrank, injection = self._split_down_inject(self._hc_project_down(xn))
         else:
-            lowrank = self.input_mix_weight_down(xn)
+            lowrank = self._hc_project_down(xn)
             injection = None
 
         lowrank = hc_silu(lowrank, self.hc_count)
-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
+        gate = self._hc_project_up(lowrank)  # [M, D]
         block_input = hc_gate_mix(xn, gate, self.hc_count)
 
         return hidden_states, block_input, injection
@@ -370,14 +498,8 @@ class GatedResidual(nn.Module):
         module's input RMSNorm.
         """
         if self._use_native_decode_mix(hidden_states):
-            return _native_hc_mix(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self.hc_norm.weight,
-                self.input_mix_weight_down_block_inject.weight,
-                self.input_mix_weight_up.weight,
-                self.config.rms_norm_eps,
+            return self._native_mix(
+                hidden_states, prev_block_output, prev_injection
             )
         if (
             self.hc_two_stage_max_tokens
@@ -413,15 +535,13 @@ class GatedResidual(nn.Module):
 
         if self.use_combine:
             # produce injection logits for combine
-            split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
-            down_and_injection = self.input_mix_weight_down_block_inject(xn)
-            lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+            lowrank, injection = self._split_down_inject(self._hc_project_down(xn))
         else:
-            lowrank = self.input_mix_weight_down(xn)
+            lowrank = self._hc_project_down(xn)
             injection = None
 
         lowrank = hc_silu(lowrank, self.hc_count)
-        gate = self.input_mix_weight_up(lowrank)  # [M, D]
+        gate = self._hc_project_up(lowrank)  # [M, D]
         block_input = hc_gate_mix(xn, gate, self.hc_count)
 
         return hidden_states, block_input, injection
@@ -435,9 +555,18 @@ class GatedResidual(nn.Module):
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
 
     def _use_native_decode_mix(self, hidden_states: torch.Tensor) -> bool:
+        q8 = self._hc_q8
+        if q8 is not None:
+            weights_ready = hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix_q8")
+        else:
+            weights_ready = (
+                self._hc_down_weight() is not None
+                and getattr(self.input_mix_weight_up, "weight", None) is not None
+                and hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix")
+            )
         if (
             os.getenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1") != "1"
-            or not self.use_combine
+            or not (self.use_combine or _hc_final_native_enabled())
             or self.hc_count != 4
             or self.hc_lowrank != 320
             or hidden_states.ndim != 2
@@ -447,8 +576,7 @@ class GatedResidual(nn.Module):
             or hidden_states.dtype != torch.float16
             or not hidden_states.is_cuda
             or not hidden_states.is_contiguous()
-            or not hasattr(self.input_mix_weight_up, "weight")
-            or not hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix")
+            or not weights_ready
         ):
             return False
         from vllm.platforms.rocm import on_gfx906

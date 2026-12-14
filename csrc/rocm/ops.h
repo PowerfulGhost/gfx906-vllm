@@ -7,6 +7,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     std::optional<torch::Tensor> injection, torch::Tensor norm,
     torch::Tensor down, torch::Tensor up, double eps);
 
+torch::Tensor qwen4exp_hc_q8_pack(torch::Tensor weight);
+torch::Tensor qwen4exp_hc_q8_dequant(torch::Tensor q8);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix_q8(
+    torch::Tensor residual, std::optional<torch::Tensor> block,
+    std::optional<torch::Tensor> injection, torch::Tensor norm,
+    torch::Tensor down_q8, torch::Tensor up_q8, double eps);
+
 torch::Tensor LLMM1(at::Tensor& in_a, at::Tensor& in_b,
                     const int64_t rows_per_block);
 

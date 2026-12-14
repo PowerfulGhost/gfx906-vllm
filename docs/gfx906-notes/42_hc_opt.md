@@ -36,12 +36,16 @@ Implementation + L1/e2e/quality are waiting for a **build window** (§9).
    (96 native mixes × 3 + PLE-layer combine × 1 + final mixer × 5), and **582** at c8 — not 291.
    The final mixer is a 5-kernel Triton chain today (native op declines `use_combine=False`);
    it can join the native op for −2 launches.
-5. **Quality delta expected ≈ 0 and provably small**: Q8 weights = checkpoint weights, bit-exact
-   codes (L0, §7.1). The only arithmetic change is that the Q8 up-projection accumulates in exact
-   int32 (per 32-block) × fp32 scale whereas the shipped fp16 kernel uses *fp16 half2 FMA chains*
-   (`skinny_gemms_llmm1.cu:139-160`); i.e. the Q8 path is *more* accurate than the shipped one,
-   diverging from it by the fp16-kernel noise the model already runs with (~1e-3 relative). PPL
-   b1/b8 will be measured, not assumed.
+5. **This is not a quantisation trade — it is undoing a wasteful fp16 expansion at load.**
+   The GGUF checkpoint already stores every HC projection as Q8_0; the loader dequantises it to
+   fp16, and the decode kernels then re-read the expanded copy. Repacking the expanded fp16 back to
+   Q8_0 recovers **the checkpoint's exact int8 codes and fp16 block scales** (L0, §7.1: 0
+   mismatches / max |Δw| = 0.0 over 98.9 M sampled weights), so there is **no quantisation-quality
+   cost at all**. The only arithmetic change is that the Q8 up-projection accumulates its dot product
+   in fp32 scale × exact integer products where the shipped fp16 kernel uses *fp16 half2 FMA
+   chains* (`skinny_gemms_llmm1.cu:139-160`) — i.e. the Q8 path is *more* accurate, diverging from the
+   shipped one only by the fp16-kernel noise the model already runs with (~1e-3 relative). That is
+   what makes this safe to consider default-ON later; PPL b1/b8 will still be measured, not assumed.
 6. **Do not TP-shard HC** — the ledger's arithmetic holds: −1.3 ms of bytes for +6.5 ms of AR.
 
 ---
@@ -190,11 +194,16 @@ risk, and it keeps the fused 3-kernel chain. Cost: +692 MB/rank of resident memo
 * **D+U**: U needs all 320 down outputs per branch; D produces them across 336 CTAs ⇒ same barrier
   requirement. Recomputing the down projection inside each of 2560 U CTAs is absurd.
 * **N+D+U in one persistent kernel with two grid-wide barriers** is the only true 3→1. On gfx906
-  that means an atomic spin barrier; 194 barriers/step at a realistic **1-3 µs each = 0.2-0.6 ms**,
-  against the **194 launches saved = 0.3-1.1 ms** if 1.5-5.9 µs/launch. Net **−0.1 … −0.5 ms**,
-  with a deadlock-class failure mode if the grid is not fully co-resident. **Verdict: do not
-  implement** (the ledger prices HC's share of lever ④ at 194/1000 × 3 ms ≈ 0.58 ms, which is
-  inside this uncertainty band; the honest answer is "≈ 0 … −0.6 ms, not −1.7 ms").
+  that means an atomic spin barrier.
+
+> **Rejected lead, kept so nobody re-spends the day — "fuse the 3-kernel HC chain into 1".**
+> 97 mixes × 2 in-mix barriers = **194 grid-wide barriers/step** at a realistic **1-3 µs each =
+> 0.2-0.6 ms**, against **194 launches saved = 0.3-1.1 ms** (1.5 µs graph-mode dispatch, up to 5.9 µs
+> eager). Net **≈ 0 … −0.5 ms**, with a deadlock-class failure mode if the grid is not fully
+> co-resident, and the ledger prices HC's entire share of lever ④ at only 194/1000 × 3 ms ≈
+> 0.58 ms anyway. The honest number is "0 to -0.6 ms", **not** the -1.7 ms the raw launch count
+> suggests. (The 2-kernel variant is worse than neutral: fusing N into D costs +8.4 MB of L2 reads
+> per mix — each of 336 D CTAs recomputes the combine+norm — ≈ 0.3-0.4 ms for one saved launch.)
 
 **The launch-count win that *is* real and safe is the row template**, not the intra-mix barrier:
 
@@ -255,57 +264,55 @@ which I get for free in the Q8 kernel and will expose behind its own flag).
 
 ---
 
-## 6. Implementation plan (one `_C`/`_rocm_C` rebuild, three default-OFF flags)
+## 6. Implementation (one `_C`/`_rocm_C` rebuild, four default-OFF flags)
 
 **C++ / HIP** — `csrc/rocm/skinny_gemms_llmm1.cu` (+ declarations in `csrc/rocm/ops.h`,
-bindings in `csrc/rocm/torch_bindings.cpp`); CMake already lists the file (`CMakeLists.txt:1326`),
-so the build footprint is one translation unit + link.
+registrations in `csrc/rocm/torch_bindings.cpp`; CMake already lists the file, `CMakeLists.txt:1326`,
+so the build footprint is one .cu + one tiny binding TU):
 
-1. `qwen4exp_hc_q8_pack(weight: half[N,K]) -> uint8[N, K/32*34]`
-   (`ggml` `block_q8_0` layout: fp16 `d`, int8 `qs[32]`). One launch per module, load-time only;
-   formula is ggml's `quantize_row_q8_0`: `d = amax/127` (fp32), store `fp16(d)`,
-   `q = round(x/d)` (clamped ±127). Verified bit-exact against the real checkpoint in §7.1.
-2. `qwen4exp_hc_mix_q8(residual, block?, injection?, norm, down_q8, up_q8, eps)
-   -> (materialized, block_input, injection_view)`, same 3-kernel structure:
-   * N: reuse `qwen4exp_hc_norm_kernel` verbatim (unchanged numerics/bytes).
-   * D: `qwen4exp_hc_down_q8<Tokens>` — one CTA per (row 0..rows-1); 256 threads; 4 lanes per
-     32-weight block (8 int8 each) × 5 iterations; per-block `d` applied in fp32, same
-     `projected=fp16(Σ)` then `silu(0.25·projected)` rounding as the fp16 kernel, injection rows
-     and (optionally) pad rows written the same way. `rows ∈ {320,336}` runtime arg.
-   * U: `qwen4exp_hc_up_gate_q8<Tokens>` — one CTA per output column (2560); 64 threads;
-     40 active lanes = (branch, block); int32 dot → fp32 `×d` → branch sum (16-lane shfl) →
-     same fp16 gate rounding + `0.25·Σ_branch x_norm/(1+e^-gate)` as the fp16 kernel.
-   * `Tokens` templated **1..8** (the Q8 accumulation is `Tokens` floats/lane, not
-     [`Tokens`][8], so 8 rows costs ~1-2 VGPRs, not 64 — the Q8 kernel is what makes 8 rows cheap).
-3. Instantiate the existing fp16 `down`/`up_gate` templates for Tokens 5..8 as well, so the
-   **8-row flag works without Q8** (lever ① prerequisite; register use ~64 VGPR for the fp16 down
-   kernel, still one wave at 336 CTAs — L1 will confirm).
+1. `qwen4exp_hc_q8_pack(weight: half[rows,K]) -> uint8[rows, K/32*34]` — load-time-only kernel that
+   writes canonical ggml `block_q8_0` (fp16 `d = amax/127`, `q = round(x/d)` clamped ±127, exactly
+   `quantize_row_q8_0`). L0 says this reproduces the checkpoint bytes (§7.1).
+2. `qwen4exp_hc_q8_dequant(q8) -> half[rows, K]` — the inverse, used only by the optional
+   drop-fp16 variant to serve the >8-row (prefill) path.
+3. `qwen4exp_hc_mix_q8(residual, block?, injection?, norm, down_q8, up_q8, eps)` — same 3-kernel
+   chain and the same rounding points as the fp16 op:
+   * N: reuses `qwen4exp_hc_norm_kernel` verbatim (unchanged bytes/numerics);
+   * D: `qwen4exp_hc_down_q8<Tokens>` — one CTA per row, 256 threads, 4 lanes per 32-weight block,
+     5 blocked iterations over the 320 blocks; per-block `d` applied in fp32, `projected=fp16(Σ)`
+     then the same `silu(0.25·projected)` FP16-rounding epilogue; `rows ∈ {320,324,336}`;
+   * U: `qwen4exp_hc_up_gate_q8<Tokens>` — one CTA per output column, 64 threads = 4 branches ×
+     16 lanes (10 active blocks per branch), fp32 dot, branch reduction over 16 lanes, same
+     `fp16(gate)` rounding + `0.25·Σ x_norm·sigmoid(gate)` mix as the fp16 kernel;
+   * `Tokens` templated **1..8** (the Q8 accumulators are `Tokens` scalars per lane, so 8 rows is
+     cheap — the fp16 kernels' `acc[Tokens][8]`/`acc[Tokens][4]` were also instantiated for 5..8).
+4. The fp16 op's `TORCH_CHECK`/switch widened from 4 to 8 rows for the same reason.
 
-**Python** — `vllm/models/qwen4_exp/amd/hyperconnection.py`:
+**Python** — `vllm/models/qwen4_exp/amd/hyperconnection.py`, all default OFF:
 
-* `VLLM_QWEN4EXP_HC_Q8` (default **0**): in `process_weights_after_loading()` (line 314) build
-  non-persistent buffers `_hc_down_q8` ([324 or 336, 10880] u8), `_hc_up_q8` ([10240, 340] u8) from
-  the loaded fp16 weights via the pack op, for every `GatedResidual` (incl. the final one).
-  `_use_native_decode_mix` + `_native_hc_mix` route to `qwen4exp_hc_mix_q8` when the buffers exist;
-  the fp16 weights stay alive for prefill (>8 rows) and the Triton fallback. If the op is missing
-  from `_rocm_C` (stale .so) log once and stay fp16 — never crash.
-* `VLLM_QWEN4EXP_HC_MIX_ROWS8` (default **0**): chunk two-stage mixes at 8 rows (fp16 or Q8),
-  i.e. c5-c8 decode becomes one pass. Independent of the Q8 flag.
-* `VLLM_QWEN4EXP_HC_FINAL_NATIVE` (default **0**, stretch): allow the native op for the final
-  mixer (`use_combine=False`, 5 → 3 launches).
-* No changes to `low_latency_gemm.py`, `ops/hc.py`, the GGUF adapter or quant methods.
+| env flag | effect |
+|---|---|
+| `VLLM_QWEN4EXP_HC_Q8=1` | in `process_weights_after_loading`, pack the loaded fp16 down/inject (rows 0..323, the 12 pad rows are not checkpoint weights) + up into non-persistent Q8 buffers and route the fused decode op to `qwen4exp_hc_mix_q8`; the fp16 weights stay for prefill/fallback; `hasattr`-guarded so a stale `.so` cannot crash |
+| `VLLM_QWEN4EXP_HC_MIX_ROWS8=1` | chunk the fused op at 8 rows instead of 4 (fp16 **or** Q8; requires the rebuild that adds the template, detected via the Q8 op's presence) |
+| `VLLM_QWEN4EXP_HC_FINAL_NATIVE=1` | let the final `use_combine=False` mixer use the fused op too (5 → 3 Triton launches; the op already supports `block`-only) |
+| `VLLM_QWEN4EXP_HC_Q8_DROP_FP16=1` | after packing, free the fp16 projections (`register_parameter("weight", None)`) and dequantise on demand for the >8-row prefill path; turns +692 MB into **−1.21 GB/rank** vs today at ~+0.1 % prefill cost |
 
-**Fallbacks / kill switches**: every path is chosen by `hasattr(torch.ops._rocm_C, ...)` and the
-env flags; default env = *byte-identical* shipped behaviour (fp16 weights, 4-row chunks, Triton
-final mixer), so a no-op boot must reproduce 21.95 ms.
+Default env is *byte-identical* to shipped behaviour (fp16 weights, 4-row chunks, Triton final
+mixer), so a no-op boot must reproduce 21.95 ms. No changes to `low_latency_gemm.py`, `ops/hc.py`,
+the GGUF adapter, the loader or any quant method.
 
-**Build**: `infra/build_vllm_gfx906.sh --build` (pip editable, incremental ninja; last measured
-~6 min) — CPU-only (`drun --gpus none`), then one boot.
+**Tests** — `tests/models/qwen4_exp/test_low_latency_gemm.py`:
+`test_hc_q8_pack_is_ggml_round_trip` (pack→dequant→pack is bit-exact, error ≤ half a Q8_0 step),
+`test_hc_q8_mix_matches_fp16_with_the_same_weights` (Q8 op vs fp16 op on the same quantised
+weights, `atol=2e-3/rtol=1e-3`, the fork's tolerance for the two existing HC paths),
+`test_hc_mix_rows8_matches_four_row_chunks` (8-row template bit-identical to two 4-row chunks,
+fp16 and Q8).
 
-**Model-load cost**: the pack step is 97 modules × ~3.4-6.9 MB quantised on device once
-(<0.2 s total); no host round-trip.
-
----
+**Build cost / verification.** Only two TUs change in `_rocm_C`
+(`skinny_gemms_llmm1.cu`, `rocm/torch_bindings.cpp`). Both were compiled in-container before the
+scheduled combined build (`ninja CMakeFiles/_rocm_C_skinny.dir/.../skinny_gemms_llmm1.hip.o` and
+`CMakeFiles/_rocm_C.dir/csrc/rocm/torch_bindings.cpp.o`): clean, no warnings from the new code.
+Full rebuild is the shared incremental build (`infra/build_vllm_gfx906.sh --build`, ~6 min, CPU-only).
 
 ## 7. Validation ladder
 
@@ -325,22 +332,30 @@ the real GGUF shards and answers "do we recover the checkpoint weights?":
   ⇒ the Q8 lever has **no additional quantisation loss**; the W/A arithmetic difference is bounded
   by one fp16 rounding the model already pays.
 
-Still to do at L0 (CPU, before/while the build runs):
-1. Full-file scan of all 590 HC tensors (extend the same script; ~10 min CPU) to state 100 %.
-2. **Chain simulation** in numpy against an fp32 "gold" mix: emulate (a) the shipped kernel's
+The full-file variant (`scratch/hc_q8_exactness_full.py`) walks **every** `hc_*` / `output_hc_*`
+tensor in all six shards (590 tensors, 639.6 M weights) and reports the same two counters; result
+is appended here when the scan completes. The sampled result already covers every HC entry point
+(two-stage down/inject/up × 7 layers across the depth + the final mixer) and the tensor with the
+largest weights (`output_hc_up`), where code errors would show up first.
+
+Still to do at L0 (CPU):
+1. **Chain simulation** in numpy against an fp32 "gold" mix: emulate (a) the shipped kernel's
    documented rounding points (fp16 intermediate round-trips, fp16 half2-FMA chain in U) and
-   (b) the Q8 kernels (int32 dot × fp32 scale). Report max/mean relative error of each vs gold on
-   the real weights (M=1,2,4,8) — expected: Q8 ≤ shipped. Document the bound in this note.
-3. Compounding: feed the per-mix error through a 48-layer synthetic residual stack with the real
+   (b) the Q8 kernels (fp32 scale × exact integer products). Report max/mean relative error of each
+   vs gold on the real weights (M=1,2,4,8) — expected: Q8 ≤ shipped. This is the documented
+   divergence bound; the weight-level difference is already exactly 0.
+2. Compounding: feed the per-mix error through a 48-layer synthetic residual stack with the real
    HC weights and random block outputs; verify the relative divergence does not grow superlinearly
    (HC is a residual *mix*, not a stack of nonlinearities, and every block input is RMS-normalised).
 
 ### 7.2 L1 — kernel timing (needs the board, ~5 min after the build)
 
 New `bench/hc_l1.py`: CUDA-graph replay of the *real* 294-launch decode HC sequence
-(97 mixes, the loaded shapes) under (a) fp16 4-row, (b) fp16 8-row, (c) Q8 4-row, (d) Q8 8-row,
-tokens ∈ {1,4,8}; plus per-kernel event timing for D and U alone. Acceptance for going to e2e:
-Q8 ≤ 0.65× fp16 for the mix chain at M=1, and the Q8 D/U kernels ≥ 400 GB/s effective.
+(97 mixes, the loaded shapes) under fp16 × {4-row, 8-row, 8-row-via-two-4-row-chunks} and
+Q8 × the same, tokens ∈ {1,4,8}; plus `torch.profiler` per-kernel device time for
+N/D/U. Acceptance for going to e2e: Q8 ≤ 0.65× fp16 for the mix chain at M=1, and the Q8 D/U
+kernels ≥ 400 GB/s effective. Runs on one card in the PROBE lane with `wide-gemv`'s
+`VLLM_GFX906_Q8_MULTIVEC_WIDE=0`, so the numbers are attributable to this change alone.
 
 ### 7.3 e2e — one `bench/quick_probe.py --attach` (40 s, no boot of ours)
 
@@ -361,7 +376,7 @@ that HC is a residual mix so a small cost may still be worth the 10 % step win.
 
 | # | risk | mitigation |
 |---|---|---|
-| 1 | **+692 MB/rank resident** (dual fp16+Q8 storage) — cuts KV pool by ~0.65 GiB/rank (~10 % of the 586 k-token pool), might matter for the 256 k-context service | acceptable for an opt-in flag; follow-up P1b: drop the fp16 weight after packing and dequantise on the fly for prefill (>8-row) calls only (~+0.1 % prefill, frees 0.65 GB/rank → net *better* than today) |
+| 1 | **+692 MB/rank resident** (dual fp16+Q8 storage) — cuts the KV pool by ~0.65 GiB/rank (~10 % of the 586 k-token pool); with ~3 GiB of headroom at TP8 this is a real bite and matters for the 256 k-context service | measured via `quick_probe`'s `kv_tokens`; if it drops, `VLLM_QWEN4EXP_HC_Q8_DROP_FP16=1` is already implemented (frees the fp16 copy, dequantises on demand for the >8-row prefill path, ~+0.1 % prefill) and turns the delta into **−1.21 GB/rank** vs today |
 | 2 | Q8 up-projection arithmetic differs from the shipped fp16 half2-FMA chain (~1e-3) | L0 (a) confirms Q8 is closer to fp32 gold; PPL b1/b8 measured; `HC_Q8` is a flag so reval2 can A/B |
 | 3 | 8-row fp16 template may spill registers → slower c8 | separate flag; Q8 template is the cheap one; L1 measures all four cells before e2e |
 | 4 | stale `.so` (op missing) on some agent's boot | `hasattr` guard → silent fallback to shipped path; never a crash |
