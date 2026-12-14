@@ -8,19 +8,27 @@ in the referenced note. Where we failed, it says so and says why.
 
 ## 1. Executive summary
 
-> **FINAL STATUS (2026-12-15 04:12, `tp8final`, coherent fixed binary `.so ff25938d`):** the stack is
-> servable and benchmarked end-to-end. **c1 17.87 ms / 56.0 t/s** (S1 56.07), **c8 52.20 ms / 153.3
-> t/s aggregate** (ladder pure 52.97 ms / 151.0), **prefill@4096 2004.7 t/s** (S2 2008.8),
-> **TTFT@512 462.0 ms**, TTFT@4096 2043 ms; package = **TP8 × PP1, zero expert offload, KV 589,491
-> tokens, 8/8 GPUs**; **batch-8 decode numerics GREEN**. **Honest comparison with llama.cpp on this
-> box (same Q8_0 weights): decode c1 56.1 vs 46.2 t/s (1.21×, now above), decode 32k 53.5 vs 41.5
-> (1.29×), 128k 50.3 vs 35.3 (1.42×); prefill pp512 1102 vs 857 (1.29×), pp4096 2009 vs 2190
-> (0.92×, within 8.5 %), pp131072 1855 vs 1728 (1.07×); aggregate 2/4/8 streams
-> 75.8/119.5/141.5 t/s.** The "Not delivered" section below is the **phase-1 state (2026-12-14
-> ~06:30, §13)** and is kept only as history — every item in it was subsequently resolved or
-> superseded (§14–§18); see §17 for the final results and §19 for closed leads. **§15 is superseded
-> by §17 for every batch-5–8/concurrency number** (`kfusion-gdn`/build#2-era c8 rows are c8-void,
-> §19.3).
+> **FINAL STATUS (2026-12-15 05:09, `tp8repack`, round 3; coherent fixed binary `.so ff25938d`;
+> `tp8final` is the immediately-preceding row):** the stack is servable and benchmarked
+> end-to-end. **c1 17.96 ms / 55.7 t/s** (`tp8final`: 17.87 ms / 56.0 t/s — the +0.09 ms is noise;
+> S1 56.07 from the `tp8final` matrix), **c8 52.38 ms / 152.7 t/s aggregate** (`tp8final`: 52.20 ms
+> / 153.3; the ladder 52.97 ms / 151.0 and S1–S4/M2/M4/M8/churn were measured on `tp8final` and
+> are unchanged by repack — it is a prefill-only lever), **prefill@4096 2090.7 t/s** (S2 2093.0;
+> `tp8final` 2004.7), **TTFT@512 447.9 ms** (`tp8final` 462.0), **TTFT@4096 1957–1959 ms** (S2
+> 1957.9; `tp8final` 2039.0), **P1 68.14 s / 1923.6 t/s** (`tp8final` 70.89 s / 1849.0); package =
+> **TP8 × PP1, zero expert offload, KV 539,812 tokens = 2.06× at 262k** (`tp8final` had 589,491 /
+> 2.25×; the repack's two-plane copy costs **−8.4 % KV headroom** and +0.64 GiB/rank model memory —
+> 20.95 GiB), 8/8 GPUs; **batch-8 decode numerics GREEN** (`tp8repack` gate GREEN at 05:08:43;
+> `tp8final` GREEN); **`VLLM_GFX906_Q8_REPACK_MMQ=1`** (dense two-plane repack, bit-exact, decode
+> unchanged) is in the canonical env. **Honest comparison with llama.cpp on this box (same Q8_0
+> weights): decode c1 55.7 vs 46.2 t/s (1.21×, now above; `tp8final` 56.1), decode 32k 53.5 vs 41.5
+> (1.29×), 128k 50.3 vs 35.3 (1.42×) — decode cells from the `tp8final` matrix; prefill pp512 1143
+> vs 857 (1.33×; `tp8final` 1102–1108 = 1.29×), **pp4096 2093 vs 2190 (0.955×, within 4.5 %; `tp8final` 0.92×)**, **pp131072 1924
+> vs 1728 (1.11×; `tp8final` 1.07×)**; aggregate 2/4/8 streams 75.8/119.5/141.5 t/s (`tp8final`
+> matrix).** The "Not delivered" section below is the **phase-1 state (2026-12-14 ~06:30, §13)** and
+> is kept only as history — every item in it was subsequently resolved or superseded (§14–§18); see
+> §17 for the final results and §19 for closed leads. **§15 is superseded by §17 for every
+> batch-5–8/concurrency number** (`kfusion-gdn`/build#2-era c8 rows are c8-void, §19.3).
 
 **Delivered — round 1 (2026-12-13/14; history — the final package is the FINAL STATUS block above)**
 
@@ -776,27 +784,37 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 > c8 56.65 / agg 141.2 / prefill 1665–1668 / TTFT 491–493); the "after" is the final matrix on the
 > coherent config.** All build#2-era c8 numbers below are marked **† (void)** and are not used as
 > baselines; the old 54.5–56.5 ms c8 band and the `--check` windows pinned to `kfusion-gdn` are
-> stale — `--check` is now pinned to the final `tp8final` row (c8 band 51.0–53.5 ms; §17.4/§22).
+> stale — `--check` is pinned to the `tp8final` row (c8 band 51.0–53.5 ms; §17.4/§22); the
+> round-3 `tp8repack` row sits **inside every `tp8final` window** (c1 +0.5 %, c8 +0.4 %, prefill
+> +4.3 %, TTFT −3.0 %, agg +0.4 %), so a `tp8final`-pinned `--check` does not fail on repack.
 > Full evidence and the three-attribution story: §19.3 and §21.6.
 
-> **Scope.** §17–§22 cover the second optimization round: **2026-12-14 22:00 → 2026-12-15 09:00**
-> (the first servable matrix was §15/§16; this round started from it). Everything here is
-> measured on the same 8× MI50 box, the same Q8_0 checkpoint, one engine at a time, with the
-> provenance gate of `notes/38`/`notes/34`. **Fill status (2026-12-15 04:25):** every final cell
-> below is filled from `logs/tp8final/{metrics.json,tables.txt,venue_note.md}` (04:13) and the
-> `tp8final` row of `results/scoreboard.csv`; no estimate is used where a measured cell exists —
-> L1/expected values are labelled as such and are not silently promoted.
+> **Scope.** §17–§22 cover the second optimization round and the round-3 follow-up:
+> **2026-12-14 22:00 → 2026-12-15 05:13** (the first servable matrix was §15/§16; this round
+> started from it; round 3 = dense two-plane repack adopted at 05:09, `tp8repack`). Everything here
+> is measured on the same 8× MI50 box, the same Q8_0 checkpoint, one engine at a time, with the
+> provenance gate of `notes/38`/`notes/34`. **Fill status (2026-12-15 05:15):** the full matrix
+> cells come from `logs/tp8final/{metrics.json,tables.txt,venue_note.md}` (04:13) and the round-3
+> prefill cells (attach, S2, P1) from the `tp8repack` row of `results/scoreboard.csv` +
+> `logs/tp8repack/` (05:09–05:13); no estimate is used where a measured cell exists — L1/expected
+> values are labelled as such and are not silently promoted.
 
 ### 17.1 Start → coherent before → final in four numbers
 
-**Headline over the coherent base** (attach row vs the `iso-revert` attach row — same harness,
-same `.so` `ff25938d…`): c1 **21.48 → 17.87 ms** (**−3.62 ms, −16.8 %**), c8 **56.64 → 52.20 ms**
-(**−4.45 ms, −7.9 %**), agg **141.24 → 153.27 t/s** (**+8.5 %**), prefill@4096 **1668.3 → 2004.7
-t/s** (**+20.2 %**), TTFT@512 **491.3 → 462.0 ms** (**−29.3 ms, −6.0 %**). The full-matrix cells
-differ from the attach row only by harness: ladder c1 **17.89 ms** / c8 **52.97 ms** / pure agg
-**151.0 t/s**, S2 prefill **2008.8 t/s**, S1 TTFT **464.5 ms**; the isolated prefill-bundle boot
-measured **2017.1 t/s** (`hc-mmq`). The four earlier "expected" guesses (≈18.0 / ≈52.4 / ≈2017
-/ ≈153) all landed within 1 % of the measured attach row.
+**Headline over the coherent base** (attach rows; same harness, same `.so` `ff25938d…`): vs the
+`iso-revert` control c1 **21.48 → 17.96 ms** (**−3.52 ms, −16.4 %**), c8 **56.64 → 52.38 ms**
+(**−4.26 ms, −7.5 %**), agg **141.24 → 152.72 t/s** (**+8.1 %**), prefill@4096 **1668.3 → 2090.7
+t/s** (**+25.3 %**), TTFT@512 **491.3 → 447.9 ms** (**−43.4 ms, −8.8 %**). **The preceding row
+without repack (`tp8final`, 04:12) was 17.87 / 52.20 / 153.27 / 2004.7 / 462.0; the round-3 dense
+repack (`tp8repack`, 05:09) adds prefill +4.3 % / −84.1 ms, TTFT@4096 −81 ms, TTFT@512 −14.1 ms,
+with c1 +0.09 ms / c8 +0.19 ms / agg −0.4 % = decode unchanged within noise** (bit-exact weight
+permutation; decode keeps the canonical layout) and KV **589,491 → 539,812 (−8.4 %, 2.25× → 2.06×
+at 262k; model 20.31 → 20.95 GiB/rank)**. The full-matrix cells differ from the attach row only by
+harness and were measured on `tp8final`: ladder c1 **17.89 ms** / c8 **52.97 ms** / pure agg
+**151.0 t/s**, S1 TTFT **464.5 ms**, S2 prefill **2008.8 t/s**, P1 **70 887 ms / 1849.0 t/s** (the
+repack S2/P1 cells are in §17.5); the isolated prefill-bundle boot measured **2017.1 t/s**
+(`hc-mmq`). The four earlier "expected" guesses (≈18.0 / ≈52.4 / ≈2017 / ≈153) all landed within
+1 % of the measured attach rows.
 
 The probe numbers are `bench/quick_probe.py`'s canonical 3 cells (`notes/38` §3): c1 step = pure
 decode step at 1 stream (ms), c8 step = pure decode step at 8 streams (ms), agg = `8 × 1000 /
@@ -810,7 +828,8 @@ c8_step` (tok/s, *not* the wall-clock cell aggregate), prefill = 4096-token pref
 | + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (00:53; build#2 — **c8 void**) | new build `b4fe2226cb37`; grouped 4→1 GDN in-proj + `row>=128` guard | 21.433 | 55.58 † | 143.94 † | 1666.5 | 492.6 | `kfusion-gdn` row, `notes/46` §7 |
 | + split grid `[1,2,3,4,5,6,8]` (01:43; build#2 — churn c8 void) | replaces legacy grid (never both — mixing raises `ValueError`) | 21.4 (b1 21.2–21.8) | 55.6 † | 143.9 † | 1666.5 | 492.6 | `notes/36` §6.5.1, arm E |
 | **coherent before** (03:15; fixed `.so` `ff25938d…`, two-flag + `[1..8]`) | csrc revert `d8c175c0f0` + rebuild; no bundle | **21.48** | **56.65** | **141.2** | 1665–1668 | 491–493 | `iso-revert` rows, `notes/37` rev 5.10 |
-| **final canonical** (fixed `.so` `ff25938d…`, two-flag + `[1..8]`, + GDN out_proj + SMALL_M=8 + gated prefill bundle; no MMQ) | `7` in the grid → `[1..8]`; `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`; `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`; `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` **not** included | **17.87** | **52.20** | **153.27** | **2004.7** | **462.0** | `tp8final` attach row, `results/scoreboard.csv` (utc 20:12:17Z); matrix ladder 17.89 / 52.97 / 151.0, S2 2008.8, S1 464.5 |
+| **`tp8final`** (04:12; fixed `.so` `ff25938d…`, two-flag + `[1..8]`, + GDN out_proj + SMALL_M=8 + gated prefill bundle; no MMQ; **preceding row**) | `7` in the grid → `[1..8]`; `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`; `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`; `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` **not** included | **17.87** | **52.20** | **153.27** | **2004.7** | **462.0** | `tp8final` attach row, `results/scoreboard.csv` (utc 20:12:17Z); matrix ladder 17.89 / 52.97 / 151.0, S2 2008.8, S1 464.5 |
+| **final canonical — `tp8repack`** (05:09; fixed `.so` `ff25938d…`; `FINAL_ENV` + `VLLM_GFX906_Q8_REPACK_MMQ=1`; flags `[1..8]`) | round-3 dense two-plane repack added (bit-exact; prefill-only; **KV 589,491 → 539,812**, model 20.31 → 20.95 GiB/rank) | **17.96** | **52.38** | **152.7** | **2090.7** | **447.9** | `tp8repack` attach row (utc `2026-12-14T21:09:45Z`), `logs/tp8repack/`; gate GREEN 05:08:43 |
 
 † **c8/agg void**: measured on build#2 whose batch-8 decode output was corrupt (§19.3). The **c1**
 cells are valid (c1 outputs coherent; e.g. `kfusion-gdn` c1 21.433, `gdn-outproj` c1 17.952;
@@ -841,8 +860,9 @@ c8 57.1 / agg 133.4) is a composite of three different measurements, and the own
 All components were pre-registered cuts, measured on a same-binary A/B, an env-only arm, or a
 code-free config delta, with provenance in `results/scoreboard.csv`. Rows 1–4 are the three
 adoptions during the night plus the `7` in the grid; rows 5–7 are the measured components of the
-final bundle at GO. Nothing below is a model or an expectation; **c8/agg deltas marked † are void**
-(build#2 outputs corrupt, §19.3) and are not claimed.
+final bundle at GO; **row 8 is the round-3 adoption (dense repack)**. Nothing below is a model or
+an expectation; **c8/agg deltas marked † are void** (build#2 outputs corrupt, §19.3) and are not
+claimed.
 
 | # | lever (env / flag) | measured before → after | measured delta | how it was validated | note |
 |---|---|---|---|---|---|
@@ -851,8 +871,10 @@ final bundle at GO. Nothing below is a model or an expectation; **c8/agg deltas 
 | 3 | split decode grid `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` | churn b3 33.9 → 30.6 †; b5 54.5 → 43.1 †; b6 54.8 → 45.1 †; b7 55.2 → 53.7 †; b8 55.6 → 55.7 †; mixed-2 short ITL p50 54.9 → 45.7 ms †; pure-decode aggregate 145.8 → 174.9 t/s † | **all c8/churn deltas are void** (build#2 outputs corrupt); the config-only idea (exact graphs for 3/5/6) is re-measured by the final matrix's churn on the coherent config | code-free config delta, A→E two boots, same binary `b4fe2226cb37` (corrupt base) | `notes/36` §6.5.1 |
 | 4 | add `7` to the grid → `[1,2,3,4,5,6,7,8]` | b7 was 53.6–53.9 ms on the 8-graph (build#2, void); expected ~46–48 ms (−11…−14 %) | **not a valid measured row**; the final matrix's churn on the coherent `[1..8]` config is the check | `decode_cudagraph_capture_grid(8)` skips 7 by heuristic, not memory/capture budget; cost ≈ +3.4 MB/graph (~0.1 % KV) | `notes/36` §6.5.3 / §6.5.4 |
 | 5 | `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (final bundle) | boot c1 **17.952** / c8 52.314 † / agg 152.92 † / prefill 1664.6 / TTFT 493.5; attach c1 17.954 / c8 52.292 † / agg 152.99 † / prefill 1669.2 / TTFT 499.2 (build#2; c1 valid, **c8 void**) | c1 **−3.48 ms** (−16.2 %) — **valid, adopt c1**; c8 −3.27 ms † **void** (every two-flag build#2 boot corrupts batch-8 output; re-measured by final matrix) | env-ON arm on build#2 (`08cccc14e9`, `[1..8]`, `env_sha 935ef39f`); gate c1 ≤18.5 **PASS**; numerics: prompt-PPL and forced-NLL **bit-identical** (1.2318803 / 0.1604357), greedy canary vs old-A not a valid gate, c8-intra diagnostic only; `notes/47` CORRECTION `acca6ffce1`: adopt c1, hold c8 pending fixed-base control | `notes/47` §5/§6/§6.6, scoreboard rows 9–10, `notes/37` rev 5.9/5.10 |
-| 6 | prefill bundle: `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` (final bundle) | combined boot `hc-mmq`: warm passes prefill **2014.5 / 2017.1 t/s** = 2033.3 / 2030.6 ms vs 2457.8 ms (build#2) baseline; c8 55.85–55.97 † (MMQ=64 arm); c1 23.19–23.21 and TTFT@512 526–529 with the ungated HC flag | prefill **−427.2 ms / +21.0 %** (valid; prefill path clean; beats additive L1 sum −390…−398 ms by 29–37 ms, no masking); c1/TTFT regression = HC-layout leak, removed empirically by the `rows ≥ 2048` M-gate `e0098e0562`; c8/agg † void | combined arm on build#2, additive attribution by construction (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B); c8/agg void; **final matrix measures the gated bundle on the coherent config: prefill 2008.8 t/s (S2), TTFT@512 462.0 ms (attach) / 464.5 ms (S1), c1 17.87 ms — no c1/TTFT regression, and TTFT@512 is 29 ms *better* than the old 491–493** | `notes/33` §12, `notes/49` §6.1, `notes/37` rev 5.6/5.8, `docs/gfx906-notes/42_hc_opt.md` §11.6 |
+| 6 | prefill bundle: `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` (final bundle) | combined boot `hc-mmq`: warm passes prefill **2014.5 / 2017.1 t/s** = 2033.3 / 2030.6 ms vs 2457.8 ms (build#2) baseline; c8 55.85–55.97 † (MMQ=64 arm); c1 23.19–23.21 and TTFT@512 526–529 with the ungated HC flag | prefill **−427.2 ms / +21.0 %** (valid; prefill path clean; beats additive L1 sum −390…−398 ms by 29–37 ms, no masking); c1/TTFT regression = HC-layout leak, removed empirically by the `rows ≥ 2048` M-gate `e0098e0562`; c8/agg † void | combined arm on build#2, additive attribution by construction (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B); c8/agg void; **final matrix measures the gated bundle on the coherent config: prefill 2008.8 t/s (S2), TTFT@512 462.0 ms (attach) / 464.5 ms (S1), c1 17.87 ms — no c1/TTFT regression, and TTFT@512 is 29 ms *better* than the old 491–493**; round-3 repack then lifts these to prefill 2090.7 / S2 2092.0 / TTFT@512 447.9 / TTFT@4096 1957.9 (row 8) | `notes/33` §12, `notes/49` §6.1, `notes/37` rev 5.6/5.8, `docs/gfx906-notes/42_hc_opt.md` §11.6 |
 | 7 | `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8` (final bundle) | measured only on the corrupt base: boot c1 21.437 / c8 54.622 † / agg 146.46 † / prefill 1665.5; attach c1 21.545/21.502, c8 54.549/54.571 †, agg 146.66/146.60 † | c8 **−0.96…−1.03 ms** on build#2 = **not admissible**; L1 predicts −1.06…−1.13 ms; c1/prefill unchanged by construction; **the final matrix is the first coherent measurement of this lever** | L1: n=8 `_small_m_gemv` 17.9 µs vs `triton_matmul` 106.5 µs; numerics max_rel 6.6e-5, ≤7 ULP on 0.3 %; probe boot `qsa-maxm` (build#2, `env_sha d4030b20`) | `notes/48` §4/§5–§7 |
+
+| 8 | `VLLM_GFX906_Q8_REPACK_MMQ=1` (round 3; **adopted**) | `tp8final` → `tp8repack` (same `.so ff25938d…`, same flags, env + REPACK): prefill@4096 **2004.7 → 2090.7 t/s** (+4.3 %, −84.1 ms); S2 TTFT **2039.0 → 1957.9 ms**, prefill **2008.8 → 2092.0 t/s**; P1 **70 887 → 68 138 ms** (prefill **1849.0 → 1923.6 t/s**); TTFT@512 **462.0 → 447.9 ms**; c1 17.867 → 17.956 (+0.09 ms), c8 52.195 → 52.382 (+0.19 ms), agg 153.27 → 152.72 (−0.4 %); **KV 589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at 262k)**, model **20.31 → 20.95 GiB/rank (+0.64 GiB)** | **prefill +4.3 % / −84.1 ms**; S2 −81 ms, P1 −2.75 s; TTFT@512 −14.1 ms; **decode unchanged within noise**; bit-exact weight permutation (decode keeps canonical layout); **trade: −8.4 % KV headroom for +4.3 % prefill, flag reversible** | one boot `tp8repack` (env + flag), gate **GREEN first** (prompt 1.23188, b1 [1.1195, 1.1195] repeat-identical, b8 1.072–1.251, 8/8 coherent); S2 + P1 re-measured, S1/S3/S4/M-ladder/churn **not re-run** (prefill-only lever — `tp8final` cells stand); L1 kernel +34…+55 % on the dense GEMM list, bitwise identical. **Corrects `notes/13`'s earlier "no VRAM cost"** — the two-plane copy is extra VRAM (§19.2) | `notes/13`, `notes/37` §7④, `notes/29` §Q, `tp8repack` row, `logs/tp8repack/` |
 
 **Not adopted — MTP (coherent-base re-test, `mtp-final`, 04:33:11–04:50:15; `notes/41` §5.4/§6).**
 On the same binary/env as the final row plus `--speculative-config {"method":"mtp",
@@ -915,48 +937,51 @@ same boot: `notes/37` rev 5.5 said **HC + QSA + MMQ** → ≈2185 ms → ~1870 t
 `notes/49` §6 said **HC + QSA + FLA + MMQ** → 2060–2185 ms → ~1870–1990 t/s. The measured
 2030.6 ms is inside the second range; the first is superseded.
 
-### 17.4 Final configuration and provenance (the reproducible row)
+### 17.4 Final configuration and provenance (the reproducible row · round-3 `tp8repack`)
 
-Fill from the final run's boot provenance (`logs/tp8final/metrics.json` `provenance` /
-`config`; `results/scoreboard.csv` row for the final label); the structure below is the contract
-every round-2 row had to satisfy (`notes/34` boot contract; `notes/38` §4 provenance), plus the
-**rebuilt binary** that fixes the batch-8 defect.
+The structure is the contract every row had to satisfy (`notes/34` boot contract; `notes/38` §4
+provenance), plus the rebuilt binary that fixes the batch-8 defect. **The canonical row is now
+`tp8repack`** (round-3 dense repack adopted, 05:09:45 UTC+8; §17.2 row 8). The immediately-preceding
+row is `tp8final` (04:12:17) — the **full L3 matrix** row: same `.so`, same flags, env minus
+`VLLM_GFX906_Q8_REPACK_MMQ=1`; the full-matrix cells (S1–S4/P1/M2/M4/M8, ladder, churn, trace)
+were measured on `tp8final` and are **unchanged by the prefill-only repack** (§17.5).
 
 | field | value |
 |---|---|
-| engine tree | `gfx906-vllm` @ `gfx906-opt`; **HEAD at boot `551bce3909b09b6ead0963af8285d42f5805d225`** (docs-only at the time); engine sources: build `d8c175c0f0` (csrc revert over `a154805d8d`), last non-docs commit touching `csrc/ vllm/ tests/` `95bee55420`; Python levers `e0098e0562` / `6cf14c8377` / `78ebd34cc4` also in the tree. Tree clean at boot and at end; tree moved during the run by docs-only commits `06e489a47b` → `0ce991b29c` → `5e1af75f42` → `98ab805454` (04:13:50) |
-| compiled extension | `_C.abi3.so` sha256 **`ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50`**; `_rocm_C.abi3.so` sha256 `6997287e09254105dc8b3817e89db5ea1604e13a7c509b82c3da1d5d546991ac`; installed `vllm-0.1.dev12580+gd8c175c0f.rocm714`; full 7-file manifest audited. **The fix binary is `_C` `ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50` (131,145,368 B, 03:11) / `_rocm_C` `6997287e09254105dc8b3817…`; every pre-fix build#2 row (`b4fe2226cb37`) is c8-void** |
+| engine tree | `gfx906-vllm` @ `gfx906-opt`; **HEAD at boot `84dc14db8076e344d437b1818ba0ca53995b81d4`** (`tp8repack` boot 05:05:30, docs-only; `tp8final` boot was at `551bce3909`); engine sources: build `d8c175c0f0` (csrc revert over `a154805d8d`), last non-docs commit touching `csrc/ vllm/ tests/` `95bee55420`; Python levers `e0098e0562` / `6cf14c8377` / `78ebd34cc4` also in the tree. Tree clean at boot; `csrc` newer than `.so` = 0; `d8c175c0f0..HEAD` engine diff empty |
+| compiled extension | same binary as `tp8final`: `_C.abi3.so` sha256 **`ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50`** (131,145,368 B, 03:11); `_rocm_C.abi3.so` sha256 `6997287e09254105dc8b3817e89db5ea1604e13a7c509b82c3da1d5d546991ac`; installed `vllm-0.1.dev12580+gd8c175c0f.rocm714`; full 7-file manifest audited. **Every pre-fix build#2 row (`b4fe2226cb37`) is c8-void** |
 | container image | `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f` (`notes/29` §B.1) |
 | weights | `/home/powerfulghost/qwen38-flash-next/models/Q8_0/Qwen3.8-Flash-Next-Q8_0-0000{1..6}-of-00006.gguf`, 188.2 GB, 1224/1224 tensors mapped (`notes/09`); MTP rows use the fused 178 GiB `Q8_0_with_mtp_layer/…_with_mtp.gguf` |
-| env (verbatim) | `VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8` |
-| flags (verbatim) | `--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8] --dtype half --max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --mamba-ssm-cache-dtype float32 --attention-config {"indexer_kv_dtype": "fp16"} --engram-config {"cpu_offload": true} --no-enable-prefix-caching` |
-| boot witnesses | `Model loading took 20.31 GiB memory and 158.709891 s` (slowest of 8 ranks; fastest 76.984517 s — cold-cache boot), **no** `Estimated … offload` line (zero expert offload), `GPU KV cache size: 589,491` tokens (2.25× concurrency at 262144), capture **FULL 2/2 then 8/8 for `[1,2,3,4,5,6,7,8]`**, `Using [] all-reduce backends … 'tp:0'` and `'ep:0'`, TP8/PP1, eager 0; `csrc_dirty_since_build=0`, `bin_stale=0`, dirty `[]` |
-| boot time / probe time | **237 s** boot (03:26:28 → 03:30:25; cold cache) / **14.19 s** probe (attach, 3 cells) |
-| runs | probe row: `tp8final` attach, utc `2026-12-14T20:12:17Z`, **c1 17.867 / c8 52.195 / agg 153.271 / prefill 2004.677 / TTFT@512 462.017 ms**, sha `551bce3909`, env_sha `a9cee315`, trace `results/quick_probe/20261214T201217816499-attach-551bce3909b0.json`; full matrix: single `results/2026-12-14/l3/20261214T193615Z-tp8final-single`, P1 `…194339Z-tp8final-conc-p1`, M2 `…194712Z/194947Z/195218Z-tp8final-conc-m2a/b/c`, M8 `…195450Z/195714Z/195938Z-tp8final-conc-m8a/b/c`, M4 `…200202Z/200703Z-tp8final-conc-m4a/b`, ladder `results/2026-12-15/l3/20261214T193129Z…193504Z-tp8final-c1…c8`, churn `results/mixed/tp8final-churn/`; numerics `logs/tp8final/numerics-final.json`, gate `logs/tp8final/numerics_gate-final.json` (GREEN) |
+| env (verbatim, `tp8repack`) | `VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8;VLLM_GFX906_Q8_REPACK_MMQ=1` — i.e. the `tp8final` env (`env_sha a9cee315`) + `VLLM_GFX906_Q8_REPACK_MMQ=1`; **`tp8repack` env_sha `fc6b76ea`** |
+| flags (verbatim) | `--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8] --dtype half --max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --mamba-ssm-cache-dtype float32 --attention-config {"indexer_kv_dtype": "fp16"} --engram-config {"cpu_offload": true} --no-enable-prefix-caching` (same as `tp8final`; `[1..8]` split grid) |
+| boot witnesses (`tp8repack`) | `Model loading took 20.95 GiB memory and 71.684739 s` (slowest rank; fastest 63.993591 s — warm-cache boot; **+0.64 GiB/rank** for the two-plane repacked copy), **no** `Estimated … offload` line (zero expert offload), **`GPU KV cache size: 539,812` tokens (2.06× concurrency at 262144; `tp8final`: 589,491 / 2.25× — the repack costs 8.4 % of the KV pool)**, capture **FULL 2/2 then 8/8 for `[1,2,3,4,5,6,7,8]`**, `Using [] all-reduce backends … 'tp:0'` and `'ep:0'`, TP8/PP1, eager 0; `bin_stale=0`, `csrc_dirty_since_build=0`, dirty `[]` |
+| boot time / probe | **149 s** boot (05:05:30 → 05:07:59, warm cache) / probe attach 05:08:45 → 05:09:45 (the gate ran **first**, 05:07:59–05:08:43, GREEN). `tp8final` was 237 s cold / 14.19 s probe |
+| runs (`tp8repack`) | **attach row:** `tp8repack`, utc `2026-12-14T21:09:45Z`, **c1 17.956 / c8 52.382 / agg 152.724 / prefill 2090.69 / TTFT@512 447.912 ms**, TTFT@4096 1959.162 ms, sha `84dc14db80`, env_sha `fc6b76ea`, trace `results/quick_probe/20261214T210945518758-attach-84dc14db8076.json`; **S2** `results/2026-12-14/l3/20261214T210945Z-tp8repack-s2`; **P1** `…211006Z-tp8repack-p1`; gate `logs/quick_probe/gate-20261214T210845Z-tp8repack/` (GREEN); logs `logs/tp8repack/` |
+| runs (`tp8final` full matrix, unchanged) | single `results/2026-12-14/l3/20261214T193615Z-tp8final-single`, P1 `…194339Z-tp8final-conc-p1`, M2 `…194712Z/194947Z/195218Z-tp8final-conc-m2a/b/c`, M8 `…195450Z/195714Z/195938Z-tp8final-conc-m8a/b/c`, M4 `…200202Z/200703Z-tp8final-conc-m4a/b`, ladder `results/2026-12-15/l3/20261214T193129Z…193504Z-tp8final-c1…c8`, churn `results/mixed/tp8final-churn/`; numerics `logs/tp8final/numerics-final.json`, gate `logs/tp8final/numerics_gate-final.json` (GREEN) |
 
-**Provenance notes (exact).** (1) **HEAD at boot was `551bce3909`**; the tree advanced during the
-run only by docs commits (`06e489a47b` 03:27:47 → `0ce991b29c` 03:29:09 → `5e1af75f42` 03:38:23 →
-`98ab805454` 04:13:50), so run-dir metrics cite the docs HEAD at the time they were written
-(`0ce991b29c` for ladder/single/P1/churn; `5e1af75f42` for M2/M4/M8) — **engine sources and `.so`
-are identical across all of them** (`d8c175c0f0` build, `ff25938d…`; `csrc` files newer than `.so`
-= 0 at end, dirty `[]`). (2) The `scoreboard.csv` `sha` is the boot-start HEAD (`551bce3909`), not
-the docs HEAD at attach time; the trace JSON name carries `551bce3909b0`. (3) **The first version of
-`logs/tp8final/venue_note.md` carried a wrong "HEAD at boot `0ce991b29c`" row; it was corrected to
-`551bce3909`** (verified 04:20) — use the boot-head value above. (4) `env_sha` differs between boots by design
-(`a9cee315` final with all levers vs `9f208440` `iso-revert` two-flag); env/flags above are
-verbatim from the boot meta and the gate witness. (5) The matrix ran **one boot** (`tp8final`,
-03:26:28–04:12:17, port 8100): numerics gate → smoke → ladder 1..8 → churn → S1–S4 → P1 → M2 →
-M8 → M4 → attach row; no teardown until the attach row was recorded, then the server was torn
-down and a separate `tp8prof` profile boot (04:18:08–04:22:48, tree `a6e5297032` docs / `.so
-ff25938d…`, final env + `--profiler-config`, KV 592,596) took the **coherent c1/c8 trace**
-(`logs/tp8final/trace/`; see §18). (6) `M4` has **2 passes**, M2/M8 **3**, S1–S4 **3 reps
-+ 1 discarded warmup**, P1 **3 reps** (no warmup), ladder **2 reps + 1 warmup**, churn **2 reps**.
-(7) `results/scoreboard.csv` has the `tp8final` attach row; `results/2026-12-14/l3/*-tp8final-*`
-and `results/2026-12-15/l3/*-tp8final-c*` hold the runs. (8) **MTP re-test is a separate boot**
-(`mtp-final`, 04:33:11–04:50:15): same `.so ff25938d…`/`FINAL_ENV`/`FINAL_FLAGS` + `--speculative-config
-{"method":"mtp","num_speculative_tokens":2}` + fused MTP GGUF, tree `995c084e1d` clean at boot, KV
-466,957, boot 5 m 40 s; no scoreboard row; results `notes/41` §5.4/§6 and §19.1 #10. It is **not**
-part of the canonical row.
+**Provenance notes (exact).** (1) `tp8final` boot HEAD `551bce3909`; docs-only moves
+`06e489a47b` → `0ce991b29c` → `5e1af75f42` → `98ab805454` (04:13:50); `tp8prof` profile boot
+(04:18:08–04:22:48, tree `a6e5297032`) took the coherent c1/c8 trace (§18). (2) `scoreboard.csv`
+`sha` is the boot-start HEAD: `551bce3909` for `tp8final`, `84dc14db80` for `tp8repack` (trace
+name `…attach-84dc14db8076`). (3) The first version of `logs/tp8final/venue_note.md` carried a
+wrong "HEAD at boot `0ce991b29c`" row; corrected to `551bce3909` (verified 04:20). (4) `env_sha`:
+`fc6b76ea` = `tp8repack` (final env + REPACK), `a9cee315` = `tp8final`, `9f208440` = `iso-revert`.
+(5) `tp8final` was one boot (03:26:28–04:12:17): numerics gate → smoke → ladder 1..8 → churn →
+S1–S4 → P1 → M2 → M8 → M4 → attach; the kept-up server was then torn down and a separate
+`tp8prof` boot took the trace. (6) passes: M4 2, M2/M8 3, S1–S4 3 reps + 1 discarded warmup, P1 3
+reps, ladder 2 reps + 1 warmup, churn 2 reps. (7) MTP re-test is a separate boot (`mtp-final`,
+04:33:11–04:50:15; tree `995c084e1d`, KV 466,957): §19.1 #10, `notes/41` §5.4/§6. (8) **Round-3
+`tp8repack` boot** (05:05:30–05:10:1x, same 8-GPU lease/box; warm-cache load 71.7 s): only the
+prefill-sensitive cells were re-measured (attach, S2, P1); S1/S3/S4/M2/M4/M8/ladder/churn were
+**not** re-run and remain the `tp8final` values; the repack is a prefill-only lever (decode keeps
+the canonical layout; c1/c8 unchanged within noise; bit-exact weight permutation). **KV
+589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at 262k), model 20.31 → 20.95 GiB/rank (+0.64 GiB): the
+repacked two-plane weights live in VRAM alongside the canonical layout — `notes/13`'s earlier
+"no VRAM cost" line was wrong and is corrected by this measurement (§19.2).** Lead's adoption
+decision: accepted for +4.3 % prefill / −84.1 ms because two full-262k streams still fit (2.06×)
+and the flag is reversible. (9) `results/scoreboard.csv` now has 16 rows / 37 columns (with
+`gate=`): the `tp8final` and `tp8repack` attach rows are the two venue rows; c8 decode rows from
+pre-fix build#2 remain void.
 
 ### 17.5 Final L3 matrix (full matrix; S1–S4, P1, M2/M4/M8)
 
@@ -968,19 +993,24 @@ interleaved-prefill stall over streams and reps (`notes/29` §A.4) — the decod
 the wall aggregates of M2/M4/M8 are prefill-admission-bound and are not serving throughput
 (`notes/29` §P.6). **"Before" is the last coherent full matrix: §16 (12-14 ~22:00, old `.so`,
 shipped config, legacy grid `[1,2,4,8]`)**; the intermediate build#2 matrices were never run
-(hold — the c8 defect, §19.3), and `kfusion-gdn`/sched-E c8 numbers are void. **"After" is the final matrix on the
-coherent fixed binary** (one boot `tp8final`, 03:26:28–04:12:17; run dirs listed in §17.4 and the
-footnotes below); the coherent-before **probe** row
-(`iso-revert`, 21.48 / 56.65 / 141.2 / 1665–1668 / 491–493) is the nearest pre-bundle control for
-the probe cells.
+(hold — the c8 defect, §19.3), and `kfusion-gdn`/sched-E c8 numbers are void. **"After" is the
+`tp8final` full matrix on the coherent fixed binary** (one boot, 03:26:28–04:12:17; run dirs listed
+in §17.4); **round 3 re-measured only the prefill-sensitive cells on `tp8repack`** (05:09–05:13:
+attach, S2, P1 — rows marked **round 3** below). **S1/S3/S4/M2/M4/M8/ladder/churn were not re-run
+and remain the `tp8final` values** — the repack is a prefill-only lever (decode keeps the canonical
+layout; bit-exact; see §17.2 row 8); S3/S4 prefill would also improve by ~4 % if re-run, but were
+not. The coherent-before **probe** row (`iso-revert`, 21.48 / 56.65 / 141.2 / 1665–1668 / 491–493)
+is the nearest pre-bundle control for the probe cells.
 
-| cell | before = §16 full matrix (old `.so`, coherent) | after = final matrix (fixed `.so`, bundle) | delta |
+| cell | before = §16 full matrix (old `.so`, coherent) | after = `tp8final` matrix (fixed `.so`, bundle; round-3 `tp8repack` rows marked) | delta |
 |---|---|---|---|
 | S1 512/256 | TTFT 493 ms · TPOT 22.06 ms · decode **45.50 t/s** · prefill 1038.7 t/s | TTFT **464.5 ms** · TPOT **17.90 ms** · decode **56.07 t/s** · prefill **1102.2 t/s** | TTFT **−28.5 ms (−5.8 %)** · TPOT **−4.16 ms (−18.9 %)** · decode **+23.2 %** · prefill **+6.1 %** |
 | S2 4096/256 | 2457 ms · 22.50 ms · 44.63 t/s · 1667.4 t/s | **2039.0 ms** · **18.41 ms** · **54.53 t/s** · **2008.8 t/s** | **−418 ms (−17.0 %)** · **−4.09 ms (−18.2 %)** · **+22.2 %** · **+20.5 %** |
 | S3 32768/256 | 20 460 ms · 22.88 ms · 43.88 t/s · 1601.4 t/s | **16 798 ms** · **18.77 ms** · **53.48 t/s** · **1950.7 t/s** | **−3662 ms (−17.9 %)** · **−4.11 ms (−18.0 %)** · **+21.9 %** · **+21.8 %** |
 | S4 131072/256 | 85 640 ms · 24.11 ms · 41.64 t/s · 1530.5 t/s | **70 666 ms** · **19.96 ms** · **50.29 t/s** · **1854.8 t/s** | **−14 974 ms (−17.5 %)** · **−4.15 ms (−17.2 %)** · **+20.8 %** · **+21.2 %** |
 | P1 131072/1 | 85 759 ms · prefill 1528.4 t/s | **70 887 ms** · prefill **1849.0 t/s** | **−14 872 ms (−17.3 %)** · prefill **+21.0 %** |
+| **S2 round 3** (`tp8repack`) | `tp8final` (row above): 2039.0 ms · 18.41 ms · 54.53 t/s · 2008.8 t/s | **1957.9 ms** · **18.41 ms** · **54.54 t/s** · **2092.0 t/s** | **−81.1 ms (−4.0 %)** · 0.00 ms · +0.01 t/s · **+4.1 %** (decode unchanged) |
+| **P1 round 3** (`tp8repack`) | `tp8final`: 70 887 ms · 1849.0 t/s | **68 138 ms** · **1923.6 t/s** | **−2749 ms (−3.9 %)** · prefill **+4.0 %** |
 | M2 2×131072/256 | TTFT 129 507 ms · pure step 29.92 ms · pure agg 66.8 t/s · wall 2.833 t/s | TTFT **107 493 ms** · pure step **26.40 ms** · pure agg **75.8 t/s** · wall **3.402 t/s** | TTFT **−22.0 s (−17.0 %)** · pure step **−3.52 ms (−11.8 %)** · pure agg **+13.4 %** · wall **+20.1 %** |
 | M4 4×131072/256 | TTFT 218 915 ms · pure step 36.97 ms · pure agg 108.2 t/s · wall 2.872 t/s | TTFT **183 454 ms** · pure step **33.47 ms** · pure agg **119.5 t/s** · wall **3.416 t/s** | TTFT **−35.5 s (−16.2 %)** · pure step **−3.50 ms (−9.5 %)** · pure agg **+10.4 %** · wall **+18.9 %** |
 | M8 8×32768/128 | TTFT 95 063 ms · pure step 60.30 ms · pure agg 132.7 t/s · wall 5.859 t/s | TTFT **78 768 ms** · pure step **56.54 ms** · pure agg **141.5 t/s** · wall **7.156 t/s** | TTFT **−16.3 s (−17.1 %)** · pure step **−3.76 ms (−6.2 %)** · pure agg **+6.6 %** · wall **+22.1 %** |
@@ -998,7 +1028,11 @@ the M8 60.30-vs-63.0 difference is pooled-vs-tail reduction, not config) and pur
 measured medians from `results/2026-12-14/l3/20261214T193615Z-tp8final-single/metrics.json`
 (3 reps + 1 discarded warmup; S1 TTFT 470.29/463.73/464.52, TPOT 17.91/17.90/17.88; S2 TTFT
 2039.04/2038.80/2039.87; S3 TTFT 16 798.52/16 792.53/16 798.41; S4 TTFT 70 640.28/70 677.84/
-70 665.83). "Before" = §16.3 medians on the coherent old-binary matrix (12-14 ~22:00).*
+70 665.83). **Round-3 cells** from `results/2026-12-14/l3/20261214T210945Z-tp8repack-s2/metrics.json`
+(2 reps + 1 warmup: TTFT 1957.0/1958.8, TPOT 18.32/18.49, out 54.80/54.29, prefill 2093.01/2091.07)
+and `…211006Z-tp8repack-p1/metrics.json` (2 reps: TTFT 68 119.2/68 156.7, prefill 1924.16/1923.10;
+the P1 row lists medians 68 138 ms / 1923.6 t/s). "Before" = §16.3 medians on the coherent
+old-binary matrix (12-14 ~22:00).*
 
 **Matrix notes.** (1) **Three different "c8" numbers, three different cells — do not conflate:**
 probe attach c8 **52.20 ms** (8 concurrent 512/128, `quick_probe`, the scoreboard cell), ladder c8
@@ -1021,7 +1055,15 @@ prompt; churn b8 50.70 a long-context bucket — do not mix). §18 is written fr
 build#2 trace is kept only for the old-vs-new comparison (its c8 column is c8-void). (7) **Model-loading/boot figures are cold-cache:** 158.7 s slowest rank (77.0 s
 fastest) and 237 s to ready; a warm reload is ~54 s. (8) The gate ran **first**; no timing cell was
 measured before the GREEN verdict. (9) `quick_probe` attach ran with `--no-check` (the old
-`kfusion-gdn`-pinned bands are stale). (10) **MTP is a separate, non-canonical boot** (`mtp-final`,
+`kfusion-gdn`-pinned bands are stale). (11) **Round 3 (`tp8repack`, 05:09): dense two-plane repack adopted — prefill-only.** Only
+attach/S2/P1 were re-measured: prefill@4096 2004.7 → **2090.7 t/s** (+4.3 %, −84.1 ms), S2 TTFT
+2039.0 → **1957.9 ms**, P1 70 887 → **68 138 ms** (+4.0 %), TTFT@512 462.0 → **447.9 ms**; c1
+17.867 → 17.956 (+0.09 ms), c8 52.195 → 52.382 (+0.19 ms), agg 153.27 → 152.72 (−0.4 %) = decode
+unchanged. **The one regression is memory: KV 589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at 262k) and
++0.64 GiB/rank** (the repacked copy lives beside the canonical layout); accepted because two
+full-262k streams still fit and the flag is reversible. S1/S3/S4/M2/M4/M8/ladder/churn were not
+re-run (prefill-only lever) and stand at their `tp8final` values; S3/S4 prefill would improve
+~4 % if re-run. Gate GREEN 05:08:43 (same values as `tp8final`). (10) **MTP is a separate, non-canonical boot** (`mtp-final`,
 04:33:11–04:50:15; `FINAL_ENV` + `FINAL_FLAGS` + `--speculative-config {"method":"mtp",
 "num_speculative_tokens":2}` + fused MTP GGUF, `.so ff25938d…`, tree `995c084e1d`, KV 466,957):
 c1 S1 74.93 t/s (+33.6 %), S2 78.23 (+43.5 %), c2 +9.7 %, c3–c8 −47…−58 % (c3 = 9-row verify
@@ -1029,14 +1071,16 @@ cliff), p2 .34–.47 (no collapse), gate RED on D only (late 69s; lead-waived), 
 §19.1 #10, `notes/41` §5.4/§6.
 
 **Scorecard vs the llama.cpp yardstick (same weights, same box** — `pp512 857`,
-`pp4096 2190`, `pp131072 1728`, `tg128 46.2 / 41.5 / 35.3 t/s at 0/32k/128k`**)**: **vLLM (post-fix, final config) vs llama.cpp, same weights/box — measured ratios:**
-prefill pp512 **1102.2 t/s vs 857** (**1.29×**); pp4096 **2008.8 vs 2190** (**0.92×**); pp131072
-**1854.8 vs 1728** (**1.07×**); decode at depth 0 **56.07 vs 46.2 t/s** (**1.21×**), 32k **53.48 vs
-41.5** (**1.29×**), 128k **50.29 vs 35.3** (**1.42×**); aggregate 2/4/8 streams **75.8 / 119.5 /
-141.5 t/s** (no llama.cpp aggregate yardstick — it does not serve concurrent streams in this
-comparison). Note the **pp4096** cell is the only prefill ratio still below 1×; pp512 and
-pp131072 now beat the yardstick, and decode beats it at every depth. c1 attach 17.87 ms vs the
-old-`.so` 22.0 ms and fixed control 21.48 ms.
+`pp4096 2190`, `pp131072 1728`, `tg128 46.2 / 41.5 / 35.3 t/s at 0/32k/128k`**)**: **vLLM (post-fix, final config; prefill = round-3 `tp8repack`, decode/aggregate = `tp8final`, unchanged by repack) vs llama.cpp, same weights/box — measured ratios:**
+prefill pp512 **1143 vs 857** (**1.33×**; `tp8final` 1102–1108 = 1.29×); pp4096 **2092.0 vs 2190**
+(**0.955×**; `tp8final` 2008.8 = 0.92×); pp131072 **1923.6 vs 1728** (**1.11×**; `tp8final` 1854.8
+= 1.07×); decode at depth 0 **56.07 vs 46.2 t/s** (**1.21×**), 32k **53.48 vs 41.5** (**1.29×**),
+128k **50.29 vs 35.3** (**1.42×**) — decode `tp8final` values, unchanged by repack; aggregate
+2/4/8 streams **75.8 / 119.5 / 141.5 t/s** (no llama.cpp aggregate yardstick — it does not serve
+concurrent streams in this comparison). Note the **pp4096** cell is the only prefill ratio still
+below 1×, now within **4.5 %** (~55 ms); pp512 (1.33×) and pp131072 (1.11×) beat the yardstick,
+and decode beats it at every depth. c1 attach 17.96 ms (`tp8final` 17.87) vs the old-`.so` 22.0 ms
+and fixed control 21.48 ms.
 
 ### 17.6 Batch-8 decode-output gate on the final matrix
 
@@ -1090,13 +1134,19 @@ on non-MTP; **a future MTP boot should fail D only on <3 (or compare MTP tokens 
 non-MTP reference)**. Lead waived the strict RED rule for this one-sided range miss and approved
 publication with the label `gate=RED (D-only upper-bound; A/B/C/E/G GREEN; no 1–3 corruption
 signature; MTP later-divergence)`; no scoreboard row was written. **The canonical `tp8final` gate
-remains GREEN.**
+remains GREEN. The round-3 `tp8repack` re-gate (05:08:43) is GREEN with the same values**
+(prompt 1.231880, b1 [1.1195, 1.1195] repeat-identical, b8 1.072–1.251 ×2 median 1.1646,
+first-div [4, 24, 27, 61], 8/8 coherent, token dump 8×128; `logs/quick_probe/
+gate-20261214T210845Z-tp8repack/`).
 
-## 18. Where the time goes now (round-2 state)
+## 18. Where the time goes now (round-2/3 state)
 
-Ownership: **`notes/37` (rev 5.14) §5 owns the decode budget**, `notes/33` §9 **owns the prefill
-family table**, `notes/35` **owns the build#2 decode trace**. **Both decode traces are now on the
-coherent fixed binary.** A post-matrix profile boot (`tp8prof`, 04:18:08–04:22:48, tree
+Ownership: **`notes/37` (rev 5.18) §5 owns the decode budget**, `notes/33` §9 **owns the prefill
+family table**, `notes/35` **owns the build#2 decode trace**. **Round-3 dense repack is
+prefill-only**: it does not change the decode trace, controls, family map or decode ceilings in
+§18.1 (still the `tp8prof` coherent trace, c1 17.99 / c8 50.47 ms); prefill numbers in §18.3–§18.4
+are re-based to `tp8repack` (attach 2090.7 t/s / 1959.2 ms; S2 2092.0 t/s / 1957.9 ms; P1
+1923.6 t/s / 68.14 s). **Both decode traces are now on the coherent fixed binary.** A post-matrix profile boot (`tp8prof`, 04:18:08–04:22:48, tree
 `a6e5297032` docs / `.so ff25938d…`, KV 592,596, final env + `--profiler-config {"profiler":"torch",
 "torch_profiler_activities":["CUDA"]}`, `route_get_start_profile=405`, `logs/tp8final/trace/`)
 traced **F1** (c1), **F8** and **F8b** (c8) on 128-token prompts; unprofiled controls T1 17.86 /
@@ -1270,20 +1320,27 @@ The gap is the **kernel block 26.24 ms at 270 GB/s (35 % of the 769 GB/s read ro
 skew)**, and the unreachable dense byte-roof term. Even a perfect engine cannot reach 1948
 because top-10 routing makes expert reads per-token.
 
-**Prefill** (`notes/37` §7④ + §17.2 row 6): at the round-2 base the 4096-token gap to llama.cpp
-was ~586 ms (2453 vs 2190 t/s); **after the measured bundle it is ~137 ms** (2039 ms vs the
-1902 ms = 2190 t/s yardstick; measured 2008.8 t/s = **0.92×**). The bundle delivered −427 ms:
-HC down+inject −124 ms (A/B; ceiling was ~−147), QSA narrow −141…−149 ms (L1; ceiling ~−148),
-FLA `chunk_h` −125 ms (A/B). What remains for the last ~137 ms: **GDN chunked prefill**
-(`notes/37`'s ceiling up to −190 ms; the GDN-prefill wedge is not landed — §11), **QSA multi-row
-kernel** (+100–190 ms bound, not run), **dense two-plane repack** (+3.57 % measured ≈ −88 ms;
-default-OFF, not adopted), **other pinned FLA kernels** (`chunk_o`/`kkt`/`solve_tril`, ~27 ms at
-stake), and **MoE bandwidth recovery** (≤ +14 %, not attempted). `notes/37`'s arithmetic
-"2453 − (147+148+190+88) = 1880 ms → ~2180 t/s" assumed four levers landing simultaneously; with
-HC/QSA/FLA measured, the same arithmetic is 2039 − (190+88) ≈ 1760 ms → ~2330 t/s, i.e. **the
-remaining gap is coverable, but only by levers not yet landed**. None of the unlanded levers alone
-reaches 1800 t/s in the pre-bundle sense; the bundle already did (2017.1 t/s in the isolated
-`hc-mmq` boot, 2008.8 t/s in the matrix).
+**Prefill** (`notes/37` §7④ + §17.2 rows 6/8): at the round-2 base the 4096-token gap to
+llama.cpp was ~586 ms (2453 vs 2190 t/s); the measured bundle delivered −427 ms (S2 2039.0 ms,
+2008.8 t/s) and the **round-3 dense repack another −84.1 ms** (attach 2004.7 → 2090.7 t/s; S2
+2039.0 → 1957.9 ms / **2092.0 t/s**; P1 70 887 → 68 138 ms / **1923.6 t/s**), so **the gap is now
+~55 ms** (1957.9 ms vs the 1902 ms = 2190 t/s yardstick; measured **2092.0 t/s = 0.955×**); **pp512 1143 vs 857 = 1.33×** (attach prefill@512 1143.1 t/s;
+`tp8final` 1102–1108 = 1.29×). At long context the repack lifts pp131072 **1855 → 1924 t/s =
+1.11×** the yardstick (was 1.07×).
+The bundle split: HC down+inject −124 ms (A/B; ceiling was ~−147), QSA narrow −141…−149 ms (L1;
+ceiling ~−148), FLA `chunk_h` −125 ms (A/B). **What remains for the last ~55 ms:** **QSA
+multi-row kernel** — the round-3 B candidate, **−65…−105 ms bound on the 143 ms QSA prefill
+family** (not landed at report cut; a masked BLOCK_M=16/32 kernel sharing one K/V tile; §11 /
+`notes/49` §7); **FLA pinned kernels** (`chunk_o` 17.5, `kkt` 4.6, `solve_tril` 5.2 ms → **~27 ms
+at stake**); **GDN chunked prefill** — realistic remaining **~−60 ms**: `notes/37`'s old −190 ms
+ceiling was on the 213 ms GDN prefill base that included the 149 ms `chunk_h` the FLA pin already
+fixed (the GDN-prefill wedge is still not landed — §11); and **MoE bandwidth recovery** (≤ +14 %,
+not attempted). The old arithmetic "2453 − (147+148+190+88) = 1880 ms → ~2180 t/s" is
+**superseded**: repack is adopted and the GDN ceiling is re-stated at ~−60 ms; the honest
+statement is now **2092 t/s = 0.955×, ~55 ms from parity**, coverable by QSA multi-row alone (its
+bound exceeds 55 ms) or by GDN chunked + FLA pins; none of the unlanded levers is measured yet.
+The 0.955× is vs llama.cpp's 2190 t/s on the same box and weights; before the night's prefill
+work the same cell was 1667 t/s = 0.76×.
 
 ### 18.4 The remaining gap, stated plainly
 
@@ -1310,18 +1367,22 @@ reaches 1800 t/s in the pre-bundle sense; the bundle already did (2017.1 t/s in 
   norm_elem 5.75, and MoE 5.28** — i.e. kernel geometry + a lower-skew/lower-transport collective,
   not more weight-sharing. At 50.47 ms the arithmetic ~350–360 t/s bound is still ~2.3× away; the
   bridge is a ~26 ms kernel block at 270 GB/s (35 % of roof) and an ~11 ms collective.
-* **Prefill.** 1666.5 t/s at the round-2 base (2457.8 ms) vs llama.cpp 2190. The measured
-  combined prefill arm is **2017.1 t/s / 2030.6 ms** (−427.2 ms, +21.0 %; §17.2 row 6, §17.3) —
-  **~92 % of the llama.cpp yardstick**; prefill is fully coherent (no batch-8 involvement). The
-  final matrix's prefill cell (after the gated bundle, same binary family) is **2008.8 t/s** and
-  TTFT@4096 **2039.0 ms** (S2; probe attach 2004.7 t/s, 2043.2 ms; isolated bundle boot
-  2017.1 t/s). The remaining margin to ~2190 t/s is the QSA multi-row kernel (+100–190 ms), the
-  other pinned FLA kernels (`chunk_o`/`kkt`/`solve_tril`, ~27 ms at stake), dense repack
-  (+~88 ms), the GDN chunked wedge (up to −190 ms), and MoE bandwidth (≤+14 %); §20 lists them.
-  The prefill family table in §18.2 is the **base-step** map (the P4 trace was not re-taken on
-  the bundle): MoE 25.8 %, rocBLAS fp16 25.0 % (HC 20.4 %), QSA 12.8 %, Q8 dense 12.8 %, AR 9.1 %,
-  GDN 8.7 %; the bundle's −427 ms came from the HC, QSA and FLA rows, so the post-bundle map is
-  that table minus those shares, not a fresh trace.
+* **Prefill.** 1666.5 t/s at the round-2 base (2457.8 ms) vs llama.cpp 2190 (0.76×). The measured
+  combined prefill arm is **2017.1 t/s / 2030.6 ms** (−427.2 ms, +21.0 %; §17.2 row 6, §17.3);
+  the `tp8final` matrix cell is **2008.8 t/s / 2039.0 ms** (S2; attach 2004.7 / 2043.2 ms); the
+  **round-3 dense repack** then gives **S2 2092.0 t/s / 1957.9 ms**, attach **2090.7 t/s /
+  1959.2 ms**, **P1 1923.6 t/s / 68.14 s** (§17.2 row 8, §17.5) → **0.955× the 2190 yardstick,
+  ~55 ms from parity**; pp512 **1143 vs 857 = 1.33×**; pp131072 **1924 vs 1728 = 1.11×**. **The trade:** the repack's two-plane weight copy
+  lives in VRAM beside the canonical layout — **KV 589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at
+  262k), +0.64 GiB/rank**; accepted because two full-262k streams still fit and the flag is
+  reversible. The remaining margin to ~2190 t/s is the **QSA multi-row kernel (−65…−105 ms on the
+  143 ms family; round-3 B)**, the other pinned FLA kernels (**~27 ms**), the **GDN chunked wedge
+  (~−60 ms realistic**; the old −190 ms was on a base including the 149 ms `chunk_h` the FLA pin
+  already fixed), and **MoE bandwidth (≤ +14 %)**; §20 lists them. The prefill family table in
+  §18.2 is the **base-step** map (the P4 trace was not re-taken on the bundle or repack): MoE
+  25.8 %, rocBLAS fp16 25.0 % (HC 20.4 %), QSA 12.8 %, Q8 dense 12.8 %, AR 9.1 %, GDN 8.7 %; the
+  bundle's −427 ms came from the HC, QSA and FLA rows and repack's −84 ms from the Q8-dense row,
+  so the post-bundle map is that table minus those shares, not a fresh trace.
 
 ---
 
@@ -1399,6 +1460,8 @@ not justified. Owner record: `notes/41` §5.4/§6/§7 (`1045bf319b`), `notes/29`
 | "KV cache size is boot-stable" | **±0.5 % boot-to-boot** on the same base/binary: 584,612 / 585,499 / 586,829 / 587,273; record per boot; never gate on equality | `notes/36` §6.5, `notes/38`, `queue_status.md` §8 |
 | "~96 all-reduces/step" | **99 collective nodes/step = 98 ARs + 1 logits all-gather** (96 layer ARs + embedding AR idx 0 + PLE AR layer 1 + AG idx 98); the old 96-AR count omitted the embedding/PLE ARs and the AG | `notes/37` rev 5.2, `notes/45` §2 |
 | "8-stream aggregate = wall-clock aggregate of the M8 cell" | cell-mean TPOT and wall aggregates are **prefill-admission-bound** (M8 wall 5.86 t/s); the decode engine capability is the **pure step** (`8 × 1000 / step`); wall aggregate must not be read as serving throughput | `notes/29` §A.4/§P.6 |
+
+| Q8_0 two-plane repack: "**no VRAM cost**" (`notes/13`; earlier assumption, also `notes/29` §5.2/§15.5) | **wrong — corrected by the round-3 measurement:** the two-plane repacked weights live in **VRAM alongside the canonical layout** (decode keeps canonical): model **20.31 → 20.95 GiB/rank (+0.64 GiB)**, **KV 589,491 → 539,812 tokens (−8.4 %; 2.25× → 2.06× at 262k)**. Accepted by lead for **+4.3 % prefill / −84.1 ms** because two full-262k streams still fit and the flag is reversible; the memory cost is the one regression and is stated in §1/§17.2 row 8/§17.4/§17.5/§18.3/§20 | `tp8repack` row, `logs/tp8repack/`, §17.2 row 8, §19.2 |
 
 ### 19.3 The batch-8 decode-output defect — found, root-caused, fixed, and what it invalidates
 
@@ -1480,8 +1543,11 @@ the arm boot. No per-boot batch-8 PPL/coherence comparison existed until 02:44. 
 
 ## 20. What is left
 
-Ranked by measured headroom on the round-2 canonical config. The round-2 adoptions (GDN
-`out_proj`, the M-gated prefill bundle) are in §17; this list is what remains **after** them.
+Ranked by measured headroom on the round-3 canonical config (`tp8repack`). The round-2 adoptions
+(GDN `out_proj`, the M-gated prefill bundle) and the **round-3 dense repack** are in §17; this list
+is what remains **after** them. **Prefill parity now: S2 2092.0 t/s vs llama.cpp 2190 = 0.955×
+(~55 ms from the 1902 ms yardstick); pp512 1143 vs 857 = 1.33×; pp131072 1924 vs 1728 = 1.11×;
+decode is unchanged by repack (`tp8final` values stand).**
 "Headroom" is the arithmetic bound from the owning note, not a promise; every item needs its own
 pre-registered A/B before adoption, and a boot costs 3–5 min warm / 5–6 min cold. Nothing on this
 list is a >3 ms single-stream decode win: the large weight-sharing and fusion levers were closed
@@ -1491,8 +1557,8 @@ in §19.
 |---|---|---|---|---|
 | 1 | **AR transport + skew** | coherent trace AR **5.93 ms c1 / 11.22 ms c8** (was 6.07 / 11.51 on build#2); 96-AR chain L1 floor 3.53 / 7.57 ms → **skew 2.40 / 3.65 ms** is the removable part, plus transport itself (3.53/7.57 = what a faster collective can remove); optimistically **~3.1 / ~6.5–7.7 ms** if a one-shot push also shortens early-node flag propagation; c8 ideal-byte ceiling **433** → 595 t/s (or 650–725 optimistic) | (a) push-8/one-shot custom path — E2E **not measured** (2 boots; AR default-OFF; the host load-slowdown mechanism is open, `notes/45` §8); (b) a stream-ordering / early-node schedule to cut the skew; (c) the 96-AR chain floor is structural at TP8 (2/layer × 48) — no fusion candidate survived (#6, #14) | `notes/45` §2/§7/§8, `notes/37` §5.3, §18.1 |
 | 2 | **Kernel-efficiency block (②)** | **c1 (coherent trace):** kernel block **5.95 ms** (465 GB/s) after the adopted GDN `out_proj` fix (c1 17.87 attach; was 9.17 on build#2); remaining c1 terms: **norm_elem 3.39 ms over 811 latency-floor calls (4.2–4.5 µs each)**, **hc 3.17 ms (1.9× its byte roof)**, gemm_dense 2.71, collective 5.93 (31 %). **c8 (coherent trace, post-matrix):** kernel block **26.24 ms (270 GB/s)** — **hc 11.48 (22.1 %, the largest family; incl. `_hc_gemv_wide` 2.69)**, **gemm_dense 9.24 (17.8 %)**, **norm_elem 5.75 (11.1 %)**, **moe_expert 5.28 (10.2 %)**, **gdn 4.23 (8.2 %)**, attention 2.67 (5.2 %), collective 11.22 (21.6 %); 3003 kernels/step; c1→c8 growth: hc +8.31 (25 %), gemm_dense +6.54 (20 %), collective +5.29 (16 %), moe +4.01 (12 %), gdn +3.54 (11 %), norm +2.36 (7 %), attention +1.79 (5 %) | (a) fuse the norm/elementwise/quantize glue (811 c1 / 1279 c8 calls, no weight traffic — the clearest count target); (b) kernel geometry for **hc** (11.48 ms c8, 22 %) and gemm_dense/moe; c8 totals: 26.24 kernel + 11.22 AR + 9.22 HBM + 3.78 nodes = 50.47 ms (trace control); arithmetic: halving gemm_dense + norm_elem at c1 = **−3.05 ms → 14.9 ms (67 t/s)**; 25 % off the c1 kernel block (5.95) = −1.5 ms → 16.5 ms (61 t/s); at c8 halving gemm_dense (9.24) + norm_elem (5.75) = **−7.5 ms → 43.0 ms (186 t/s)**, still ~2.2× off the ~350–360 arithmetic bound | `notes/37` §7②, `notes/35` §5.1, `notes/46`, §18.1 |
-| 3 | **QSA / GDN multi-row kernels** | QSA prefill: after the 1.99× narrow-tile fix the remaining headroom is **+100–190 ms** (a BLOCK_M=16/32 masked kernel sharing one K/V tile across 16–32 rows × 3 heads computes 1.33× the FLOPs at 16–32× less K/V traffic/FLOP; at 4–8 TF that is 3.2–6.5 ms/layer vs 11.9 now); GDN chunked **up to −190 ms** (213 ms at ~0.4 TF ≈ 1 % of peak; `chunk_h` 149 ms — the 16x4 pin already addresses this one); GDN decode core 4.26 ms @c8 | (a) expose the indexer's group selection as a bitmask (or build a dense T×1024-bit mask = 512 KB @T=4096) and write a gfx906 fp16 flash-attention-style masked kernel with unchanged sparse numerics (`notes/49` §7); (b) sweep the other pinned FLA kernels (`chunk_o` 17.5, `kkt` 4.6, `solve_tril` 5.2 ms at stake; `gdn_pin_sweep_probe.py` pending a 1-GPU slot) and extend the override map | `notes/49` §7, `notes/33` §10.4/§11, `notes/37` §7④ |
-| 4 | **Dense two-plane repack** | **+3.57 % prefill measured** (+~88 ms) on the canonical config; kernel +34…+55 % on the model's dense GEMM list, bitwise identical; flag `VLLM_GFX906_Q8_REPACK_MMQ=1` is **default-OFF and not in the canonical env** | add the flag to the canonical env, one `quick_probe --attach` (c1/c8 unchanged by construction; prefill is the only cell) and adopt if the ~+3.5 % reproduces; no code work | `notes/29` §5.2/§15.5, `notes/13`, `notes/37` §7④ lever 5 |
+| 3 | **QSA / GDN multi-row kernels** | **Prefill parity gap ~55 ms (2092 vs 2190 = 0.955×).** **QSA multi-row** (round-3 B candidate, `notes/49` §7): **−65…−105 ms bound on the 143 ms QSA prefill family** (a masked BLOCK_M=16/32 kernel sharing one K/V tile across 16–32 rows × 3 heads; ~4–8 TF → 3.2–6.5 ms/layer vs 11.9 now); **GDN chunked prefill**: realistic remaining **~−60 ms** (`notes/37`'s old −190 ms ceiling was on the 213 ms GDN base that included the 149 ms `chunk_h` the FLA pin already fixed; 213 ms at ~0.4 TF ≈ 1 % peak); **FLA pinned kernels**: `chunk_o` 17.5 + `kkt` 4.6 + `solve_tril` 5.2 → **~27 ms**; GDN decode core 4.26 ms @c8 (unchanged by repack) | (a) QSA multi-row masked gfx906 fp16 flash-attention-style kernel (unchanged sparse numerics; round-3 B); (b) sweep the other pinned FLA kernels (`gdn_pin_sweep_probe.py`) and extend the override map; (c) GDN chunked wedge (§11) | `notes/49` §7, `notes/33` §10.4/§11, `notes/37` §7④ |
+| 4 | **Dense two-plane repack — ADOPTED (round 3)** | **Measured `tp8final` → `tp8repack`:** prefill@4096 **2004.7 → 2090.7 t/s (+4.3 %, −84.1 ms)**; S2 2039.0 → 1957.9 ms (2092.0 t/s); P1 70 887 → 68 138 ms (+4.0 %, 1923.6 t/s); TTFT@512 462.0 → 447.9 ms; **c1 +0.09 ms / c8 +0.19 ms / agg −0.4 % = decode unchanged** (bit-exact weight permutation); **KV 589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at 262k), model +0.64 GiB/rank**; gate GREEN | **No further work** — adopted at 05:09 (`VLLM_GFX906_Q8_REPACK_MMQ=1` in the canonical env). **Trade = −8.4 % KV headroom → 2.06× at 262k (still >2×) for +4.3 % prefill; flag reversible.** L1 kernel +34…+55 % on dense GEMMs, bitwise identical. **Corrects the old "no VRAM cost" claim (§19.2)** | `notes/13` (corrected), `notes/37` §7④, `notes/29` §Q, `tp8repack` row, `logs/tp8repack/` |
 | 5 | **MoE bandwidth recovery (two-phase loader)** | MoE w1/w2 525.5 ms at **45–48 %** of the 769 GB/s byte roof; ceiling **≤ +14 % prefill (~+350 ms)**; the wide-token-tile route is closed (§19.1 #1), so this is the only remaining MoE-prefill lever | PR #21698's two-phase `load_tiles_q8_0` (VRAM→reg→LDS) targets the loader the repacked path already uses, but the single-phase loader is still used by the canonical dense MMQ and the MoE prefill kernels: L1 probe of the two-phase pattern on w1/w2; one boot only if L1 ≥ 3 % | `notes/33` §5/§6, `notes/37` §7④ lever 4 |
 | 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
 | 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
@@ -1523,7 +1589,11 @@ in-engine A/B, and the unit of provenance is a scoreboard row.**
   `kfusion-gdn` pin (c1 21.433, c8 54.5–56.5, agg 141.6–146.8, prefill 1666.5, TTFT 492.6) is
   **stale/void** — that band was measured on the corrupt build#2 base — and is expected to
   **fail** `--check` by design; so does the two-flag `iso-revert` control (`--no-levers`:
-  21.48 / 56.64 / 141.24), which is the same `.so` but a different (pre-bundle) config. A dirty
+  21.48 / 56.64 / 141.24), which is the same `.so` but a different (pre-bundle) config. **The
+  round-3 `tp8repack` row passes every `tp8final` window** (c1 17.956 vs 17.867 ±10 %; c8 52.382
+  inside 51.0–53.5; agg 152.724 inside 149.5–156.9; prefill 2090.69 vs 2004.677 ±10 %; TTFT
+  447.912 vs 462.017 ±10 %); if quick-probe repins `--check` to `tp8repack`, the pin moves to that
+  row's numbers (c1 17.956, c8 52.382, agg 152.72, prefill 2090.69, TTFT 447.91). A dirty
   serving tree refuses with exit 6; every row appends to `results/scoreboard.csv` with SHA,
   env_sha, env_delta, flags_delta, binary hash, `bin_stale`, KV tokens, capture, all-reduce
   backends, and a `gate=` field (`notes/38` §4/§5/§11).
@@ -1712,7 +1782,7 @@ its c8/agg numbers are **not admissible** (§19.3). The coherent "before" contro
 
 ```bash
 # env (call it FINAL_ENV; ';'-separated, passed to the container by bench/server_restart.sh):
-export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8'
+export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8;VLLM_GFX906_Q8_REPACK_MMQ=1'
 
 # flags (full serving-cmd tail; the venue note's FINAL_FLAGS records the delta `--tensor-parallel-size 8
 #   ... [1,2,3,4,5,6,7,8]`; the frozen serving args follow it):
@@ -1725,7 +1795,7 @@ export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FU
   `Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf`.
 * image: `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f`.
 * extension: `_C.abi3.so` `ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50`; `_rocm_C.abi3.so` `6997287e09254105dc8b3817e89db5ea1604e13a7c509b82c3da1d5d546991ac`; tree
-  HEAD at boot `551bce3909b09b6ead0963af8285d42f5805d225`; engine sources `d8c175c0f0` (build/csrc revert), last non-docs commit `95bee55420`, Python levers `e0098e0562` / `6cf14c8377` / `78ebd34cc4` also in the boot tree. **The fix binary is
+  HEAD at boot `84dc14db8076e344d437b1818ba0ca53995b81d4` (`tp8repack`; `tp8final` boot was at `551bce3909`); engine sources `d8c175c0f0` (build/csrc revert), last non-docs commit `95bee55420`, Python levers `e0098e0562` / `6cf14c8377` / `78ebd34cc4` also in the boot tree. **The fix binary is
   `_C` `ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50` (131,145,368 B, 03:11),
   `_rocm_C` `6997287e09254105dc8b3817…`, installed `vllm-0.1.dev12580+gd8c175c0f.rocm714`;
   build `d8c175c0f0` (csrc revert) + Python `95bee55420`/`e0098e0562`/`6cf14c8377`/`78ebd34cc4`.**
@@ -1737,13 +1807,19 @@ export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FU
   The tooling now defaults its boot to the **final config** (label `probe-final`; `--no-levers` =
   the `iso-revert` two-flag control) and pins `--check` to the `tp8final` windows (c1 17.867
   ±10 %, c8 band **51.0–53.5 ms**, agg 149.5–156.9, prefill 2004.677 ±10 %, TTFT 462.017 ±10 %;
-  `notes/38` §4/§11); `--check` on the real `tp8final` row returns 0.00 % deltas.
-* expected boot witnesses: `Model loading took 20.31 GiB` (158.7 s slowest rank on the cold
-  final boot; 77.0 s fastest; warm ~54 s), **no** `Estimated … offload` line, `GPU KV cache size:
-  589,491` tokens, capture **FULL 2/2 then 8/8 for `[1,2,3,4,5,6,7,8]`**, `Using [] all-reduce
-  backends … 'tp:0'` and `'ep:0'`, `TP8/PP1`,
-  `eager=0`, resolved `cudagraph_mode=FULL_DECODE_ONLY` (no PIECEWISE pass); `bin_stale=0,
-  csrc_dirty_since_build=0` for the fixed binary (build anchor `d8c175c0f0`).
+  `notes/38` §4/§11); `--check` on the real `tp8final` row returns 0.00 % deltas, and the round-3
+  `tp8repack` row (`env_sha fc6b76ea`) passes every one of those windows (c1 +0.5 %, c8 +0.4 %,
+  prefill +4.3 %, TTFT −3.0 %, agg +0.4 %) — if quick-probe repins `--check` to `tp8repack`, the
+  pin is that row's numbers. **Round-3 canonical row `tp8repack`:** `FINAL_ENV` above (=
+  `tp8final` env + `VLLM_GFX906_Q8_REPACK_MMQ=1`), same flags, same `.so`; scoreboard row utc
+  `2026-12-14T21:09:45Z`, env_sha `fc6b76ea`, KV **539,812** (2.06×), model **20.95 GiB/rank**.
+* expected boot witnesses (`tp8repack`): `Model loading took 20.95 GiB` (71.7 s slowest rank,
+  warm cache; 64.0 s fastest; `tp8final` was 20.31 GiB / 158.7 s cold), **no** `Estimated … offload`
+  line, `GPU KV cache size: 539,812` tokens (2.06× at 262k; `tp8final` 589,491 / 2.25×), capture
+  **FULL 2/2 then 8/8 for `[1,2,3,4,5,6,7,8]`**, `Using [] all-reduce backends … 'tp:0'` and
+  `'ep:0'`, `TP8/PP1`, `eager=0`, resolved `cudagraph_mode=FULL_DECODE_ONLY` (no PIECEWISE pass);
+  `bin_stale=0`, `csrc_dirty_since_build=0` for the fixed binary (build anchor `d8c175c0f0`); startup
+  witness `two-plane repacked layout + 64x128 dp4a tile`.
 * board precondition: `docker ps` shows no vLLM container; `rocm-smi --showuse --showmemuse`
   all 0 %; `git -C gfx906-vllm status --porcelain` empty; the six shards in page cache (§21.3;
   after any completed load the checkpoint is dropped, so pre-warm or start from a killed-before-
@@ -1759,15 +1835,18 @@ python3 bench/l3_e2e.py --self-test                      # PASS 16/16, CPU-only
 bash infra/gpu_alloc.sh acquire 8 final-matrix 60        # lease; engine lane only
 # (0) pre-warm the six shards (188 GB, ~2 min) — a completed load drops them (notes/45 §8.3)
 cat /home/powerfulghost/qwen38-flash-next/models/Q8_0/Qwen3.8-Flash-Next-Q8_0-0000{1..6}-of-00006.gguf > /dev/null
-# (a) boot the final canonical server (or the exact server_restart call from notes/29 B.2):
-bash bench/server_restart.sh restart --label tp8final --port 8100 --gpus all \
-  --log logs/ab/server-tp8final-8100.log --env "$FINAL_ENV" --flags "$FINAL_FLAGS" \
+# (a) boot the round-3 canonical server (`tp8repack`; `FINAL_ENV` includes REPACK):
+bash bench/server_restart.sh restart --label tp8repack --port 8100 --gpus all \
+  --log logs/ab/server-tp8repack-8100.log --env "$FINAL_ENV" --flags "$FINAL_FLAGS" \
   --ready-timeout 1200
-cat logs/ab/server-tp8final-8100.log.kv.txt               # KV tokens + all-reduce backends
+cat logs/ab/server-tp8repack-8100.log.kv.txt              # KV 539,812 + all-reduce backends
 # (b) the canonical 3 numbers from the live server (~16–40 s), if a probe row is wanted:
-MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100 --label tp8final
+MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100 --label tp8repack
+#     (round-3 measured attach + `bench/l3_e2e.py --cell S2` / `--cell P1` on the same live
+#      server; logs in logs/tp8repack/ — gate → attach → S2 → P1)
 # (c) the full L3 matrix (gate → smoke → ladder 1..8 → churn → S1–S4 → P1 → M2 → M8 → M4 → attach;
-#     ~46 min). The final run's driver: `scratch/tp8final_launch.sh` → `scratch/tp8final_matrix.sh`
+#     ~46 min; run on `tp8final`, the env minus REPACK — its full-matrix cells are unchanged by
+#     the prefill-only repack, §17.5). The run's driver: `scratch/tp8final_launch.sh` → `scratch/tp8final_matrix.sh`
 #     (it runs `scratch/numerics_gate.py` FIRST and aborts on RED, then `bench/l3_e2e.py` cells and
 #     `bench/mixed_load.py --scenario churn`), followed by `scratch/tp8final_analyze.py` →
 #     logs/tp8final/{metrics.json,tables.txt,venue_note.md}. Run dirs: ladder
@@ -1778,7 +1857,7 @@ MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100 --label tp
 #     and run `scratch/numerics_gate.py --dir logs/tp8final --tag final` (GREEN required before any
 #     timing cell is trusted); refs from logs/reval2/numerics-iso-revert.json.
 # stop + release:
-bash bench/server_restart.sh stop --label tp8final --port 8100
+bash bench/server_restart.sh stop --label tp8repack --port 8100
 bash infra/gpu_alloc.sh release final-matrix
 docker ps; rocm-smi --showuse --showmemuse                 # expect 0 containers / 0 %
 ```
@@ -1787,7 +1866,9 @@ Notes: `quick_probe.py`'s boot mode now defaults to the **final config** (label 
 `--no-levers` boots the two-flag `iso-revert` control, and `--no-gdn` / `--no-multivec` are older
 baselines; the final config's env/flags are the verbatim strings above (do not reconstruct).
 `--check` pins the `tp8final` windows (c1 17.867 ±10 %, c8 51.0–53.5 ms, agg 149.5–156.9,
-prefill 2004.677 ±10 %, TTFT 462.017 ±10 %); the old `kfusion-gdn`-pinned windows are stale. The
+prefill 2004.677 ±10 %, TTFT 462.017 ±10 %); the round-3 `tp8repack` row passes every one of them
+(see §22.1) — if quick-probe repins, the pin moves to `tp8repack`'s numbers; the old
+`kfusion-gdn`-pinned windows are stale. The
 probe's `agg_c8` is `8 × 1000 / step_c8_ms` (pure decode), never the wall-clock cell aggregate
 (`notes/38` §3/§4/§11, `notes/29` §A.4). The **batch-8 gate runs automatically on a probe boot**
 (`--gate auto`: b8 token dump → `reval2_numerics` → ppl b1+b8 → `numerics_gate` A–G; RED = stop,
@@ -1815,6 +1896,16 @@ coherence**, and an engine-path layout test through the real op wrapper; `notes/
 2. **A boot's numerics are part of its result.** A timing row without the batch-8 gate is not
    admissible; the old per-arm "prompt + c1 canary" gate was insufficient.
 
+**Round-3 dense repack (`VLLM_GFX906_Q8_REPACK_MMQ=1`, adopted 05:09):** env-only A/B on the
+`tp8final` config — boot `FINAL_ENV` + `VLLM_GFX906_Q8_REPACK_MMQ=1` (`tp8repack`, 05:05:30 →
+05:07:59 warm boot, KV 539,812, model 20.95 GiB/rank), gate first (GREEN 05:08:43), then
+`quick_probe --attach --label tp8repack` and `bench/l3_e2e.py --cell S2` / `--cell P1` on the same
+server (`logs/tp8repack/`; run dirs `results/2026-12-14/l3/20261214T210945Z-tp8repack-s2` and
+`…211006Z-tp8repack-p1`). Expected: attach c1 17.956 / c8 52.382 / agg 152.724 / prefill 2090.69 /
+TTFT@512 447.912; S2 1957.0–1958.8 ms / 2092.0 t/s; P1 68 119–68 157 ms. Decode keeps the
+canonical layout (bit-exact; c1/c8 unchanged within noise); the two-plane copy costs +0.64 GiB/rank
+and −8.4 % KV (2.25× → 2.06×).
+
 **MTP re-test (separate, non-canonical boot — `notes/41` §5.4/§6/§7):** same `FINAL_ENV` +
 `FINAL_FLAGS` + `--speculative-config {"method":"mtp","num_speculative_tokens":2}` on the fused
 MTP GGUF (`Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf`; `mtp-final` :8100, boot
@@ -1839,6 +1930,10 @@ The authoritative per-row record is `results/scoreboard.csv`; the raw traces/tab
 *End of §17–§22. §1–§16 above are the round-1 record; §15 is superseded by §16 for the
 batch-5–8 decode/concurrency cells. The round-2 history is: coherent old-binary start (§16) →
 build#2-era rows (c8-void, §19.3) → coherent fixed-binary before (`iso-revert`: 21.48 / 56.65 /
-141.2 / 1665–1668 / 491–493) → final matrix row on the coherent config. Provenance for every
+141.2 / 1665–1668 / 491–493) → `tp8final` full matrix (04:12: 17.87 / 52.20 / 153.27 / 2004.7 /
+462.0, KV 589,491) → **round-3 `tp8repack`** (05:09: 17.96 / 52.38 / 152.72 / 2090.7 / 447.9, KV
+539,812; repack adopted, prefill-only; S2/P1 rows in §17.5). Provenance for every
 number in §17–§22 is in the cited note or results file; the final cells were filled from
-the final run's `metrics.json`/`tables.txt`/`venue_note.md` at 2026-12-15 04:25 (+08:00).*
+the `tp8final` run's `metrics.json`/`tables.txt`/`venue_note.md` at 2026-12-15 04:25 (+08:00), and
+the round-3 prefill cells (attach, S2, P1) from `logs/tp8repack/` + the `tp8repack` scoreboard row
+at 2026-12-15 05:20 (+08:00).*
