@@ -124,8 +124,10 @@ for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
 
 # ---- measured L1 anchors folded in rev 3 (notes/43 §9, notes/42 §5, hc-opt) ----
 print("\nL1 anchors at c8 (rev 3):")
-print(f"  dense pre-MULTIVEC 9.38 ms -> MULTIVEC {5.07:.2f} ms "
-      f"(byte roof {ms((dense-B['hc']-B['router'])+B['router']+B['hc']*2)/1:.2f} ms)")
+# note 43's dense component = GDN + QSA + shared expert + lm_head + PLE = 0.739 GB/token
+DENSE_COMP = sum(B[k] for k in ('shexp', 'gdn', 'gdn_extra', 'qsa', 'lm_head', 'ple'))
+print(f"  dense component ({DENSE_COMP/GB:.3f} GB/token): shipped 9.38 -> MULTIVEC 5.07 ms; "
+      f"byte roof {ms(DENSE_COMP):.2f} ms; measured read-once floor 4.60-5.10 ms (occupancy-bound)")
 print(f"  HC fp16, 2x4-row chunks: 11.837 ms (byte roof {ms(B['hc']*2):.2f} ms, 29 %)")
 print(f"  HC Q8 first kernel c1 5.678->5.252, c8 11.837->9.933; dp4a expected -2.5/-4.5 ms")
 
