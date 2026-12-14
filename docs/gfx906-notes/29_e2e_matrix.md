@@ -12,7 +12,9 @@ arm B cudagraph (`FULL_DECODE_ONLY`) + the 3-row GEMV fix — S1–S4, M2, M4, M
 measured (§A), plus three A/B arms (repack real +3.5 %, moe_ladder real +2.0 %, MTP **withdrawn
 2026-12-14 22:5x — the MTP arm was booted without the shipped cudagraph flags, so its −26…−32 %
 is not an MTP result; see the §5.2 amendment and `notes/41_mtp_retry.md**`; shape arm deliberately
-not run — §5). **Section P below is the current post-fix matrix to quote; §A is the pre-fix
+not run — §5). **Clean re-test 2026-12-15: MTP n2 on the 4-lever FULL-graph config is c1 +43.4 %
+(S1) / +77.6 % (S2) and c5–c8 ≈ −55 % → single-stream win only, not a throughput config
+(`notes/41_mtp_retry.md` §5–§7).** **Section P below is the current post-fix matrix to quote; §A is the pre-fix
 historical matrix.** After the two cliff fixes, the recommended production config is
 **§P's shipped config + `VLLM_GFX906_Q8_MULTIVEC=1`** (arm 3, §P.7: c8 60.0 → 57.1 ms,
 133.4 → 140.1 t/s aggregate, single-stream canary bit-identical). §0–§4 are
@@ -702,8 +704,15 @@ withdrawn as an inference contradicted by B's own log** (`FULL 2/2` and `FULL 6/
 captured). The same subsection's "also costs 24 % of the KV pool" is real and
 config-independent (lookahead slots: KV 441,137 vs 584,612), and the
 `max_num_scheduled_tokens is set to 4096` warning is real.
-Whether MTP is profitable on the shipped config is **open** and being measured in
-`notes/41_mtp_retry.md`; do not re-use this subsection's verdict.
+**RESULT of the clean re-test (2026-12-15 02:08–02:12, `notes/41_mtp_retry.md` §5–§6):** on the
+shipped 4-lever FULL-graph config (`mode=NONE` + `FULL_DECODE_ONLY`, same binary `b4fe2226cb37`) MTP
+depth 2 **wins at c1** — S1 **66.91 tok/s vs 46.66 control (+43.4 %; +46.6 % vs the 45.63 matrix)**,
+S2 **79.53 (+77.6 %)**, L 1.98/2.49, engine step 29.7/31.4 ms — and **loses at concurrency ≥5**
+(c5 52.6, c6 57.5, c8 65.1 decode-agg tok/s = **−54.7 / −56.8 / −54.8 %**; step ~173/192/222 ms vs
+43.1/45.1/55.6 ms), with a second finding that the draft's p2 acceptance collapses (.10–.17 vs
+.39–.66 at c1) at batch ≥5. Verdict: **single-stream win only; not a throughput config**; KV
+463,018 (−20.8 %). So the old "MTP is a loss" reading here is wrong too — MTP is c1-only positive.
+Do not re-use this subsection's −26 %/−32 % numbers or its mechanism story.
 
 
 #### moe_ladder — MoE GEMV geometry ladder + router top-k by rank — **real, +2.00 % decode (screen)**
@@ -743,7 +752,7 @@ as a number. TP4 remains blocked on QSA KV-head sharding.
 | **cudagraph arm B: compile-free `FULL_DECODE_ONLY`, capture `[1,2,4,8]`** | **TPOT 22.0 ms / 45.6 tok/s, 3.5× eager**, capture 11 s, boot 5 min, no Inductor | **ship config** |
 | **Q8_0 two-plane repacked prefill (dense)** | **+3.0…3.6 % prefill**, decode unchanged; dense-only path, prefill is expert-dominated (at TP8 the expert GEMMs are only 96 columns wide, so the repack has much less to win than at the L1 shapes where +34–55 % was measured) | keep (small real win); **the big prefill lever is repacking the MoE expert GEMM**, not the dense one |
 | **MoE GEMV ladder + router top-k by rank** | **+2.0 % S1 decode** (screen); bitwise-identical ids/weights | keep (already default) |
-| **MTP speculative decode depth 2** | **WITHDRAWN — invalid arm, see the amendment in §5.2 and `notes/41_mtp_retry.md`.** The "MTP" arm was booted without the shipped cudagraph flags (harness bug), so −26 %/−32 % compares shipped arm-B against compile+`FULL_AND_PIECEWISE`+MTP; acceptance 1.86–2.17 is real, and the verify-batch-outside-graph mechanism was an inference (FULL graphs *were* captured) | **not rejected — re-test open**; clean measurement in `notes/41_mtp_retry.md`. KV −24 % pool is real |
+| **MTP speculative decode depth 2** | **WITHDRAWN as an invalid arm and RE-MEASURED on 2026-12-15 — see `notes/41_mtp_retry.md` §5–§6.** The old "−26 %" arm was booted without the shipped cudagraph flags (harness bug), so it compared shipped arm-B against compile+`FULL_AND_PIECEWISE`+MTP. Clean re-test on the shipped 4-lever FULL-graph config: **c1 +43.4 % (S1) / +77.6 % (S2), c5–c8 ≈ −55 %** (step ~4× baseline at 24-row verify; draft p2 acceptance collapses at batch ≥5, open finding); KV −20.8 % | **single-stream win only — not a throughput config** (gate to ≤2 concurrent requests if used; c2/c3/c4 unmeasured, c3 = 9-row verify is the likely cliff). c1 results supersede the old rejection |
 | **TP2xPP4 / TP2xPP2 deployment shapes** | PP decode serialises stages (~235 s/token pre-pynccl-fix); TP2xPP2 0.1 tok/s | rejected; TP8 is the ship shape |
 | **Host-side levers** (mlock/pin, host page-cache pressure, `HSA_TOOLS_LIB`, checkpoint unmap, PLE placement) | mlock A/B negative; `UNMAP_CHECKPOINT=1`, `HSA_TOOLS_LIB=0`, PLE-on-host are part of the shipped env; the stall era levers are documented in notes/21/26/28 | adopted where measured to help |
 | **Admission policy: serialized prefills** | one prefill at a time; cold-prefill concurrency cells run at ~1/4 of the decode engine (A.4) | **open** — scheduler change, not hardware |
@@ -1064,3 +1073,20 @@ two-flag canonical env (label `probe-gdn`; `--no-gdn` / `--no-multivec` reproduc
 the `kfusion-gdn` windows (c1 21.433 ms ±10 %, c8 **band 54.5–56.5 ms**, agg 141.6–146.8 t/s, prefill_4096 1666.5 ±10 %,
 TTFT@512 492.6 ±10 %). Command: `MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py` (one boot) then
 `--attach --port 8100` (~16 s). Full protocol/cost table: `notes/38_cheap_validation.md`.
+
+### Annex B update — 01:43 (quartermaster): E lever adopted — canonical config is now FOUR levers
+
+Lead adopted sched arm E's split decode grid (code-free, zero-risk):
+`-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]` **replaces** the legacy
+`-cc.cudagraph_capture_sizes=[1,2,4,8]` (never both — mixing raises `ValueError`).
+
+E vs A (`m36`): **churn decode b3 33.9→30.6 ms (−9.7 %), b5 54.5→43.1 (−20 %), b6 54.8→45.1 (−17 %),
+b7 55.3→53.7 (−2.5 %, still padded on the b8 graph), b8 55.6→55.7 (unchanged)**;
+chunk_step identical by design (2578.0/2579.7 vs 2587/2583 ms), S3 TTFT 20,524 vs 20,453 ms,
+long-burst wall 171.51 s identical, mixed-2 corrected (6×320+2 longs) short contended ITL p50
+45.7 vs 54.9 ms, pure decode aggregate 174.9 vs 145.8 t/s (+20 %), chat/long-burst unchanged.
+Provenance: FULL 2/2 + 7/7 graphs, KV 585,499 (−0.30 % vs A, explained by the extra graphs).
+
+**Canonical config (venue for the final matrix):** old block + `VLLM_GFX906_Q8_MULTIVEC=1` +
+`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` + the E split grid (plus any of hc-opt/gdn-outproj/qsa-indexer
+that win afterwards). Open: whether `7` joins the grid (`[1..8]`) — sched checking capture cost.
