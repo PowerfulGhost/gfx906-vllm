@@ -1,116 +1,137 @@
 # queue_status — live GPU-board ops table (owner: `quartermaster`)
 
-Last update: **2026-12-15 00:44 +08:00** · truth from `docker ps -a`, `rocm-smi`,
-`infra/gpu_alloc.sh status`, log/result mtimes, `git -C gfx906-vllm`, agent reports.
-Lanes: **ENGINE** = 8 GPUs exclusive; **PROBE** = 1 GPU/agent (≤4 concurrent, no engine);
-solo 8-GPU probes run alone. **ENGINE preempts PROBE leases** (5-min notice; short TTLs).
+Last update: **2026-12-15 05:50 +08:00** (final, post round 3) · truth from `docker ps -a`, `rocm-smi`, `infra/gpu_alloc.sh status`,
+log/result mtimes, `git -C gfx906-vllm`, agent reports. Lanes: **ENGINE** = 8 GPUs exclusive;
+**PROBE** = 1 GPU/agent (≤4 concurrent, no engine); solo 8-GPU probes run alone; **ENGINE preempts PROBE leases**.
+**Tree freeze rule**: engine work only in GO-commit windows; WIP lives in worktrees/scratch; `git status --short`
+must be empty at every boot; no foreign containers during an engine boot (probes only in pre-warm gaps).
+**Boot contract**: `infra/gpu_alloc.sh acquire 8 <label> [ttl]` before boot; ≤3 boots/hypothesis;
+3 provenance lines (`Model loading took N GiB`, absence of `Estimated … offload`, `GPU KV cache size`);
+no `git add -A`; record HEAD + `.so` hash; release lease + rocm 0 % after every slot.
+**Numerics rule (new, mandatory)**: every boot runs the **batch-8 decode PPL/coherence gate FIRST**
+(`scratch/numerics_gate.py`); RED → stop + teardown (only actual numeric RED stops; tooling/path errors must be reported, not abort).
 
-## 1. Board state
+## 1. Board state (03:33)
 
 | lane | holder | evidence | since | next |
 |---|---|---|---|---|
-| **PROBE (8 GPU, solo)** | `ar-fuse` — push-8 vs RCCL L1 (`ar-push-l1`, `ar_push_l1.py`) | lease `…003127` 8 GPUs, container up; 1–2 min | 00:31:27 | release → **AR env-ON boot** |
-| **ENGINE (8 GPU)** | — free; last: quick-probe `probe-mv` slot 00:00:20–00:08:09 (closed cleanly) | 0 containers / 0 leases / rocm 0 % between slots | 00:08 | AR env-ON → GDN env-ON → profiler → sched A→E→B → mtp-boot → [HC env-ON last, drop if overrun] |
+| **ENGINE (8 GPU)** | `reval2` **final matrix** `qwen38-ab-tp8final-8100` (+ cell runner containers) | `docker ps` up; GPU 100 %; lease `tp8final` (slot 03:26:28→04:15:28) | 03:26:28 boot (attempt-2) | gate **GREEN** 03:31; cells → board-free ≈04:11–15 |
+| PROBE | none | — | — | profile-decode flagged warm boot (~04:25–35) after matrix, lead-approved |
 
-### Frozen build / binary identity — every boot from now on pins these
+Attempt-1 (03:21:49) aborted 03:25:15 on a **driver path bug** (gate read `logs/tp8final/numerics-final.json`,
+file was `logs/reval2/numerics-final.json`) — numerics were CLEAN; preserved `logs/tp8final/boot1-gatepath-bug/`.
+No orphan leases (only dead `lead-baseline` lease). No foreign containers.
+
+## 2. Frozen build / binary identity (BOOT-CRITICAL — this changed at 03:11!)
 
 | item | value |
 |---|---|
-| build | `a154805d8d` — combined hc-opt + ar-fuse + kernel-fusion, exit 0 at 00:28, `logs/hc_build_v2_002146.log`, `vllm-0.1.dev12521+ga154805d8.rocm714` |
-| `_C.abi3.so` | sha256 **`b4fe2226cb378aaf9c7eb32d6fdcb4404d23503d8db1099fbcbedc02c310f00a`**, 131,199,128 B, 00:27:57 |
-| `_rocm_C.abi3.so` | sha256 **`3907faadd49c1e41f228a30ceb86c1214f2d502f9ba55935a75cbe68513cd589`**, 40,689,992 B, 00:24:43 |
-| relinked | `_C_stable_libtorch` 8abb566c…, `_moe_C_stable_libtorch` 7043e1ea…, cumem 22499b72…, fs_io dbdea8eb…, spinloop 9fa8f4ea… |
-| manifest | `scratch/build_manifest_a154805d8d.txt` |
-| HEAD | `601bbb6e29` (docs-only: `a154805d8d` + shard note-44 `601bbb6e29`); engine diff `c81c19213c..HEAD -- csrc vllm tests` = exactly the 3 patches (8 files); tree clean; pushed to fork |
-| packed model | `b4fe2226…` → old `7d9d98fe…` (23:41) → old `4b3cb104…` (12-13 18:30; reval2 rows + quick-probe calibration + shard A ran on `7d9d98fe…`) |
+| **NEW `.so` (post-fix, current)** | `_C.abi3.so` sha256 **`ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50`**, 131,145,368 B, mtime 03:11:43; `_rocm_C.abi3.so` **`6997287e09254105dc8b3817e89db5ea1604e13a7c509b82c3da1d5d546991ac`**, manifest `scratch/build_manifest_d8c175c0f0.txt` |
+| engine source commit | **`d8c175c0f0`** = csrc-only revert of kernel-fusion grouped-multivec arm (+row>=128 guard); `git diff f81b1bc04b^ -- csrc/quantization/gguf/gguf_kernel.cu` = 0; `strings _C.abi3.so \| grep -c grouped_multivec` = 0; `vllm-0.1.dev12580+gd8c175c0f.rocm714` |
+| Python fix in tree | **`95bee55420`** (delete rows-5–8 matrix-major split in `try_grouped_gguf_linear_mmvq`; grouped GDN in-proj only at `num_tokens==1`) |
+| installed build version | `vllm-0.1.dev12580+gd8c175c0f.rocm714`; build log `logs/kfusion_rebuild_d8c175c0f0.log` (rc=0) |
+| old `.so` (OBSOLETE — do not boot) | `b4fe2226cb37…` (00:27 build#2, contains the batch-8 corrupting csrc arm) |
+| expected provenance at boot | `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`; HEAD = docs commit ≥ `deaf4aeff4`/`60e6e66ce5` (engine pinned d8c175c0f0) |
+| fork | `fork/gfx906-opt` behind local; push after final docs batch |
 
-`vllm-0.1.dev12521+ga154805d8`; new .so built from engine sources `a154805d8d`. Docs-only commits
-after that move HEAD, not engine sources — record boot HEAD + `.so` hash together.
+## 3. Canonical config — FINAL (lead-confirmed; measured by final matrix)
 
-## 2. Agent table
+ENV (verbatim, single string):
+`VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`
 
-| agent | task | lane / slot | state | last result / waiting on |
-|---|---|---|---|---|
-| `ar-fuse` | push-8 custom all-reduce (`VLLM_GFX906_CUSTOM_AR_PUSH=1`), 96 AR chain | **L1 running** → AR env-ON boot | running L1 | `ar_push_l1.py` → go/no-go in-graph c1 per-AR ≤25 µs + no rank divergence; then env-ON boot (verify custom path engaged in log + env_delta) |
-| `profile-decode` | engine profiler boot (decode c1/c8 + prefill-4096 trace; P4 family table + kernel-fusion QSA question; `analyze_prefill_profile.py`) | ENGINE #3 | ready | GO after GDN env-ON; record `.so` `b4fe2226…`, HEAD; ships unprofiled c1/c8 control (same-binary shipped baseline) |
-| `sched-throughput` | A→E→B, 3 boots ~30–35 min; stop+hand back at 3 boots | ENGINE #4 | ready | GO after profiler; pin `EXPECT_SO_SHA=b4fe2226cb37…`; A = same-binary shipped baseline |
-| `mtp-boot` | clean MTP re-test boot (notes/41 §3; grid `[1,2,3,4,5,6,8,12,24]`; label mtp-retry :8100) | ENGINE #5 (last mandatory) | ready | GO after sched; gets `EXPECT_TREE_SHA`/`EXPECT_SO_SHA`/`EXPECT_ROCM_SHA` + manifest `scratch/build_manifest_a154805d8d.txt`; control = printer/sched-A same-binary rows else old calibration w/ caveat |
-| `hc-opt` | dp4a v2 **L1 done, below gate**: numerics PASS (decode rel 3.3–3.5e-4; 8-row bit-exact); up-gate 35.7 µs (v1 33.1, fp16 25.2) — 2560-CTA geometry bound; net M=4 −0.10 ms, M=8 −1.91 ms | ENGINE **last, optional** | waiting (CPU) | HC env-ON boot moved to very last slot; **drop if overrun** (own rec: c1 gate 20.5 fails, c8 ~54.96 just inside ≤55) |
-| `kernel-fusion` | grouped GDN impl `f81b1bc04b` in build; 1-GPU post-build check | PROBE done? | check ran 00:30 (`kernel-fusion-check`) | PASS/FAIL + maxrel + GDN env-ON boot (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, cut ≥−0.4 ms c8); env-OFF control = profiler boot / sched A attach |
-| `shard-strategy` | P2P matrix + A control + failed-B post-mortem; note 44 committed `601bbb6e29` | — | done | TP8 stands; no retry now |
-| `reval2` | matrix + arm3 + docs; notes committed `0ae9997db1` | — | done (idle) | — |
-| `moerepack`, `mtp-retry` | exited; notes committed `8e56ee60e1` | — | done | — |
-| `roofline-model`, `research-web` | done (notes/37, notes/39) | — | done | — |
+FLAGS (verbatim): `--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`
 
-## 3. Results log (ordered)
+Dropped/closed: `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` (no-win, dropped); MTP (separate single-stream mode, default OFF);
+`VLLM_GFX906_HC_DP4A`, AR push (default OFF, below gate); TP2xPP4 shard B (invalid).
 
-- **quick-probe calibration `probe-mv`** (old `.so` `7d9d98fe…`, boot 00:00:26, boot_s 233.8, row 00:04:36):
-  **c1 21.97 ms / c8 56.87 ms / agg 140.7 t/s / prefill 1663 t/s / TTFT 497.1 ms**; `--check` PASS
-  (attach 22.02/56.78/140.9/1671/492.5). `sha=83f4699d10`, `env_sha=c35804da`, `bin_stale=0`,
-  `dirty=0`, KV 584,612, capture [1,2,4,8], AR [], env + `Q8_MULTIVEC=1`. Rows 1–2 of scoreboard.
-- **shard A attach** (same server, 00:07:11): **c1 21.98 / c8 56.74 / agg 141.0 / prefill 1669 / TTFT 495.6**
-  (label shardA); numerics: ppl 1.23188, forced-NLL 0.16044. Row 3.
-- **shard B (TP2xPP4) — FAILED TO BOOT**: boot 00:09:06; load 15.81–16.16 GiB/rank zero-offload
-  (115–152 s); FULL capture 2/2; **KV 3,623,481 tokens (13.82×)** at 00:14:29; PP warmup materialised
-  00:14:40; then all 8 workers stuck in `Warming up Qwen GDN Triton kernels` (00:14:48) — GPU4 = rank4
-  pinned 100 %, 7 idle; EngineCore shm-broadcast 60 s waits 00:15:31/16:31/17:31; killed 00:18:28 by
-  capture-stall guard (240 s after first capture line; boot 562 s); no traceback. Eager would NOT help
-  (`gpu_worker.py:1636` calls `kernel_warmup` unconditionally; `qwen_triton_warmup` at
-  `kernel_warmup.py:314`). Verdict **INVALID class → TP8 stands**; 1 boot of 3 spent, fallback not spent.
-  KV caveat: 13.82× matches pp_size=4 → "reported by engine, needs PP token-accounting verification".
-- **P2P (28-pair hipMemcpyPeer, solo)**: 64 MiB same-switch 28.174 vs cross 26.973 GB/s (+4.5 %, z=+142);
-  5 KiB 0.995× flat → switch only prices bulk P2P.
-- **AR/NCCL_ALGO (closed)**: 5 KB default Ring 83.84 µs / Tree 83.52 / Simple 137.20 / Tree+Simple 119.68;
-  10 KB Tree 121 vs 84; 10 MB Tree 1380 vs 939 → no free win. **ar-fuse in-graph**: 5 KB 36.8 µs/AR,
-  40 KB 78.9 → 96-chain **3.53 ms c1 / 7.57 ms c8** (eager 88.9 µs); 96→48 concat infeasible.
-- **moerepack**: wide MoE tile NO-GO; HC prefill pair 335.9 ms = 13.7 % (down 13.3 TF=50 % roof, up
-  19.4 TF=74 %); Q8 reroute 1.77× slower → prefill stays fp16.
-- **wide-gemv**: NO-GO (best 324 GB/s < 400; ≤0.5 ms e2e vs multivec).
-- **kernel-fusion**: occupancy generic 16 blk/CU, multivec 28; grouped GDN in-proj M=1 24.71→10.48 µs/layer
-  (−0.51 ms/step), M=8 88.20→34.52 (−1.93 ms/step); QSA c8-fallback candidate RETRACTED (native path
-  disabled at shipped env; `QSA_FUSED_PREPARE=0` + not-capturing guard).
-- **hc-opt v2** (new `.so`): numerics PASS; up-gate 35.7 µs (v1 33.1, fp16 25.2) — geometry bound;
-  M=4 chain 5.679→5.575 (−0.10 ms), M=8 9.906 vs 11.819 (−1.91 ms); expected e2e c1 ~21.8–21.9
-  (gate 20.5 fails), c8 ~54.96 (≤55 borderline) → **below gate; HC boot last/optional**.
+## 4. Numbers (final binary)
 
-## 4. Engine chain (lead's latest order)
+**Re-based control row** (`iso-revert`, two-flag base + `[1..8]`, `.so ff25938d`, HEAD `60e6e66ce5`, env_sha 9f208440, KV 584,168):
 
-1. `ar-fuse` 8-GPU L1 (running) → **AR env-ON boot** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`, TP8 shipped +
-   MULTIVEC=1, port 8100/8102; attach 40 s; verify custom path engaged in log + env_delta; numerics
-   bounded, no rank divergence; gates c1 per-AR ≤25 µs, ~−1.5–2 ms c1 / −4–5 ms c8).
-2. **GDN env-ON boot** (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, attach 40 s; gate ≥−0.4 ms c8 else keep
-   only `row>=128` guard; env-OFF control = profiler/sched-A same-binary rows).
-3. `profile-decode` **profiler boot** (P4; unprofiled c1/c8 control; attach for kernel-fusion env-OFF if
-   desired; also QSA question).
-4. `sched-throughput` **A→E→B** (3 boots, ~30–35 min; stop+hand back; A = shipped baseline on new `.so`).
-5. `mtp-boot` (1 boot, label mtp-retry :8100).
-6. `hc-opt` env-ON **only if time allows** (last; drop if overrun).
-All: lease first, 3 provenance lines, T+15 kill, new `.so` `b4fe2226…` + HEAD pinned, env deltas recorded.
+| row | c1 ms | c8 ms | agg t/s | prefill t/s | TTFT@512 ms |
+|---|---:|---:|---:|---:|---:|
+| boot 03:15:55 | 21.478 | 56.660 | 141.193 | 1665.0 | 493.2 |
+| attach 03:16:12 | 21.484 | 56.642 | 141.238 | 1668.3 | 491.3 |
 
-## 5. Open risks / notes
+Control numerics: prompt_ppl 1.231880, batch1 1.167915, batch8 median **1.151875**, coherent, first_div [49,27,49,4,27,4,4,4].
+**Final config (matrix attempt-2) gate GREEN** 03:31: prompt 1.231880, batch1 1.1195, batch8 [1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15, 1.118]×2, first_div 4/24/27/61, 8/8 coherent; KV 589,491.
 
-1. AR/GDN env-ON boots must verify the env actually engaged (custom AR: log shows push path, not silent
-   fallback; GDN: `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` in env_delta) and record the 3 provenance lines.
-2. Same-binary control: calibration row + shard A are on old `.so` `7d9d98fe…`; profiler boot and sched
-   arm A give shipped-env control rows on the new `.so` `b4fe2226…`. `bin_stale` should read 0.
-3. Docs commits allowed (tree clean, engine diff vs `c81c19213c` stays the 3 patches); record boot HEAD.
-4. Probe TTLs 10–15 min when an engine is queued; engine preempts probe leases.
-5. `ar_push` compiled for world sizes (4,6,8) — TP8 fits.
-6. `sched` budget 3 boots; follow-ups need new GO. `mtp-boot` grid `[1,2,3,4,5,6,8,12,24]` (record
-   exact-grid mismatch as finding, not kill).
+**FINAL RESULT (`tp8final`, attach row 04:12:17Z, sha 551bce3909, env_sha a9cee315, `.so ff25938d`, KV 589,491, bin_stale 0, csrc_newer 0, capture [1..8]):**
 
-## 6. Intervention log (recent)
+| row | c1 ms | c8 ms | agg t/s | prefill@4096 t/s | TTFT@512 ms | TTFT@4096 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| final `tp8final` | **17.867** | **52.195** | **153.271** | **2004.677** | **462.017** | **2043.222** |
+| fixed control `iso-revert` | 21.484 | 56.642 | 141.238 | 1668.265 | 491.314 | 2455.246 |
+| delta | **−3.617 (−16.8 %)** | **−4.447 (−7.9 %)** | **+12.0 (+8.5 %)** | **+20.2 %** | **−29.3 (−6.0 %)** | **−412 ms** |
 
-| time | event / action |
+Ladder pure step: c1 17.89 / c2 24.29 / c3 27.50 / c4 30.95 / c5 41.18 / c6 43.60 / c7 50.58 / c8 52.97 (TPOT c8 52.89); churn b1..b8 17.90/24.30/27.50/31.00/41.25/43.65/49.55/50.70 (b7 −1.15 vs b8 → 8-row padding remains in MoE/GDN at 7 active streams);
+S1–S4 TTFT 464.5/2039.0/16798.4/70665.8 ms (prefill 1102/2009/1951/1855 t/s), P1 70887 ms (1849 t/s); M2/M4/M8 median-ITL 26.40/33.47/56.54 ms, wall agg 3.402/3.416/7.156 t/s.
+c1 decomposition: GDN out_proj −3.48 (−16.2 %); c8: out_proj ≈−3.4 + SMALL_M/indexer ≈−1.05; c1 17.89 = hc-mmq 23.19 −3.48 (out_proj) −1.77 (M-gated copy) → M-gate closed the bundle regression.
+Coherent c8 family map (trace `logs/tp8final/trace/`, HEAD a6e5297032): collective 11.22 / hc 11.48 / gemm_dense 9.24 / norm_elem 5.75 / moe_expert 5.28 / gdn 4.23 / attention 2.67 ms; c8 kernel block **26.24 ms (270 GB/s)** (build#2 32.05/221; moe 7.95→5.28 routing-corruption-inflated, gemm_dense 12.44→9.24), c1 block 5.95 ms (465 GB/s), kernels/step 1996/3003; controls c1 17.99 / c8 50.47.
+
+Old numbers now VOID at c8: `kfusion-gdn` 21.433/55.580/143.9/1666.5/492.6 (c8 outputs corrupt); all build#2 boots
+00:27–03:11 (hc-mmq, gdn-outproj, qsa-maxm, sched E b5–b8, mtp c5–c8, pdprof c8) have valid timings but **invalid c8 outputs**.
+c1 wins stand (GDN out_proj −3.48 ms); prefill wins stand (hc-mmq 2017.1 t/s).
+
+## 5. Incident log (batch-8 decode corruption) — CLOSED
+
+- Introduced by committed `f81b1bc04b` (00:10), effective in installed build#2 `.so` from 00:27.
+  New grouped-multivec arm in `ggml_mul_mat_vec_q8_grouped_dispatch` (`type==8 && vecs 5..8`) writes
+  matrix-major output, ignoring sharded `dst_stride`/row-offset → reached by QSA `qkv_proj` sharded path →
+  rows 5–8 q/k/v mixed → garbage batch-8 (c1–c4, prefill exact; env-independent).
+- Detected 02:44 by finally gating batch-8 numerics (`logs/44_shard/{A,gdn-outproj}.json`, `logs/reval2/numerics-*.json`).
+- Isolated: iso-legacy (grid innocent) → iso-fix (Python fix insufficient) → iso-nogdn (GDN flag innocent)
+  → qsa profiler trace (12 QSA qkv_proj calls/step = 48/12/48 kernel calls B1/B4/B8) + kernel-fusion csrc review.
+- Fixed: csrc revert `d8c175c0f0` + rebuild `.so` `ff25938d…` (03:11) + Python `95bee55420`; validated by
+  `iso-revert` clean batch-8 (median 1.151875, coherent) and final-matrix gate GREEN.
+- Open follow-ups: MTP c5–c8 / per-position acceptance collapse likely partly same bug → re-measure on coherent base;
+  c8 family map (note 37/§18) measured on build#2 → re-take via flagged warm boot (profile-decode, ~04:25–35).
+
+## 6. Agent / deliverable state
+
+| agent | state |
 |---|---|
-| 23:33:35 | reval2 released; burst GO; frozen `c81c19213c` |
-| 23:35–23:41 | build #1 → `.so` `7d9d98feac9d`; moerepack/wide-gemv NO-GO; profile graphbench; hc-opt v1 below gate |
-| 23:46–23:58 | kernel-fusion L1/occ; AR/NCCL closed; P2P fixed; ar-fuse in-graph 3.53/7.57 ms |
-| 00:00–00:08 | quick-probe `probe-mv` slot: 3 rows (calibration ×2 + shard A), `--check` PASS, teardown clean |
-| 00:09–00:18 | shard B TP2xPP4 boot → hung in GDN Triton warmup → killed 00:18:28 (capture-stall guard); KV 3.62M recorded |
-| 00:19:43 | orphaned `shard-B` lease released by QM; BUILD WINDOW OPEN; TP8 stands |
-| 00:21–00:28 | 3 commits (`a154805d8d` hc-opt, `87b5262313` ar-fuse, `f81b1bc04b`+`a4adf1e76f` kf) → **BUILD OK 00:28** → `_C.abi3.so` `b4fe2226cb37…`, `_rocm_C` `3907faadd49c…`; manifest written; pushed fork; docs `601bbb6e29` (note 44) |
-| 00:29–00:32 | hc-opt 1-GPU v2 checks: numerics PASS, L1 below gate (−0.10 c1 / −1.91 c8); kernel-fusion 1-GPU check; lead: HC env-ON moved to last/optional; chain = AR L1 → AR boot → GDN boot → profiler → sched → mtp |
-| 00:31:27 | ar-fuse `ar-push-l1` 8-GPU lease, L1 running (`ar_push_l1.py`); **overran** — ~2 min per eager size (5120 at 00:34:02, 10240 at 00:35:57, 20480 never landed); QM killed container 00:38:13 to unblock the chain |
-| 00:38–00:42 | ar-fuse localization: RCCL 5 KB eager **95.9 µs pre-`import vllm` → 850,995 µs post-`import vllm`/CA** (8,900× slower); PUSH 242–245 ms → **L1 harness INVALID** (env poison, not push arithmetic; order-exact/agree OK). New quick script: eager arms done 00:40:56, then **one-rank spin (GPU3 99 %, others idle, ~100 s no output)** = in-graph push suspect deadlock; container exited 00:42:2x; QM kill crossed its exit; board free 00:42:36 |
-| 00:43 | **AR env-ON boot GO** with hard watchdog (3-min health / c1>1 s → kill, report, release): shipped + `Q8_MULTIVEC=1` + `VLLM_GFX906_CUSTOM_AR_PUSH=1`, TP8, :8100; then GDN env-ON (kernel-fusion script ready) → profiler → sched (base env = shipped + MULTIVEC confirmed; `EXPECT_SO_SHA` `b4fe2226cb37…`; TP8; engine code `a154805d8d`) → mtp-boot → HC optional |
+| `reval2` | final matrix running (attempt-2); gate GREEN; will report rows + venue note + `notes/29 §Q`/`notes/31 §9.8`; teardown + rocm 0 % |
+| `doc-writer` | notes/99 re-based + resolution committed (`deaf4aeff4`, `551bce3909`); fills §17–§22 from real matrix when I send result |
+| `kernel-fusion` | csrc revert `d8c175c0f0` + rebuild; note 46 §8 corrected (root cause/fix/gate) |
+| `hc-opt` | M-gate `e0098e0562`; note 42 §11.6 correction due in docs window |
+| `gdn-outproj` | note 47 corrected (`acca6ffce1`/`dc2ee21166`): c1 17.952 VALID, c8 VOID; §6.6 fill from matrix |
+| `qsa-indexer` | timings banked (c1 21.44–21.55, c8 54.55–54.62 on corrupt base); mechanism trace = note 48 §6.1; note-48 commit after matrix |
+| `profile-decode` | stand-by; flagged warm-boot recipe ready (`scratch/pd_final.sh`, `pd_final_RUNBOOK.md`) |
+| `moerepack` | isolation boots done (iso-legacy/iso-fix/iso-nogdn) + control row; idle |
+| `prefill-attn` / `mtp-boot` / `ar-fuse` / `sched-throughput` / `kernel-fusion` / `quick-probe` | done/idle; no GPU |
+| `lead` | root |
+
+## 7. Timeline
+
+- 03:11 rebuild done (`.so ff25938d`), 03:15:55 control row clean, 03:21 attempt-1 (path-bug abort), 03:26:28 attempt-2, 04:12:17 matrix DONE, 04:20:27 profile flagged boot up, 04:23 trace done, 04:2x profile teardown (0 containers/0 leases/rocm 0 %).
+- Docs commits landed: `551bce3909` (99 re-based), `e886c52b5d` (33 s12-13), `0ce991b29c`/`5e1af75f42` (37 rev 5.12/5.13), `98ab805454` (48), `9af9aa1094` (47 final), `76ad79490c` (42 §11.6), `89a6cdf5aa` (29 §Q/31 §9.8/38 §11, pushed fork), `c07faa2905` (33 s14), `a6e5297032` (37 rev 5.14).
+- Pending at 04:30: doc-writer §99 mirror commit (repo mirror still 33 `<<` placeholders; workspace filled), hc-opt §11.6 attach-row patch; then QM final gate (tree clean, 99==mirror, notes==mirrors, csrc/vllm/tests diff empty) + `git push fork gfx906-opt` + final HEAD to lead; lead read-through → push before 09:00 (report target ~05:30).
+- Post-report optional: MTP re-measure on coherent base (c5–c8 / p2 collapse likely same rows-5–8 bug), `num_spec_tokens=1` c8, moerepack `gdn_pin_sweep_probe` (1 GPU), `quick_probe --check` re-band (c8 control 56.65 / final 52.19; old kfusion-gdn band stale).
+
+## 8. Round 3 (05:00–08:15) — prefill parity push; FINAL state
+
+- **A. dense two-plane repack `VLLM_GFX906_Q8_REPACK_MMQ=1` — ADOPTED** (boot `tp8repack`, 05:05:30→05:12:27,
+  `.so ff25938d`, gate GREEN 05:08:43, env_sha `fc6b76ea`, tree `84dc14db80`): **c1 17.956 / c8 52.382 /
+  agg 152.724 / prefill_4096 2090.69 (+4.29 %) / TTFT@512 447.912 / TTFT@4096 1959.162**; S2 1957.90 ms
+  (2092.0 t/s); P1 68,137.96 ms (1923.63 t/s, pp131072 1.11×). Decode unchanged within noise (bit-exact
+  permutation). **Trade: Model loading 20.31→20.95 GiB/rank (+0.64 GiB), KV 589,491→539,812
+  (−49,679, −8.43 %, 2.25×→2.06×)** — the "no VRAM cost" premise was wrong; adopted with the caveat.
+- **B. QSA multi-row masked prefill — CLOSED NEGATIVE**: L1 best 1.02× (11.16 attn + 0.50 build = 11.67
+  ms/layer vs narrow 11.93); issue efficiency 17 % vs 36 %, 235–256 VGPR → 1 program/CU; bound +100–190 ms
+  does not materialize; not adopted, no flag, no e2e boot (`notes/49` §7.1 `182dde67dd`).
+- **Pinned-FLA sweep** (moerepack, 1 GPU): only `chunk_o` −3.3 ms/step bitwise (below e2e noise, not
+  adopted); kkt/merge64/solve16 already optimal → "~27 ms" retracted (`notes/33` §15 `eced184dd7`,
+  `notes/37` rev 5.20 `e84c321c9d`). **GDN-chunked "~−60 ms config ceiling" withdrawn** (`notes/37`
+  rev 5.21 `477f201187`); ~80 ms = kernel-redesign territory.
+- **Final canonical row = `tp8repack`**; `tp8final` (17.867/52.195/2004.677/462.017) is the preceding
+  full-matrix row; `iso-revert` (21.478/56.660/141.19/1665–1668/493.2) is the coherent control.
+- **Final parity vs llama.cpp**: pp4096 2092 vs 2190 = **0.955×** (~55 ms gap); pp512 1143 vs 857 = 1.33×;
+  pp131072 1924 vs 1728 = 1.11×; decode c1 55.7 vs 46.2 = 1.21× (32k 1.29×, 128k 1.42×). No remaining
+  config/tile lever in the measured set; only MoE two-phase (≤ +14 %, untested) and kernel redesign.
+- **Final HEAD**: `f34fbb6c215146d2b1b0c5788752c4729fea3b37` (37 rev 5.22 FINAL; doc-writer 99 `049f4ab821`
+  + roofline 37 rev 5.22; docs-only after build `d8c175c0f0`; fork == local).
+- B tried/closed: QSA multirow 1.02×; moerepack sweep done; profile trace re-taken coherent (c8 50.47 ms /
+  kernel block 26.24 ms / 270 GB/s); MTP re-measured coherent (c1 S1 74.93 t/s +33.6 %, S2 78.23 +43.5 %,
+  c2 +9.7 %, c3–c8 −47…−58 %; p2 collapse VOID = build#2 bug; gate RED D-only range artifact, lead-waived;
+  c1/c2-only serving mode, not adopted; KV 466,957).
