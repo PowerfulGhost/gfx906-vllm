@@ -2,14 +2,15 @@
 
 Owner: `hc-opt` (delegated by `lead`), levers **②** (HC fp16 → Q8) and **④** (HC kernel count)
 of [`37_roofline_ledger.md`](37_roofline_ledger.md) §7. Phase 1 = **CPU-only**; no GPU has been
-touched (`notes/34`: `reval2` owns the board until handover). Tree `gfx906-opt` @ `6803a22ae8`.
+touched (`notes/34`: `reval2` owns the board until handover). Tree `gfx906-opt` @ `62900f3797`
+(phase-1 analysis `6151937bd8`, patch `4a2a5b8f8b`).
 
 **Status.** Phase-1 deliverable (inventory 1a / mechanism 1b / kernel anatomy 1c / gain table 1d)
 complete, plus one new L0 result: **the checkpoint already stores every HC projection as Q8_0, and
 re-quantising the shipped fp16 weights recovers the checkpoint's exact int8 codes and fp16 block
 scales on 98.9 M sampled weights (0 mismatches, 0.0 max abs difference)** — so the Q8 lever has no
-weight-quality cost; see §7.1.
-Implementation + L1/e2e/quality are waiting for a **build window** (§9).
+weight-quality cost; see §7.1. The patch is committed behind four default-OFF flags and its two
+TUs compile; L1/e2e/quality are waiting for the shared **build burst** (§9).
 
 ---
 
