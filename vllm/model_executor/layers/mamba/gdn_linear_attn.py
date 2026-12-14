@@ -630,14 +630,14 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
     ):
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
-            # M=1 and M=5..8 take the grouped 4->1 launch (contiguous outputs);
-            # M=2..4 keeps the separate calls because the grouped op returns
-            # row-major views there and the packed decode op needs contiguous
-            # per-projection inputs.
+            # M=1 takes the grouped 4->1 launch (verified bit-identical to the
+            # separate launches). M=2..8 use the separate calls: the rows>4
+            # grouped path is disabled until its output layout is re-verified
+            # end-to-end against batch-8 numerics (see note 46).
             grouped = None
             if (
                 self.use_grouped_gdn_mmvq
-                and (num_tokens == 1 or num_tokens > 4)
+                and num_tokens == 1
                 and not torch.compiler.is_compiling()
             ):
                 from vllm.model_executor.layers.quantization.gguf import (

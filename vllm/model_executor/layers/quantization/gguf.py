@@ -1887,22 +1887,6 @@ def try_grouped_gguf_linear_mmvq(
             out = fused_mul_mat_gguf_sharded_mmvq_q8(
                 quant_x, qweights, qweight_types, x.shape[1], x.dtype
             )
-    if (
-        use_same_type_kernel
-        and 4 < x.shape[0] <= 8
-        and int(qweight_types[0]) == int(WeightType.Q8_0)
-    ):
-        # The grouped Q8_0 multivec kernel writes contiguous matrix-major
-        # segments [m0: vecs*n0][m1: vecs*n1]..., so each output is a
-        # strided-free (vecs, n_i) tensor; a row-major split would copy.
-        vecs = x.shape[0]
-        flat = out.reshape(-1)
-        parts = []
-        off = 0
-        for size in split_sizes:
-            parts.append(flat[off : off + vecs * size].view(vecs, size))
-            off += vecs * size
-        return parts
     return list(torch.split(out, split_sizes, dim=-1))
 
 
