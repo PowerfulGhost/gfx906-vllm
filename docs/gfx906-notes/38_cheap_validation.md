@@ -499,3 +499,52 @@ addendum). For the probe/gate defaults this means:
 * **`--check` bands pinned to `tp8final` still pass on the round-4 rows:** `tp8moe`: c1 17.915 (17.867 ±10 %), c8 51.633 (band 51.0–53.5), agg 154.94 (149.5–156.9), prefill_4096 2137.908 (2004.677 ±10 % → ≤2205.1), TTFT@512 438.727 (462.017 ±10 % → 415.8–508.2). `tp8hc`: c1 17.890, c8 52.476, agg 152.451, prefill 2118.711, TTFT@512 445.603 — all inside the same bands. No band changes needed (`--check` remains a regression gate against `tp8final`; the prefill/TTFT improvements are intended).
 * **KV stays the recorded cost, not silent:** `tp8hc` and `tp8moe` report KV **536,707** (2.05× at 262,144) and `Model loading 20.95 GiB/rank`; `tp8repack` 539,812 (2.06×); `tp8final` 589,491 (2.25×) / 20.31 GiB/rank. A row with `kv_tokens` ≈ 537–540k and `env_delta` containing `VLLM_GFX906_Q8_REPACK_MMQ=1` is the repack-family config, not a KV regression bug.
 * **`.so` changed for round 4:** `66b8fb133cef…` rebuilt from `a1b7c9e9da` on `8ff8970557` (csrc diff vs `d8c175c0f0` = `moe.cuh` only; `_rocm_C ff928eb5…` rehash); `git diff a1b7c9e9da..HEAD -- csrc vllm tests` empty. `tp8hc` was measured on the older `ff25938d` — the `tp8moe` vs `tp8hc` delta mixes the flag with rebuild codegen drift (c8 51.63 vs 52.48 is rebuild noise; see `notes/29` §Q round-4 addendum, `notes/33` §16).
+
+---
+
+## 13. retro-2 后新增的两条规则（2026-12-15 06:58，立即生效）
+
+### 13.1 L1 的 "current" 臂必须是引擎自己的 op —— 不能用拷贝/独立版内核
+
+**教训（round-4 MoE two-phase，代价：验收线定错 + 一次 waiver）**：MoE 两阶段 probe 的
+"current" 臂是一份拷贝的 `moe_q8_0` kernel，在 probe 里跑 w1 **8.57–8.75 ms/layer**；引擎
+二进制里同一个 kernel 实际只跑 **7.59 ms**（拷贝版慢 ~13%）。于是 L1 报 w1 −19.4% / w2
+−4.5%、投影 **−76 ms**（band −60…−80），而引擎内真实值是 **w1 −6.7% / w2 −2.0% / chain
+−4.75% = −28.4 ms/48L**（`notes/33` §16.1 的 in-engine op A/B）。预注册验收线
+`prefill_4096 ≥ 2140 或 S2 ≤ 1905` 是从 −76 ms 投影推出来的；实测 2137.91 / 1914.15 **差
+之毫厘未达标**，一个真实的 +0.9% 提升差点被自己的 gate 拒掉（06:35 由 lead 说明理由后
+豁免采纳）。
+
+**规则**：
+1. L1 的 "current" 臂**必须**是引擎二进制自己的 op（`torch.ops._C...` 或引擎实际调用的那个
+   module / 同一 `.so` 内的 kernel），**不得**用拷贝的 kernel、独立编译的 hipcc 版、或
+   "等价" 重写作为基线。拷贝版与引擎版在编译器 flag / occupancy / 寄存器分配上可能差
+   ~10-15%，足以把 delta 放大 2-3 倍。
+2. 若因故只能用拷贝版，只能报"相对方向"，**不得**用它的绝对值去推 e2e 投影或验收线。
+3. L1 的"two-phase/second arm"如果与引擎共用同一 `.so` 的 op，可直接 `env=0/1` 在同一
+   二进制里 A/B（`notes/33` §16.1 的 `prefill_tile_probe` 做法），这是首选形态。
+
+### 13.2 验收阈值必须按 cell 噪声标定，不能按 L1 投影标定
+
+**教训**：attach `prefill_4096` 的 boot-to-boot 噪声 ±10–15 ms（±0.5%）；c8 ±0.2–0.3 ms；
+S2 TTFT@4096 ±2 ms。round-4 的 MoE gate（2140）落在 attach cell 的噪声带内，导致"差 2.1
+t/s"无法在统计上区分；HC gate（2110 / 1935）则恰好满足。MTP 的 D 带 `[3,64]` 是非 MTP
+标定的（健康 MTP boot 的 late 69s 被误判 RED）。
+
+**规则**：
+1. 预注册（boot 前写进 message）的接受阈值 **≥ 3× 该 cell 的实测噪声**；噪声取同配置
+   相邻 boot 的实测差（可用 `--check` 窗口 / 历史行）。
+2. 阈值**不得**由 L1 投影推导；若必须给一个数，用 **op-level 实测 delta** 封顶
+   （`notes/33` §16.1 的 −28.4 ms/48L），再按 e2e 转移率 50–60% 打折。
+3. 若实测离 gate 差 **< 1× 噪声**：处置规则必须在 boot 前写清楚（默认 = 不采纳；例外 =
+   先看跨 cell 一致性 + op-level 确认，且由 lead 书面豁免并记录理由）。waiver 是记录的
+   例外，不是习惯。
+4. 每轮 gate 的"miss/waive"必须同时写进 `notes/99` §19.2 的 corrections 表。
+
+### 13.3 补充（retro-2 审阅后，2026-12-15 07:00）
+
+（retro-2 的审计修正了 13.1–13.2 的若干数字与措辞；以下为补充/收紧项。）
+1. **只改 prefill 的 lever**：预注册 "c1/c8 零假设 + 噪声带"（同 boot 重复：c1 ±0.05 ms、c8 ±0.2 ms、prefill_4096 ±0.3%、S2 ±3 ms、P1 ±80 ms）；带外才允许称变化。`tp8moe` 的 c8 51.63 vs 52.48 是 rebuild 噪声，不得写成 lever 效果。
+2. **waiver 必须在测量前写明条件**（"门基于 X；若 in-engine op A/B 显示 Y 则按 Z 改判"），不得结果出来后补；同 binary 的 in-engine op A/B 可以替代 L1 投影，但不能替代 flag-OFF e2e 对照（`notes/34` 补丁 3）。
+3. **`--check` pin 每轮随 canonical row 重钉，prefill 窗口收紧到 ±2–3%**：当前 pin 仍在 `tp8final` ±10%，而 repack+HC+MoE 合计 +6.6%（+134 t/s）仍会通过 `--check` —— 等于没检出；round-4 收尾时应重钉 `tp8moe`（prefill 2137.9 ±2.5%）并把下限抬到 99 的 canonical 行（`tp8final` 仅作历史控制）。
+4. **gate-first 是字面的**：boot 内任何 timing cell（含 S2/P1）之前必须先跑 batch-8 gate；只在 attach 跑 gate 而 S2/P1 在 gate 之前（`tp8hc`：S2 06:06:08 → P1 06:06:29–06:08:44 → gate 06:08:55）**不算** gate-first，该 boot 的 S2/P1 只能标 `gate=GREEN(post)`。round-4 的 `tp8hc` 正是此情形（值本身与预期一致，保留但标注）；`tp8moe` 是干净顺序（gate 06:22:46 → attach 06:23:45 → S2/P1）。
