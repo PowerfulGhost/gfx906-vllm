@@ -88,7 +88,7 @@ ledger's open items:
   useful (25.8 all-pairs) = 0.78 TF useful / 1.08 TF padded/GPU = 3–4 % of the 26.4 TF fp16
   roof — ~3–4× headroom, not ~30×**. The old `notes/33` §9.3 figure (0.52 TF / 1–2 %) dropped the
   PV dot and used the 8-rank upper bound; corrected in `notes/33` §9 (synced to the fork) and
-  here; full L1/disassembly in `notes/49_prefill_attn.md` (in progress).
+  here; full L1/disassembly in `notes/49_prefill_attn.md` (final `e49d5de655`).
 * **`Cijk` 36-call GEMM attributed** (`gdn-outproj`, `notes/47` draft): it is the **GDN
   `out_proj`**, kept on `x @ w.T` (37 GB/s) by a **stale shape allowlist** in `gguf.py:1155`
   (accepts TP2/unsharded `(2560,3072)/(2048,4096)`, misses TP8 `(2560,768)`). Fix = fp16
@@ -127,7 +127,8 @@ c8 = MMQ arm only (QSA/HC rules are prefill-gated by construction). §0.6/§7④
 77f688818c`, `.so b4fe2226cb37`, `env_sha 0f74af27`, dirty 0; prefill-attn 02:29).
 **QSA is confirmed inside the combined arm:** HC −124 (A/B) + QSA −141…−149 (L1) + FLA −125
 (A/B) = −390…−398; measured **−427 ms = 29–37 ms better than additive → no masking**, so QSA's
-−141…−149 ms share stands. **QSA-alone e2e was not separately booted** — quote "L1 −141…−149 ms;
+−141…−149 ms share stands. (Rev 5.8: the 29–37 ms excess is HC/FLA/QSA conservatism/interaction,
+**not MMQ** — the MMQ arm measured no-gain for prefill, `notes/35` §10.) **QSA-alone e2e was not separately booted** — quote "L1 −141…−149 ms;
 combined-boot prefill −427 ms with additive attribution". **Decode caveat (not QSA):** the
 combined arm shows c1 **23.213 (+1.78)**, c8 55.847 (+0.27), TTFT@512 528.9 (+36.3); the QSA
 flag is inert for `base_programs ≤ 512` (c1/c8 rows ≤ 8; T=512 = exactly 512), so the
@@ -149,7 +150,20 @@ AR line trace-based (6.07 / 7.23 / 11.51 ms; floor 3.53 / 4.63 / 7.57 ms)**; the
 ceilings (transport 2.2 / 5.3 ms; optimistic 3.1 / 6.5–7.7 ms) remain **potential only**.
 `notes/45` final `d01ec75b65` (§8 rewritten with retry #2, §9 updated).
 
-Evidence base:
+**Rev 5.8 — 2026-12-15 03:00 (`notes/49` final; attribution/basis closed).** `prefill-attn`:
+`notes/49_prefill_attn.md` is final — `9cad80af02` (code+test+note), docs-only `bb56248d27`
+(§5 dispatch check + §6.1 e2e), `e49d5de655` (wording). Two corrections folded:
+* **The 29–37 ms by which the measured −427 ms beats the additive sum (−390…−398) is NOT the MMQ
+  arm** — the MMQ arm measured **no-gain** for prefill (`notes/35` §10); the excess is
+  **HC/FLA/QSA conservatism/interaction**. The combined arm is **not adopted as the shipped
+  base**; base stays `kfusion-gdn`.
+* **Basis confirmed**: 12.1 % = **295.8 / 2444 ms** honest device time (same as this note);
+  e2e deltas on the **unprofiled TTFT control 2457.80 ms** (`kfusion-gdn`) → −427.16 ms =
+  **−17.38 %**; QSA share −141…−149 ms = **5.7–6.1 % of 2457.80** (5.8–6.1 % of 2444).
+* **Isolation**: no isolation boot as of 02:35; the `hc-mmq` row is unchanged and is the row
+  quoted; a future boot would only name the non-QSA c1/TTFT@512 culprit (QSA inert at ≤512
+  tokens) and would update `notes/49` §6.1 only if it changes the combined row. §1/§9/A.5 are
+  not held. `notes/49` references below updated from "(in progress)" to final `e49d5de655`.
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
   `notes/23` §6);
@@ -634,7 +648,7 @@ Corrections this table carries:
 * **QSA sparse attention is 12.1 % of prefill at 3–4 % of the fp16 roof → ~3–4× headroom**, not
   the ~30× the old `notes/33` §9.3 FLOP figure implied (it dropped the PV dot and used the
   8-rank upper bound; correct = 19.34 GFLOP/rank/layer useful, 25.8 all-pairs, 232/310
-  GFLOP/rank/prefill; full L1/disassembly in `notes/49_prefill_attn.md`, in progress).
+  GFLOP/rank/prefill; full L1/disassembly in `notes/49_prefill_attn.md`, final `e49d5de655`).
 * **HC fp16 GEMMs are 20.4 % of prefill**, not the L1-probe 13.7 %: the engine's
   `F.linear(xn, W[336,10240])` runs down+inject at **3.66 ms/mix vs 2.12 ms/mix in the L1 probe**
   (13.3 TF, 50 % of roof) — a call-form/layout gap with a **−147 ms P4/L1 ceiling**; **moerepack's
@@ -655,8 +669,10 @@ Corrections this table carries:
    bit-identical to base, env 1 = 11.962 ms/layer; **the flag is inert for `base_programs ≤ 512`**
    (prefill ≥513 only). Attribution: HC −124 (A/B) + QSA −141…−149 (L1) + FLA −125 (A/B) =
    −390…−398 vs **measured −427 ms → 29–37 ms better, no masking**; QSA's share = **−141…−149 ms
-   = 5.8–6.1 %**. Remaining headroom (up to ~100–190 ms) is the **multi-row masked kernel**
-   (`notes/49` §7), a closed lead, not launch config.
+   = 5.7–6.1 % of the 2457.80 ms control (5.8–6.1 % of the 2444 ms honest time)**. The
+   29–37 ms excess is **HC/FLA/QSA conservatism/interaction, not MMQ** (the MMQ arm measured
+   no-gain for prefill, `notes/35` §10). Remaining headroom (up to ~100–190 ms) is the
+   **multi-row masked kernel** (`notes/49` §7), a closed lead, not launch config.
 3. **GDN chunked** — 213 ms at ~0.4 TF; up to **−190 ms (−7.7 %)**.
 4. **MoE bandwidth recovery** — 45–48 % of roof → **≤ +14 % (+~350 ms ceiling)**, not attempted;
    the committed wide-token tile is a measured negative (1.11–1.43× slower).
@@ -666,7 +682,8 @@ Corrections this table carries:
    skew, not transport.
 **Combined prefill boot — MEASURED (`hc-mmq`; two-flag base + `VLLM_GFX906_QSA_PREFILL_NARROW=1`
 + `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + FLA chunk_h + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`; sha
-`77f688818c`, `.so b4fe2226cb37`, `env_sha 0f74af27`, dirty 0):**
+`77f688818c`, `.so b4fe2226cb37`, `env_sha 0f74af27`, dirty 0; **MMQ arm measured no-gain,
+`notes/35` §10**):**
 
 | row | c1 ms | c8 ms | agg t/s | prefill_4096 t/s | TTFT@4096 ms | TTFT@512 ms |
 |---|---:|---:|---:|---:|---:|---:|
@@ -676,7 +693,8 @@ Corrections this table carries:
 
 * **QSA confirmed in the combined arm at −427 ms.** Additive: HC −124 (A/B) + QSA −141…−149
   (L1) + FLA −125 (A/B) = −390…−398; measured −427 = **29–37 ms better → no masking**, so QSA's
-  −141…−149 ms share is consistent and kept.
+  −141…−149 ms share is consistent and kept. (The 29–37 ms excess is HC/FLA/QSA
+  conservatism/interaction, **not MMQ** — MMQ measured no-gain for prefill, `notes/35` §10.)
 * **QSA-alone e2e is not separately measured** (folded into the combined boot by QM/lead):
   quote "L1 −141…−149 ms; combined-boot prefill −427 ms with additive attribution; QSA-alone
   e2e not separately measured". By construction the QSA flag only changes `base_programs > 512`
@@ -684,8 +702,11 @@ Corrections this table carries:
 * **Decode caveat, not QSA:** c1 **+1.78 ms**, TTFT@512 **+36.3 ms**, c8 +0.27 in the combined
   arm. The QSA flag is inert for `base_programs ≤ 512` (c1/c8 rows ≤ 8; T=512 = exactly 512), so
   these come from the other combined flags (HC prefill layout / FLA chunk_h / MMQ arm / E grid)
-  and are **attributed by exclusion to non-QSA flags, isolation pending**; expected QSA-alone
-  c1/c8/TTFT@512 = control. **The shipped base stays `kfusion-gdn`** (21.433 / 55.580 / 143.94).
+  and are **attributed by exclusion to non-QSA flags**; **no isolation boot as of 02:35** — the
+  `hc-mmq` row is unchanged and is the row quoted; a future boot would only name the non-QSA
+  culprit and update `notes/49` §6.1 if it changes the combined row. Expected QSA-alone
+  c1/c8/TTFT@512 = control. **The combined arm is not adopted; the shipped base stays
+  `kfusion-gdn`** (21.433 / 55.580 / 143.94).
 * **Against the measured 2030.6 ms anchor** (parity with llama.cpp's 2190 t/s = 1870 ms ⇒
   −160 ms still needed): dense repack (−88 measured) alone → 1943 ms → **2108 t/s (0.96×)**;
   repack + ~38 % of the GDN-chunked ceiling (−72) → **≈ 1870 ms ≈ parity**; GDN chunked alone at
@@ -778,7 +799,7 @@ Removing that stale-allowlist GEMM plus halving `norm_elem` would approach **~�
 | dense weight-sharing is exhausted | **high** — `wide-gemv` L1 on the real shard mix: 9.38 → 5.07 ms (MULTIVEC), best wide 4.78, fork 4.60; e2e ≤0.5 ms after masking (`notes/43` §9) | a fused *grouped* GEMV could beat the read-once single-shape floor by raising waves (that is lever ②, not ①) | grouped-GEMV L1 then one e2e boot |
 | HC Q8 lever is closed (below gate, default-OFF) | **high** — `hc-opt` measured down 1.98×, up geometry-bound, chain −0.10 ms M=4 / −1.91 ms c8; below the 1.5/2 ms gates (`notes/42` §0/§10.5) | a fix path (split down/up + 8-row template, one more build) could reach −2.5…−4.5 ms; not attempted | `notes/42` §10.5 build + e2e |
 | prefill ledger (P4 trace, 4096 tok) | **high** — P4 family table (`notes/33` §9): expert 630 (25.8 %), rocBLAS fp16 610 (25.0 %, incl. HC down+inject 354.7 vs 203 L1), QSA 313 (12.8 %), Q8 dense 313 (12.8 %), all-reduce 222 honest (9.1 %), GDN chunked 213 (8.7 %), HC elementwise 94, fills 19 (0.8 %); total 2444 ms honest device time (control 2452.8) | QSA FLOPs: the old notes/33 §9.3 figure (0.52 TF / 1–2 %) was wrong — corrected to 0.78/1.08 TF = 3–4 % (19.34 GFLOP/rank/layer useful); HC 13.7 % was the L1 probe, the engine spends 20.4 %; residual shares are skew-corrected estimates | `notes/49_prefill_attn.md`; notes/33 §9/§10; P4 trace |
-| prefill e2e — combined `hc-mmq` row | **measured** — prefill_4096 **2017.10 t/s**, TTFT@4096 **2030.64 ms** vs control 1666.53 / 2457.80 → **+21.0 %, −427.16 ms**; c1 23.213 (+1.78), c8 55.847 (+0.27), TTFT@512 528.90 (+36.3); sha `77f688818c`, `.so b4fe2226cb37`, `env_sha 0f74af27`, dirty 0 | QSA share is **additive-attributed** (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B = −390…−398; measured −427 = 29–37 better → no masking); **QSA-alone e2e not separately booted**; decode regression attributed **by exclusion** to non-QSA flags (QSA flag inert at ≤512 tokens), isolation pending; combined arm not adopted as base | `prefill-attn` 02:29; `notes/49` §6; `notes/33`; isolation boot pending |
+| prefill e2e — combined `hc-mmq` row | **measured** — prefill_4096 **2017.10 t/s**, TTFT@4096 **2030.64 ms** vs control 1666.53 / 2457.80 → **+21.0 %, −427.16 ms**; c1 23.213 (+1.78), c8 55.847 (+0.27), TTFT@512 528.90 (+36.3); sha `77f688818c`, `.so b4fe2226cb37`, `env_sha 0f74af27`, dirty 0 | QSA share is **additive-attributed** (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B = −390…−398; measured −427 = 29–37 better → no masking; the excess is HC/FLA/QSA conservatism/interaction, **not MMQ** — MMQ no-gain, `notes/35` §10); **QSA-alone e2e not separately booted**; decode regression attributed **by exclusion** to non-QSA flags (QSA flag inert at ≤512 tokens); **no isolation boot as of 02:35** (row unchanged, not blocking); combined arm **not adopted** — base stays `kfusion-gdn`; `notes/49` final `e49d5de655` | `prefill-attn` 02:29/03:00; `notes/49` §6.1; `notes/33` |
 | dense repack is available, +3.57 %, default-OFF | **high** — arm measured (`notes/29` §5.2); flag absent from canonical env (`bench/quick_probe.py`, scoreboard env_sha) | a newer build could have changed the kernel; re-check `VLLM_GFX906_Q8_REPACK_MMQ` default | one `quick_probe` boot with the flag |
 | MoE bandwidth recovery ≤ +14 % prefill | **medium** — 601 ms at 45–48 % of roof; the wide tile was negative, a two-phase load is untested | the PR #21698 pattern may not transfer to the MoE kernel | L1 probe of `load_tiles_q8_0` on `w1`/`w2` |
 | collective line = **trace 6.07 / 7.23 / 11.51 ms**; **99 nodes = 98 ARs + 1 AG** (96 layer ARs + embedding AR idx 0 + PLE AR `model.layers.1.ple` + logits AG idx 98); steady idx 31–97 = 46.2/56.8/97.2 µs, early 1–30 = 75.0/90.9/125.2 µs, idx 0 = 13.3/17.6/13.5 ms raw; 96-chain L1 3.53/4.63/7.57 = transfer floor, skew 2.54/2.60/3.94 | **high** (census fixed by `profile-decode` 01:23 + `ar-fuse` `notes/45` `007aec0b48`); **medium** on the skew split (depends on the `skew` estimator; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step) | the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends; the skew/transport boundary is a modelling choice | push-8: built default-OFF, **e2e not viable as-is** (flag slows host load ~6× even warm, mechanism open), no row → **AR line stays trace-based** (`notes/45` `d01ec75b65`); the last-node census is settled (rev 5.2) |
@@ -1032,7 +1053,7 @@ replay, rank 0 (`bench/gdn_outproj_l1.py`):
 | `hc-mmq` combined row (attach 18:28:18 + 18:26:23; sha `77f688818c`, `.so b4fe2226cb37`, `env_sha 0f74af27`, dirty 0) | c1 **23.213**, c8 **55.847**, agg **143.25**, prefill_4096 **2017.10 t/s**, TTFT@4096 **2030.64 ms**, TTFT@512 **528.90** | `prefill-attn` 02:29 |
 | control `kfusion-gdn` | 21.433 / 55.580 / 143.94 / 1666.53 / 2457.80 / 492.57 | scoreboard |
 | Δ | c1 **+1.78**, c8 +0.27, agg −0.69, prefill **+350.6 t/s (+21.0 %)**, TTFT@4096 **−427.16 ms (−17.38 %)**, TTFT@512 +36.3 | same |
-| additive check | HC −124 (A/B) + QSA −141…−149 (L1) + FLA −125 (A/B) = −390…−398; measured −427 → **29–37 ms better → no masking**; QSA share −141…−149 ms = 5.8–6.1 %; **QSA-alone e2e not separately booted** | same |
+| additive check | HC −124 (A/B) + QSA −141…−149 (L1) + FLA −125 (A/B) = −390…−398; measured −427 → **29–37 ms better → no masking**; QSA share −141…−149 ms = 5.7–6.1 % of 2457.80 (5.8–6.1 % of 2444); **QSA-alone e2e not separately booted**; excess is HC/FLA/QSA conservatism/interaction, **not MMQ** (MMQ no-gain, `notes/35` §10) | same; `notes/49` `e49d5de655` |
 | QSA flag boundary | `base_programs > 512` only (prefill ≥513 fp16 gs 3/6); real-entry dispatch: env 0 = 23.905 ms/layer bit-identical to base, env 1 = 11.962 ms/layer; inert at c1/c8 (≤8 rows) and T=512 | same; `notes/49` |
 | decode caveat | combined-arm c1 +1.78 / TTFT@512 +36.3 / c8 +0.27 attributed **by exclusion** to non-QSA flags (HC prefill layout / FLA chunk_h / MMQ arm / E grid); isolation pending; expected QSA-alone c1/c8/TTFT@512 = control; **shipped base stays `kfusion-gdn`** | same |
 | path to llama.cpp parity | 4096/2190 = 1870 ms ⇒ −160 ms from the 2030.6 ms anchor: repack (−88 measured) + ~38 % of GDN-chunked ceiling (−72) → parity; GDN alone at ~84 % of its −190 ms ceiling → parity; both ceilings → **1753 ms → 2337 t/s (1.07×)** | this note §7④ |
@@ -1044,3 +1065,13 @@ replay, rank 0 (`bench/gdn_outproj_l1.py`):
 | push-8 retry #2 | warm cache verified (`Cached` 196–197 GB); custom path engaged at init 02:17:02–03; **first weight-load phase 178–185 s vs 30–31 s** in three flag-OFF warm boots (`kfusion-gdn`, `pdprof`, `hc-mmq`); full load 54–78 s; 0/8 `Model loading took` at the 5-min cut | `ar-fuse` 02:55; `notes/45` `d01ec75b65` §8 |
 | verdict | **e2e not viable as-is; AR stays default-OFF**; the flag itself slows host load ~6× even warm (mechanism unidentified); "cold cache, not the flag" retracted; L1 timing invalid; operator correctness order-exact / 8-rank-identical / ≤1 ULP; commit `87b5262313` | same |
 | ledger consequence | **no A/B row → §7③/§8/A.5 keep the AR line trace-based** (6.07 / 7.23 / 11.51 ms; floor 3.53 / 4.63 / 7.57 ms; skew 2.54 / 2.60 / 3.94); potential ceilings (transport 2.2 / 5.3 ms; optimistic 3.1 / 6.5–7.7 ms) remain potential only; c8 427 / 386 / 350–360 and c1 103 unchanged | this note §7③/§8 |
+
+#### Rev 5.8 (2026-12-15 03:00) — `notes/49` final; attribution, basis and isolation closed
+
+| item | value | source |
+|---|---|---|
+| note 49 final | `9cad80af02` (code+test+note), docs-only `bb56248d27` (§5 dispatch check + §6.1 e2e), `e49d5de655` (wording); workspace == docs; tree clean; `git diff a154805d8d..HEAD -- csrc` empty | `prefill-attn` 03:00 |
+| attribution correction | the **29–37 ms** by which measured −427 beats the additive −390…−398 is **HC/FLA/QSA conservatism/interaction, not MMQ** — the MMQ arm measured **no-gain** for prefill (`notes/35` §10). Additive check itself unchanged (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B; no masking) | same |
+| basis | 12.1 % = **295.8 / 2444 ms** honest device time; e2e deltas on the **unprofiled TTFT control 2457.80 ms**: −427.16 ms = **−17.38 %**; QSA −141…−149 ms = **5.7–6.1 % of 2457.80** (5.8–6.1 % of 2444) | same; `notes/35` §9 |
+| isolation | **no isolation boot as of 02:35** (board moved to `gdn-outproj-boot` at 02:31:22); `hc-mmq` row unchanged and is the row quoted; a future boot only names the non-QSA c1/TTFT@512 culprit and updates `notes/49` §6.1 only if it changes the combined row; §1/§9/A.5 not held | same |
+| base | combined arm **not adopted**; shipped base stays `kfusion-gdn` (21.433 / 55.580 / 143.94) | `notes/49` `e49d5de655` |

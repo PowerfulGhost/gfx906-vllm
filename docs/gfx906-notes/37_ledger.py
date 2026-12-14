@@ -198,7 +198,8 @@ print("  QSA launch-config L1: 11.92 ms/layer @1.62 TF/557 GB/s vs 23.9 base = 1
 print("    1.99x launch-config ceiling; ~1.99x achieved on the kernel (L1)")
 print("    QSA-alone e2e not separately booted; combined-boot prefill -427 ms, additive attribution")
 print("    QSA share -141..-149 ms = 5.8-6.1 % (HC -124 A/B + QSA -141..-149 + FLA -125 = -390..-398;")
-print("    measured -427 = 29-37 ms better -> no masking)")
+print("    measured -427 = 29-37 ms better -> no masking; excess = HC/FLA/QSA conservatism/interaction,")
+print("    NOT MMQ (MMQ arm measured no-gain, notes/35 §10)")
 print("  HC call-form: P4/L1 ceiling -147 ms; moerepack A/B measured -124 ms")
 # measured hc-mmq combined row (prefill-attn 02:29; sha 77f688818c, env_sha 0f74af27)
 ctrl = {'c1': 21.433, 'c8': 55.580, 'agg': 143.94, 'prefill': 1666.53, 'ttft4096': 2457.80, 'ttft512': 492.57}
@@ -208,7 +209,8 @@ print(f"    prefill_4096 {comb['prefill']:.1f} t/s (+{comb['prefill']-ctrl['pref
       f"+{100*(comb['prefill']/ctrl['prefill']-1):.1f} %), TTFT@4096 {comb['ttft4096']:.1f} ms "
       f"(-{ctrl['ttft4096']-comb['ttft4096']:.1f} ms), TTFT@512 {comb['ttft512']:.1f} (+{comb['ttft512']-ctrl['ttft512']:.1f})")
 print("    decode caveat NOT QSA: QSA flag inert for base_programs <= 512; regression attributed by")
-print("    exclusion to non-QSA flags (HC layout / FLA chunk_h / MMQ arm / E grid); isolation pending")
+print("    exclusion to non-QSA flags (HC layout / FLA chunk_h / MMQ arm / E grid); no isolation boot")
+print("    as of 02:35; combined arm not adopted; base stays kfusion-gdn")
 anchor = comb['ttft4096']; parity = 4096 / 2190 * 1e3
 print(f"  parity with llama.cpp 2190 t/s = {parity:.0f} ms -> need -{anchor-parity:.0f} ms from the anchor: "
       f"repack -88 + ~38 % GDN, or ~84 % GDN alone")
