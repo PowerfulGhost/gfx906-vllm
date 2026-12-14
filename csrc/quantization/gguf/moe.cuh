@@ -1,3 +1,5 @@
+#include <cstdlib>
+
 #include "moe_common.cuh"
 
 #if defined(USE_ROCM)
@@ -276,6 +278,185 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q8_0, 2)
       exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
 }
 
+
+// ---------------------------------------------------------------------------
+// gfx906 MoE Q8_0 two-phase loader (VLLM_GFX906_MOE_TWO_PHASE=1, default OFF).
+//
+// The legacy moe_q8_0 loader (load_tiles_q8_0) streams VRAM -> LDS inside the
+// K loop, so the global weight loads and the dp4a compute are serialized.
+// This variant stages the next 128-K chunk in registers (VRAM -> regs) before
+// the current chunk's dot loop and writes the registers into the same LDS
+// tile at the top of the next iteration -- the software-pipelined pattern of
+// the repacked dense MMQ (mmq_mi50.cuh).  Tile, LDS layout and per-output
+// accumulation order are identical, so the output is BITWISE IDENTICAL to
+// moe_q8_0.
+//
+// L1 (MI50, T=4096 topk=10, w1 [512,192,2560] / w2 [512,2560,96] Q8_0):
+//   w1 8.57-8.75 -> 6.90-7.05 ms/layer (-19.4..-21.0 %), w2 3.685 -> 3.52 ms
+//   (-4.5 %), pair -15 %; loader-only is 50/54 % of the current kernel;
+//   outputs bitwise identical (0/7.86M and 0/104.86M), vs dequant ref 4.8e-4
+//   max rel.  notes/33 s16.  w2 has one K chunk (K=96) so only the register
+//   staging applies there.
+#define MOE_TP_ROWS_PER_THREAD (MOE_Y_Q8_0 / NWARPS_Q8_0)
+#define MOE_TP_SCALES_PER_THREAD (MOE_Y_Q8_0 / (NWARPS_Q8_0 * QI8_0))
+
+template <typename scalar_t, bool need_check>
+static __global__ void
+#if defined(USE_ROCM)
+__launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q8_0, 2)
+#endif
+    moe_q8_0_twophase(const void* __restrict__ vx, const void* __restrict__ vy,
+                      scalar_t* __restrict__ dst,
+                      const int* __restrict__ sorted_token_ids,
+                      const int* __restrict__ expert_ids,
+                      const int* __restrict__ num_tokens_post_padded,
+                      const int exp_stride, const int ncols_x,
+                      const int nrows_x, const int ncols_y, const int nrows_y,
+                      const int nrows_dst, const int top_k) {
+  constexpr int mmq_x = MOE_X_Q8_0;
+  constexpr int mmq_y = MOE_Y_Q8_0;
+  constexpr int nwarps = NWARPS_Q8_0;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+
+  const int blocks_per_row_x = ncols_x / QK8_0;
+  const int blocks_per_col_y = nrows_y / QK8_1;
+  const int blocks_per_warp = WARP_SIZE_GGUF / QI8_0;
+
+  const int ncols_dst = ncols_y * top_k;
+  const auto row_dst_0 = blockIdx.x * mmq_y;
+  const int& row_x_0 = row_dst_0;
+  const auto col_dst_0 = blockIdx.y * mmq_x;
+  if (col_dst_0 >= num_tokens_post_padded[0]) return;
+  const int exp_idx = expert_ids[blockIdx.y];
+  if (exp_idx < 0) return;
+
+  int token_offs[mmq_x / nwarps];
+  for (int i = 0; i < mmq_x; i += nwarps) {
+    token_offs[i / nwarps] = sorted_token_ids[col_dst_0 + ty + i];
+  }
+
+  const block_q8_0* x = (const block_q8_0*)((char*)vx + exp_idx * exp_stride);
+  const block_q8_1* y = (const block_q8_1*)(vy);
+
+  int* tile_x_ql = nullptr;
+  half2* tile_x_dm = nullptr;
+  int* tile_x_qh = nullptr;
+  int* tile_x_sc = nullptr;
+  allocate_tiles_q8_0<mmq_y>(&tile_x_ql, &tile_x_dm, &tile_x_qh, &tile_x_sc);
+  float* x_dmf = (float*)tile_x_dm;
+
+  __shared__ int tile_y_qs[mmq_x * WARP_SIZE_GGUF];
+  __shared__ half2 tile_y_ds[mmq_x * WARP_SIZE_GGUF / QI8_1];
+  float* y_dsf = (float*)tile_y_ds;
+
+  float sum[mmq_y / WARP_SIZE_GGUF][mmq_x / nwarps] = {{0.0f}};
+
+  int r_ql[MOE_TP_ROWS_PER_THREAD];
+  float r_d[MOE_TP_SCALES_PER_THREAD];
+  int r_y = 0;
+  float r_yds = 0.0f;
+
+  const int i_max = nrows_x - row_x_0 - 1;
+  const int kbx = tx / QI8_0;
+  const int kqsx = tx % QI8_0;
+  const int blocks_per_tile_x_row = WARP_SIZE_GGUF / QI8_0;
+  const int kbxd = tx % blocks_per_tile_x_row;
+  const int col_y_eff = token_offs[0] / top_k;
+
+  auto load_chunk = [&](int ib0) {
+    const int blocks_left = blocks_per_row_x - ib0;
+    const block_q8_0* bx0 = x + row_x_0 * blocks_per_row_x + ib0;
+    if (kbx < blocks_left) {
+#pragma unroll
+      for (int r = 0; r < MOE_TP_ROWS_PER_THREAD; ++r) {
+        int i = r * nwarps + ty;
+        if (need_check) i = min(i, i_max);
+        r_ql[r] = get_int_from_int8((bx0 + i * blocks_per_row_x + kbx)->qs, kqsx);
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < MOE_TP_ROWS_PER_THREAD; ++r) r_ql[r] = 0;
+    }
+    if (kbxd < blocks_left) {
+#pragma unroll
+      for (int s = 0; s < MOE_TP_SCALES_PER_THREAD; ++s) {
+        int i = s * (nwarps * QI8_0) + ty * QI8_0 + tx / blocks_per_tile_x_row;
+        if (need_check) i = min(i, i_max);
+        r_d[s] = __half2float((bx0 + i * blocks_per_row_x + kbxd)->d);
+      }
+    } else {
+#pragma unroll
+      for (int s = 0; s < MOE_TP_SCALES_PER_THREAD; ++s) r_d[s] = 0.0f;
+    }
+    {
+      const int kb_ = tx / QI8_1;
+      const int block_x = ib0 * (QK8_0 / QK8_1) + kb_;
+      if (col_y_eff < ncols_y && block_x < blocks_per_col_y) {
+        const block_q8_1* by0 = &y[col_y_eff * blocks_per_col_y + block_x];
+        r_y = get_int_from_int8_aligned(by0->qs, tx % QI8_1);
+        if (tx % QI8_1 == 0) r_yds = __low2float(by0->ds);
+      } else {
+        r_y = 0;
+        r_yds = 0.0f;
+      }
+    }
+  };
+
+  auto store_chunk = [&](int ib0) {
+    (void)ib0;
+#pragma unroll
+    for (int r = 0; r < MOE_TP_ROWS_PER_THREAD; ++r) {
+      int i = r * nwarps + ty;
+      if (need_check) i = min(i, i_max);
+      tile_x_ql[i * (WARP_SIZE_GGUF + 1) + tx] = r_ql[r];
+    }
+#pragma unroll
+    for (int s = 0; s < MOE_TP_SCALES_PER_THREAD; ++s) {
+      int i = s * (nwarps * QI8_0) + ty * QI8_0 + tx / blocks_per_tile_x_row;
+      if (need_check) i = min(i, i_max);
+      x_dmf[i * (WARP_SIZE_GGUF / QI8_0) + i / QI8_0 + kbxd] = r_d[s];
+    }
+    tile_y_qs[ty * WARP_SIZE_GGUF + tx] = r_y;
+    if (tx % QI8_1 == 0) {
+      y_dsf[ty * (WARP_SIZE_GGUF / QI8_1) + tx / QI8_1] = r_yds;
+    }
+  };
+
+  load_chunk(0);
+  for (int ib0 = 0; ib0 < blocks_per_row_x; ib0 += blocks_per_warp) {
+    store_chunk(ib0);
+    __syncthreads();
+    if (ib0 + blocks_per_warp < blocks_per_row_x) {
+      load_chunk(ib0 + blocks_per_warp);
+    }
+    for (int k = 0; k < WARP_SIZE_GGUF; k += VDR_Q8_0_Q8_1_MMQ) {
+#pragma unroll
+      for (int j = 0; j < mmq_x; j += nwarps) {
+#pragma unroll
+        for (int i = 0; i < mmq_y; i += WARP_SIZE_GGUF) {
+          sum[i / WARP_SIZE_GGUF][j / nwarps] +=
+              vec_dot_q8_0_q8_1_mul_mat(tile_x_ql, tile_x_dm, tile_x_qh,
+                                        tile_x_sc, tile_y_qs, tile_y_ds,
+                                        tx + i, ty + j, k);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < mmq_x; j += nwarps) {
+    const int col_dst = token_offs[j / nwarps];
+    if (col_dst >= ncols_dst) return;
+#pragma unroll
+    for (int i = 0; i < mmq_y; i += WARP_SIZE_GGUF) {
+      const auto row_dst = row_dst_0 + tx + i;
+      if (row_dst >= nrows_dst) continue;
+      dst[col_dst * nrows_dst + row_dst] = sum[i / WARP_SIZE_GGUF][j / nwarps];
+    }
+  }
+}
+
 template <typename scalar_t>
 static void ggml_moe_q8_0_q8_1_cuda(
     const void* inp, const void* w, scalar_t* dst, const int* sorted_token_ids,
@@ -292,16 +473,32 @@ static void ggml_moe_q8_0_q8_1_cuda(
   const dim3 block_nums(block_num_x, block_num_y, 1);
   const dim3 block_dims(WARP_SIZE_GGUF, nwarps, 1);
 
+  static const bool two_phase = []() {
+    const char* e = std::getenv("VLLM_GFX906_MOE_TWO_PHASE");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
   if (nrows_x % mmq_y == 0) {
     constexpr bool need_check = false;
-    moe_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>(
-        w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
-        exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+    if (two_phase) {
+      moe_q8_0_twophase<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>(
+          w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
+          exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+    } else {
+      moe_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>(
+          w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
+          exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+    }
   } else {
     constexpr bool need_check = true;
-    moe_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>(
-        w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
-        exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+    if (two_phase) {
+      moe_q8_0_twophase<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>(
+          w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
+          exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+    } else {
+      moe_q8_0<scalar_t, need_check><<<block_nums, block_dims, 0, stream>>>(
+          w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
+          exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+    }
   }
 }
 
