@@ -508,6 +508,11 @@ addendum). For the probe/gate defaults this means:
 * **KV:** `tp8gdn` 539,812 (2.06×) — same repack-family band as `tp8repack` 539,812 / `tp8hc`/`tp8moe` 536,707 (±0.6 % boot spread), not a regression.
 * **Row count:** scoreboard 20 rows / 37 cols (`tp8gdn` row 20). Parity: attach 2160.07 / 2190 = 0.986×; S2 1895.6 ms = 1.003× the 1902 yardstick (0.987× on the 4096/2190 = 1870.3 ms basis); see `notes/33` §17.1–17.2.
 
+**Round-5 supplement (reval2, §12/§13 ownership; 2026-12-15 07:3x).** moerepack's block above covers the row/env/gate/KV/parity; the following are added here because lead's §12/§13 brief assigns them:
+* **`--check` pins were NOT moved** as of 07:3x — `bench/quick_probe.py` (mtime 04:24, unchanged since the repack pin) still uses `tp8final`-based windows: c1 ref 17.867 ±10 %, c8 band 51.0–53.5, agg 149.5–156.9, prefill ref 2004.677 ±10 %, TTFT ref 462.017 ±10 %. `tp8gdn` passes all (17.957 / 51.532 / 155.243 / 2160.066 / 438.257), and so do `tp8moe`/`tp8hc`/`tp8repack` — i.e. **the check still cannot detect prefill gains up to +10 % (+7.8 % already realized) and only catches a regression at −10 %**. **Open item for the tooling (quick-probe/QM/lead):** re-pin `--check` to the canonical `tp8gdn` row with the prefill window tightened to **±2–3 % (2160 ± 60)** per retro-2 §13.3-3, and move c1/c8/TTFT refs with the pin (e.g. c1 17.957 ±0.05 ms, c8 51.0–53.5, agg 149.5–156.9, TTFT 438.257 ±10 % or tighter). Recorded here so the pin move is not lost.
+* **c8 51.532 vs 51.633 = noise**, not a lever effect (the GDN overrides touch prefill only; c1 17.957 vs 17.915 flat); TTFT@512 flat (438.26 vs 438.73). L1 paired A/B: `rec32` −8.27 ms/36L + `o64` −3.66 = **−12.06 ms/36L** combined, bitwise identical, additive; e2e transfer ≈ 100–160 % of the op delta (uncertain; do not claim >100 % as fact). Acceptance honesty (retro-3 §13.5): prefill margin +10.1 t/s = 0.6–0.9× attach noise → **S2/P1 are the acceptance arms**; see `notes/29` §Q round-5 addendum.
+* **§13.4/§13.5** (retro-3 rules, verbatim) are appended below §13.3; `notes/40_retro_3` §5 is the source.
+
 ---
 
 ## 13. retro-2 后新增的两条规则（2026-12-15 06:58，立即生效）
@@ -556,3 +561,45 @@ t/s"无法在统计上区分；HC gate（2110 / 1935）则恰好满足。MTP 的
 2. **waiver 必须在测量前写明条件**（"门基于 X；若 in-engine op A/B 显示 Y 则按 Z 改判"），不得结果出来后补；同 binary 的 in-engine op A/B 可以替代 L1 投影，但不能替代 flag-OFF e2e 对照（`notes/34` 补丁 3）。
 3. **`--check` pin 每轮随 canonical row 重钉，prefill 窗口收紧到 ±2–3%**：当前 pin 仍在 `tp8final` ±10%，而 repack+HC+MoE 合计 +6.6%（+134 t/s）仍会通过 `--check` —— 等于没检出；round-4 收尾时应重钉 `tp8moe`（prefill 2137.9 ±2.5%）并把下限抬到 99 的 canonical 行（`tp8final` 仅作历史控制）。
 4. **gate-first 是字面的**：boot 内任何 timing cell（含 S2/P1）之前必须先跑 batch-8 gate；只在 attach 跑 gate 而 S2/P1 在 gate 之前（`tp8hc`：S2 06:06:08 → P1 06:06:29–06:08:44 → gate 06:08:55）**不算** gate-first，该 boot 的 S2/P1 只能标 `gate=GREEN(post)`。round-4 的 `tp8hc` 正是此情形（值本身与预期一致，保留但标注）；`tp8moe` 是干净顺序（gate 06:22:46 → attach 06:23:45 → S2/P1）。
+
+### 13.4 L1 sweep 必须交替配对 A/B；单遍扫描的 delta 在 baseline 漂移 > 5% 时作废（2026-12-15 07:25，retro-3）
+
+**教训（round-5 GDN chunked；代价：2 个单遍 run 作废 ≈ 4 min GPU，幸在同一 lease 内发现）**：单遍 sweep 的 baseline 会漂：
+`validate.csv` 冷机 baseline **1.924 ms/layer**（稳态 1.63–1.69），`rec_64x64_w4s2` 的 delta 被算成 −0.2584 ms（−12.4 ms/×48），
+配对真值 **−0.1018 ms（−3.66 ms/×36）**，夸大 2.5×；`full.csv` baseline 1.666 → 1.877 ms/layer（**+12.7 %** / ~1.5 min），
+晚段 `o_64x64_w4s2` 被抬到 −0.1285（真值 −0.1018）、`chunk_h` 臂整体虚高。只有配对 A/B 可信。
+
+**规则**：
+1. L1 量化（config/tile/op 级）必须用**交替配对 A/B**：同一进程内 `(base, candidate)` 逐轮交替 ≥8 轮 × 每轮 ≥3 rep；
+   报 **per-round delta 的中位数 + round-CV**，同时报 base/cand 的 ms 与 CV；`rounds`/`reps` 写进 run log 与 CSV。
+   round-CV > 5% 的 arm 不进结论（`rec32s3` CV 31% 弃；`rec32+o64` CV 1.0% 用）。
+2. 单遍 sweep 只能粗筛方向（缩到 1–3 个候选），**不得**作为 L1 记录、不得用于 ×36 外推或 e2e 投影/验收线；
+   单遍 run 内若 baseline 首尾差 > 5%，该 run 的 delta 全部作废（标 `VOID: baseline drift`，如 `validate.csv`/
+   `full.csv`），重跑配对 A/B。
+3. 外推单位写死 arch 层数：GDN **36**（12 块×3）、MoE **48**；CSV 列名显式 `delta_36`/`delta_48`，禁止复制他轮约定
+   或写裸 `per-prefill`。round-5 的 `full.csv`/`validate.csv` 只带 `delta_48`、`full.log` 的 `x48`/`per-prefill` 均为
+   ×48 残留（`rec_32x32` −10.3 实为 −7.7 ms/×36）——已作废；引用只认 `paired.csv` 与 `notes/33` §17。
+4. run log 记 `vllm.__file__` + tree HEAD + `torch.__version__` + GPU；L1 在 commit 前、树干净时跑。
+
+### 13.5 验收臂必须是余量 ≥ 3× cell 噪声的 cell；batch-8 D 带按健康分布重标（2026-12-15 07:25，retro-3）
+
+**教训 A（round-5 gate，违 13.2-1）**：预注册 `prefill ≥ 2150 或 S2 ≤ 1908`（投影 2151.5 / 1902.1）。prefill 余量
+1.5 t/s = 0.07% vs attach 噪声 ±10–15 ms ≈ ±11–17 t/s → **0.1–0.15×** 噪声；S2 余量 5.9 ms vs ±2–3 ms → **2–3×**；
+且 §17 未预写 miss < 1× 噪声的处置（13.2-3）。"或" 门实际由噪声决定。实测 attach prefill 2160.07（超门 +10 t/s ≈
+0.6–0.9× 噪声）——过门但不构成独立 lever 证据；S2 1895.6（−18.6 vs tp8moe = 6–9× 噪声）与 P1 66.01 s（−568 ms = 7×
+噪声）才是接受证据。**教训 B（tp8gdn 实测）**：D 带 `[3,64]` 上界太紧——同一 boot 三次 gate：外部门 D max 61 GREEN；
+quick_probe 自动重跑 D=`[4,4,4,4,4,24,27,27,27,27,27,27,27,61,61,66]`，**max 66 > 64 → 误 RED**（min 4；corruption
+签名 = 1–3；PPL 全健康）；retry 自动门 GREEN。D 逐次运行会变（24↔27、61↔66）。
+
+**规则**：
+1. 预注册逐 cell 写 `余量 = (gate − 基线) / 实测 cell 噪声`；**余量 < 3× 的 cell 只能作方向性观测，不得作为接受臂**；
+   预期 e2e delta < 1× attach 噪声的 lever（−12 ms ≈ +13.6 t/s vs ±11–17 t/s），禁止用 attach prefill 做验收线——
+   用 S2/P1 作接受臂，prefill 只报方向。
+2. 若坚持写 prefill 门，阈值须离基线 ≥ 3× 噪声（本轮应 ≥ 2138 + 30…45 ≈ 2170），否则不写；并预写 "miss < 1×
+   噪声" 处置（默认：按余量 ≥3× 的 S2/P1 臂 + 跨 cell 一致 + op-level 确认，lead 书面豁免）。
+3. batch-8 D 判据改为：**min(D) ≥ 4 且无 1/2/3**（corruption 签名）；上界放宽到扫描上界（如 ≤ 256）或去掉，并按
+   最近 ≥10 次健康 boot 的 D 分布重标（本轮健康实测 4–66；旧标 "4-51 / 3-64" 已过时）；同一 boot 的 D 多次重跑取
+   并集，不得单次 max 超界即判 RED。
+4. 误 RED 必须留痕：首轮 RED 的 gate 目录与 quick_probe.log 原样保留（本轮 `gate-20261214T232107Z-tp8gdn` +
+   `logs/tp8gdn/quick_probe.log`）；retry 必须重跑 gate（`--no-strict` 不放行 numerics）；row note 写
+   "gate GREEN on re-run after spurious D-band RED (max D=66)"。
