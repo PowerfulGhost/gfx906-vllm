@@ -446,38 +446,82 @@ static torch::Tensor qwen4exp_hc_down_q8(torch::Tensor x,
   return out;
 }
 
+// Signed int8 x int8 dot of four packed bytes (ggml's __dp4a, local copy so
+// this translation unit does not pull in ggml-common.h).
+static __device__ __forceinline__ int hc_dp4a(const int a, const int b, int c) {
+#if __has_builtin(__builtin_amdgcn_sdot4)
+  return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+  const int8_t* va = reinterpret_cast<const int8_t*>(&a);
+  const int8_t* vb = reinterpret_cast<const int8_t*>(&b);
+  return c + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
+#endif
+}
+
 template <int Tokens>
 __global__ void qwen4exp_hc_up_gate_q8_kernel(
     const half* __restrict__ normalized, const half* __restrict__ lowrank,
     const uint8_t* __restrict__ weight, half* __restrict__ output,
     int64_t lowrank_stride) {
-  // One CTA per output column; lane = (branch, block) over the 4x320 K=320 rows
-  // of the up projection (10 Q8_0 blocks per branch).
-  const int col = blockIdx.x;
+  // One CTA per output column; 64 threads.  The 320-wide low-rank vector is
+  // shared by all four branches, so the CTA first quantises it to q8_0 blocks
+  // in shared memory (redundant across CTAs, but far cheaper than the dot it
+  // feeds) and then runs 8 int32 dp4a per lane instead of 64 scalar ops.
+  constexpr int BLOCKS = 10;  // K=320 / 32
+  __shared__ half s_scale[8][BLOCKS];
+  __shared__ int s_qw[8][BLOCKS][8];  // 32 int8 per block, 4-byte aligned words
   const int lane = threadIdx.x;
-  const int branch = lane >> 4;  // 0..3
-  const int blk = lane & 15;     // 0..15, 0..9 active
-  float acc[Tokens] = {};
-  if (blk < 10) {
-    const uint8_t* wrow = weight + (int64_t)(branch * 2560 + col) * 10 * HC_Q8_BLOCK + blk * HC_Q8_BLOCK;
-    const float scale = __half2float(*reinterpret_cast<const half*>(wrow));
-    const int8_t* qs = hc_q8_qs(wrow);
-    float wf[32];
+  const int col = blockIdx.x;
+  // Phase A: 40 lanes = 10 blocks x 4 quarters of 8 values, per token.
+  for (int t = 0; t < Tokens; ++t) {
+    if (lane < 40) {
+      const int b = lane >> 2;
+      const int quarter = lane & 3;
+      const half* x = lowrank + (int64_t)t * lowrank_stride + b * 32 + quarter * 8;
+      float v[8];
+      float amax = 0.f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      const char2 c = *reinterpret_cast<const char2*>(qs + 2 * i);
-      wf[2 * i] = scale * static_cast<float>(c.x);
-      wf[2 * i + 1] = scale * static_cast<float>(c.y);
+      for (int i = 0; i < 8; ++i) {
+        v[i] = __half2float(x[i]);
+        amax = fmaxf(amax, fabsf(v[i]));
+      }
+      amax = fmaxf(amax, __shfl_xor(amax, 1, 64));
+      amax = fmaxf(amax, __shfl_xor(amax, 2, 64));
+      const float d = amax / 127.f;
+      const float id = d > 0.f ? 1.f / d : 0.f;
+      if (quarter == 0) s_scale[t][b] = __float2half_rn(d);
+      int8_t* qsb = reinterpret_cast<int8_t*>(s_qw[t][b]);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int q = static_cast<int>(roundf(v[i] * id));
+        qsb[quarter * 8 + i] = static_cast<int8_t>(max(-127, min(127, q)));
+      }
+    }
+    __syncthreads();
+  }
+  // Phase B: lane = (branch << 4) | blk over the 4 x 10 weight blocks.
+  const int branch = lane >> 4;
+  const int blk = lane & 15;
+  float acc[Tokens] = {};
+  if (blk < BLOCKS) {
+    const uint8_t* wrow =
+        weight + (int64_t)(branch * 2560 + col) * BLOCKS * HC_Q8_BLOCK +
+        blk * HC_Q8_BLOCK;
+    const float dw = __half2float(*reinterpret_cast<const half*>(wrow));
+    const int8_t* wq = hc_q8_qs(wrow);
+    int wv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint16_t* p = reinterpret_cast<const uint16_t*>(wq + 4 * j);
+      wv[j] = (int)p[0] | ((int)p[1] << 16);
     }
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
-      const half* x = lowrank + (int64_t)t * lowrank_stride + blk * 32;
-      float s = 0.f;
+      const int* xw = s_qw[t][blk];
+      int sumi = 0;
 #pragma unroll
-      for (int j = 0; j < 32; ++j) {
-        s = fmaf(wf[j], __half2float(x[j]), s);
-      }
-      acc[t] = s;
+      for (int j = 0; j < 8; ++j) sumi = hc_dp4a(wv[j], xw[j], sumi);
+      acc[t] = dw * __half2float(s_scale[t][blk]) * static_cast<float>(sumi);
     }
   }
   // Sum the 10 active lanes of each 16-lane branch group (inactive lanes are 0).
@@ -490,16 +534,22 @@ __global__ void qwen4exp_hc_up_gate_q8_kernel(
     s += __shfl_xor(s, 8, 64);
     acc[t] = s;
   }
-  if (lane == 0) {
+  // Gather the four branch sums with every lane active (divergent shuffles are
+  // undefined), then lane 0 writes the mixed output.
 #pragma unroll
-    for (int t = 0; t < Tokens; ++t) {
+  for (int t = 0; t < Tokens; ++t) {
+    float branch_sum[4];
+    branch_sum[0] = acc[t];
+#pragma unroll
+    for (int branch_id = 1; branch_id < 4; ++branch_id) {
+      branch_sum[branch_id] = __shfl_xor(acc[t], branch_id * 16, 64);
+    }
+    if (lane == 0) {
       float sum = 0.f;
 #pragma unroll
       for (int branch_id = 0; branch_id < 4; ++branch_id) {
-        const float branch_sum =
-            branch_id == 0 ? acc[t] : __shfl_xor(acc[t], branch_id * 16, 64);
         // Match the FP16 gate rounding of the fused FP16 kernel.
-        const float gate = __half2float(__float2half_rn(branch_sum));
+        const float gate = __half2float(__float2half_rn(branch_sum[branch_id]));
         const float xv =
             __half2float(normalized[t * 10240 + branch_id * 2560 + col]);
         sum += xv / (1.f + __expf(-gate));
@@ -508,6 +558,7 @@ __global__ void qwen4exp_hc_up_gate_q8_kernel(
     }
   }
 }
+
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix_q8(
     torch::Tensor residual, std::optional<torch::Tensor> block,

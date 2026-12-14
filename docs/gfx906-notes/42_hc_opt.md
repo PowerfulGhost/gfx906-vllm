@@ -437,3 +437,95 @@ MoE path.
   −0.6…−1.3 ms c8. **(iii) both**: **−2.0…−2.9 ms c1 (19.0-19.9 ms, +10-13 %)**,
   **−4.4…−6.2 ms c8**. Target ≥1.5 ms on `step_c1_ms` and ≥4 ms on `step_c8_ms` before claiming
   the lever.
+
+---
+
+## 10. Addendum — first implementation measured (L1), the root cause, and the dp4a fix
+
+*Written at the second build window (2026-12-15 ~00:20), after the v1 patch had been built and
+measured on one MI50. Numbers here are device-event / CUDA-graph measurements, not estimates.*
+
+### 10.1 L1 of the v1 kernels: the down projection halved, the up projection went backwards
+
+`bench/hc_l1.py`, 97-mix decode dependency chain (the exact launch structure of one decode step's
+HC path), CUDA-graph replay, one MI50, weights 20 KB/MB from `pack()` of the real shapes:
+
+| arm | ms / 97-mix step | effective GB/s of HC weight bytes |
+|---|---:|---:|
+| fp16, 4-row chunks (**today**) | 5.678 | 229.5 |
+| Q8 (v1), 4-row chunks | **5.252** | 129.4 |
+| fp16, 8-row via two 4-row chunks (shipped c8) | 11.837 | 110.1 |
+| Q8, 8-row via two 4-row chunks | 10.997 | 61.8 |
+| fp16, **single 8-row template** | 15.863 | 82.1 |
+| Q8, single 8-row template | **9.933** | — |
+
+Per-call kernel time (M=1, profiler): norm 11.1 us; **down fp16 27.9 -> Q8 14.1 us (1.98x, exactly
+the byte halving)**; **up-gate fp16 25.2 -> Q8 33.1 us (1.31x *slower*)**.
+
+So v1 delivered only **-0.43 ms/step at c1** (1.9 %) and **-1.9 ms/step at c8** (3.2 %) — below the
+1.5 / 4 ms gates. The root cause is not bandwidth, it is instruction shape: the shipped fp16
+up-gate kernel accumulates 4 half2 FMAs per lane (4 instructions per 8 weights), while v1's Q8
+version did 32 scalar int8->float conversions + FMAs per lane (64 instructions per 32 weights).
+At 2560 one-output CTAs the kernel is ALU/latency-bound, so halving its weight bytes made it
+slower. The down kernel did not have this problem (fp32 accumulation per element in both versions)
+and gained the full 2x.
+
+Second L1 finding, kept as a constraint: **the fp16 8-row template is 1.34x slower than two 4-row
+chunks** (register spill: `acc[Tokens][8]` fp32 => 64 registers at Tokens=8). `ROWS8` must therefore
+only ever be enabled together with the Q8 kernels; fp16 must keep the 4-row cut-off.
+
+### 10.2 The fix: dp4a up-gate kernel
+
+The up projection is a K=320 dot per (branch, output column). The natural int8 kernel quantises the
+**activation** (the 320-wide low-rank vector, shared by all four branches) to q8_0 blocks and uses
+`v_dot4_i32_i8`: 8 int32 dp4a + one `dw*dx` scale per lane instead of 64 scalar ops. Shared-memory
+phases per CTA (one CTA per output column, 64 threads):
+
+1. phase A: 40 lanes = 10 blocks x 4 quarters quantise the K=320 low-rank vector (per token) into
+   10 activation blocks in LDS (`s_qw[token][block][8]` int32 words + one fp16 scale/block);
+2. phase B: lane = (branch, block) over 4x10 blocks: 8 dp4a against the packed weight block,
+   `acc = dw * dx * sumi` in fp32, 16-lane reduction, gate-mix exactly as the fp16 kernel.
+
+Two correctness bugs in the v1 kernel were found and fixed in the same rewrite, both of which v1
+had "got away with" because they are UB rather than deterministic errors:
+* the LDS activation blocks are **int32-word aligned** (v1 read int32 out of a byte array);
+* the 4-branch sum gather is done with **all lanes active** (v1 called `__shfl_xor` from lane 0
+  only; divergent shuffles are undefined, the shipped fp16 kernel does the same thing).
+Also: `__dp4a` is **not** a HIP builtin on this ROCm stack — the gguf TUs get it from
+`ggml-common.h`; the kernel now carries a local `hc_dp4a` (`__builtin_amdgcn_sdot4` with a scalar
+fallback) instead of pulling that header into the skinny-GEMM TU.
+
+Expected from the measured instruction counts: up 33 -> ~13-15 us, chain ~38-40 us/mix =>
+**~-2.0...-2.5 ms at c1 and ~-5 ms at c8**; the L1 numbers are recorded in §10.3 when measured.
+
+### 10.3 Numerics of the activation quantisation (L0b, CPU, real checkpoint weights)
+
+The weight path is checkpoint-exact (L0, §7.1); dp4a adds *one* new numerical step, the
+activation q8_0 quantisation of the low-rank vector. Emulated against the float64 reference on real
+weights (layers 0/24/47 + final, random fp16 activations):
+
+| quantity | M=1 | M=4 |
+|---|---:|---:|
+| gate-logit max abs error | **0.50** (0.77 % of RMS 18.9) | **0.75** (0.59 % of RMS 9.5) |
+| mix output (block_input) rel. error vs shipped fp16 chain | **0.52 %** | **0.55 %** |
+| ... vs pure-weight Q8 path (no activation quant) | 0.037 % | 0.041 % |
+| shipped fp16 chain's own error vs float64 | 0.048 % | 0.070 % |
+
+So dp4a costs ~10x the pure-weight error and about "one bf16 activation rounding" (~0.4 %) on the
+weight-dependent output. It is the same arithmetic every dense and MoE Q8 GEMV in this engine
+already performs (Q8_0 x q8_1), but it is a real change: **PPL b1/b8 is the gate before defaulting
+the flag ON**, and if it shows a cost the named fallback is per-16 activation scales (halves the
+activation step to ~0.25 %, 2 extra fp32 muls per block, no extra bytes).
+
+### 10.4 The prefill half was priced and closed as a pessimisation
+
+`notes/33`/`moerepack` measured the live prefill HC on one MI50 at M=4096: the fp16 GEMM pair is
+**335.9 ms = 13.7 %** of the 2455 ms prefill step (down+inject merged 203.1 ms at 13.3 TFLOPS,
+up 132.8 ms at 19.4 TFLOPS; 60 % of the 26.4-TFLOPS fp16 roof). Routing the same shapes through
+the shipped Q8 MMQ op (`ggml_mul_mat_a8`) costs **595.2 ms (24.2 %) = 1.77x slower**, so the
+`VLLM_QWEN4EXP_HC_PREFILL_Q8` reroute was drafted, measured by proxy and **dropped**: precision is
+not a prefill lever here, and even a perfect GEMM has only ~136 ms (5.5 % of prefill) of headroom
+left. Two corrections from that table belong here: the merged 336-wide down+inject absorbs the
+`10240x4` pathology (2116 us merged vs 2207 + 1375 us split), i.e. **padding 324 -> 336 is free**,
+and the "0.22 TFLOPS inject" claim only exists in the split form, not in the live path. The
+remaining prefill HC lever is work reduction (elementwise chain / layout), not precision.

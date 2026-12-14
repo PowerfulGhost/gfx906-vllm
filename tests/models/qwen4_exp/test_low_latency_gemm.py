@@ -438,8 +438,11 @@ def test_hc_q8_mix_matches_fp16_with_the_same_weights(
     assert layer._hc_q8 is not None
     for observed, reference in zip(fp16, expected):
         torch.testing.assert_close(observed, reference, atol=2e-3, rtol=1e-3)
+    # The dp4a up projection quantises its K=320 activation to q8_0 blocks, so
+    # the Q8-vs-fp16 bound is the L0b activation-quantisation bound (~5e-3
+    # relative on the mix output), not the pure weight-rounding bound.
     for observed, reference in zip(q8, fp16):
-        torch.testing.assert_close(observed, reference, atol=2e-3, rtol=1e-3)
+        torch.testing.assert_close(observed, reference, atol=8e-3, rtol=5e-3)
 
 
 @pytest.mark.skipif(not on_gfx906(), reason="HC Q8 kernels are gfx906-only")
