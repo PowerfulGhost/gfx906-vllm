@@ -141,10 +141,10 @@ rows keep their values with `gate=""`, the new row carries its gate verdict.)
 
 | field | reference | source |
 |---|---|---|
-| `step_c1_ms` | **17.867 ms** ±10 % | **`tp8final` reference row** (scoreboard 2026-12-15T04:12, FINAL bundle env + split grid, build `ff25938d2c7d`, sha `551bce3909b0`, env_sha `a9cee315`) |
-| `step_c8_ms` | **band 51.0–53.5 ms** → `agg_c8_tok_s` 149.5–156.9 | **52.195 ms / 153.27 t/s on the `tp8final` env.** History, all OUTSIDE the band by design: `iso-revert` two-flag control 56.64 ms, `kfusion-gdn` 55.58 ms (old build — void for c8, notes/29 §Q), `qsa-maxm` 54.6 ms, pre-MULTIVEC 60.0 ms. Reproduce with `--no-levers` / `--no-gdn` / `--no-multivec` and compare **without** `--check`; `env_sha`/`env_delta` say which env produced every row. **Timing at c8 is trusted only after the §11 gate is GREEN** |
-| `prefill_4096_tok_s` | **2004.7** ±10 % | `tp8final` reference row (prefill bundle: 1666 → 2004.7 t/s) |
-| `ttft_512_ms` | **462.0 ms** ±10 % | `tp8final` reference row (control 491.3) |
+| `step_c1_ms` | **17.957 ms** ±2.5 % | **`tp8gdn` reference row** (scoreboard 2026-12-14T23:22:52Z; 19-var env, `.so 66b8fb13`, sha `07f9ce3d1c`, env_sha `17f12669`; c1 noise ±0.05 ms). **Re-pinned 2026-12-15 07:45** at the round-5 close-out (retro rule §13.3-3); the `tp8final` row (17.867) is the round-2 reference and passes c1 ±2.5 % but fails prefill/TTFT. |
+| `step_c8_ms` | **band 50.8–53.0 ms** → `agg_c8_tok_s` 150.9–157.5 | **51.532 ms / 155.24 t/s on `tp8gdn`.** Round-4/5 rows 51.53–52.48 sit inside; history, all OUTSIDE the band by design: `iso-revert` two-flag control 56.64 ms, `kfusion-gdn` 55.58 ms (old build — void for c8, notes/29 §Q), `qsa-maxm` 54.6 ms, pre-MULTIVEC 60.0 ms. Reproduce with `--no-levers` / `--no-gdn` / `--no-multivec` and compare **without** `--check`; `env_sha`/`env_delta` say which env produced every row. **Timing at c8 is trusted only after the §11 gate is GREEN** |
+| `prefill_4096_tok_s` | **2160.07** ±2.5 % | `tp8gdn` reference row (prefill 2160.07; boot noise ±0.5 %). `tp8moe` 2137.9 and `tp8hc` 2118.7 still pass; `tp8repack` 2090.7 and `tp8final` 2004.7 fail by design. The `tp8final` value (2004.677) is the round-2 reference (prefill bundle: 1666 → 2004.7 t/s). |
+| `ttft_512_ms` | **438.26 ms** ±2.5 % | `tp8gdn` reference row (control 491.3). `tp8moe` 438.7 / `tp8hc` 445.6 / `tp8repack` 447.9 pass; `tp8final` 462.0 fails by design. |
 | `kv_tokens` | ~584–587 k (config-dependent; record, don't assert) | notes/99 §15 / observed 586,829 |
 | `capture` | **`[1,2,3,4,5,6,7,8]`** (new default: E split grid, 8 graphs) · `[1,2,4,8]` (legacy rows) · `split:dec[…]/pre…` (split with explicit prefill) | The boot default is now the **split decode grid** `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]` **instead of** the legacy `-cc.cudagraph_capture_sizes=[1,2,4,8]` (legacy also forces the *prefill* grid to [1,2,4,8] — the trap; changes graph count for b3/b5/b6/b7, c1/c8-reachable graphs are identical so `--check` and the reference bands are unchanged). Under `FULL_DECODE_ONLY` the effective capture set **is** the decode grid, so the column shows the plain grid; with an explicit prefill grid/max it shows `split:dec[…]/pre…`. **Never set both spellings** — the tree raises `ValueError` and the tool records `INVALID:mixed-legacy+split` (strict-provenance failure). `default` = parseable argv with no explicit grid |
 | `allreduce` | `[]` | must be empty (PyNccl off); anything else is the 10-tok/s foot-gun |
@@ -195,7 +195,7 @@ MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py
 # 2) the iteration loop: attach to the SAME live server, ~40 s, no boot
 MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100
 
-# 2b) calibration of a no-op change / after a restart (must match §4 tp8final refs)
+# 2b) calibration of a no-op change / after a restart (must match §4 tp8gdn refs)
 MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100 --check
 
 # baseline arms: two-flag iso-revert control (keeps MULTIVEC+GDN, drops the 5 levers)
@@ -354,10 +354,11 @@ are **not** appended to the scoreboard as OK rows.
 
 **Calibrated 2026-12-15 (history):** the first rows were taken on the MULTIVEC=1 env
 (21.97 / 56.87 ms), then the GDN adoption moved the reference to `kfusion-gdn` (21.433 /
-55.58 ms, build `b4fe2226cb37`). **Current canonical reference = `tp8final`** (scoreboard
+55.58 ms, build `b4fe2226cb37`). **Round-2 reference row = `tp8final`** (scoreboard
 2026-12-15T04:12, FINAL bundle env + split grid, build `ff25938d2c7d`, `bin_stale=0`,
 `build_commit=d8c175c0f`, sha `551bce3909b0`, `env_sha=a9cee315`, KV **589,491**,
-capture `[1,2,3,4,5,6,7,8]`, `Using []`):
+capture `[1,2,3,4,5,6,7,8]`, `Using []`; the **current canonical row is `tp8gdn`** — §12 round-5
+supplement / `notes/29` §Q — and the `--check` pin is now `tp8gdn`'s numbers, below):
 
 | field | `tp8final` | `iso-revert` control (same build, two-flag, `--no-levers`) |
 |---|---|---|
@@ -366,8 +367,9 @@ capture `[1,2,3,4,5,6,7,8]`, `Using []`):
 | prefill_4096 | **2004.677 t/s** | 1668.265 t/s |
 | TTFT@512 | **462.017 ms** | 491.314 ms |
 
-`--check` now pins these windows (c1 17.867 ±10 %, c8 **band 51.0–53.5 ms**, agg
-149.5–156.9, prefill 2004.677 ±10 %, TTFT 462.017 ±10 %). Reproduce older configs with
+`--check` pins the **`tp8gdn`** windows (re-pinned 2026-12-15 07:45; c1 17.957 ±2.5 %, c8 **band
+50.8–53.0 ms**, agg 150.9–157.5, prefill 2160.066 ±2.5 %, TTFT 438.257 ±2.5 %). The `tp8final`
+values in the table above are the round-2 reference and fail prefill/TTFT by design now. Reproduce older configs with
 `--no-levers` (two-flag control), `--no-gdn`, `--no-multivec` and compare **without**
 `--check`. **Important:** `kfusion-gdn` c8 55.58 was measured on build#2 (`.so`
 `b4fe2226cb37`, 00:27–03:06) whose c5–c8 decode output was corrupted; notes/29 §Q declares
@@ -504,12 +506,12 @@ addendum). For the probe/gate defaults this means:
 
 * **FINAL env is now 19 vars** = the 17 above + `VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` + `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` (both Python-only FLA overrides, default OFF; `wy_fast.py` + `gfx906_pin.py`, engine `07f9ce3d1c`; **no rebuild** — `_C` stays `66b8fb13`, no rebuild drift). `tp8gdn` row 20: c1 17.957 / c8 51.532 / agg 155.243 / prefill_4096 2160.066 / TTFT@512 438.257 / TTFT@4096 1896.239 / KV 539,812 / env_sha `17f12669` / gate=GREEN.
 * **Gate GREEN on `tp8gdn`:** dedicated gate run 07:21:07 GREEN (first-div 4–61, 8/8 coherent, batch8 1.072–1.251, prompt 1.231880). The attach's auto-gate attempt-1 flagged **D-only** (one sample 66 vs the 64 cap; min 4; no 1–3; A/B/C/E/G green) → rc=7; retry re-ran the gate GREEN at 07:21:53; row appended `gate=GREEN`; lead waived the D-only flake. **Tooling fix:** `scratch/numerics_gate.py` D criterion is now "fail if any first-div < 3; >64 = recorded warning (late tie-flip)" — the stale `3-64` band above is replaced; corrupt `iso-fix`/`iso-nogdn` still RED (D-low + C/E).
-* **`--check` bands (pinned to `tp8final`) still pass on `tp8gdn`:** c1 17.957 (17.867 ±10 %), c8 51.532 (band 51.0–53.5), agg 155.243 (149.5–156.9), prefill_4096 2160.066 (2004.677 ±10 % → ≤2205.1), TTFT@512 438.257 (462.017 ±10 % → 415.8–508.2). No band changes needed.
+* **`--check` bands (then pinned to `tp8final`; re-pinned to `tp8gdn` at 07:45, see supplement) pass on `tp8gdn`:** c1 17.957 (17.867 ±10 %), c8 51.532 (band 51.0–53.5), agg 155.243 (149.5–156.9), prefill_4096 2160.066 (2004.677 ±10 % → ≤2205.1), TTFT@512 438.257 (462.017 ±10 % → 415.8–508.2).
 * **KV:** `tp8gdn` 539,812 (2.06×) — same repack-family band as `tp8repack` 539,812 / `tp8hc`/`tp8moe` 536,707 (±0.6 % boot spread), not a regression.
 * **Row count:** scoreboard 20 rows / 37 cols (`tp8gdn` row 20). Parity: attach 2160.07 / 2190 = 0.986×; S2 1895.6 ms = 1.003× the 1902 yardstick (0.987× on the 4096/2190 = 1870.3 ms basis); see `notes/33` §17.1–17.2.
 
 **Round-5 supplement (reval2, §12/§13 ownership; 2026-12-15 07:3x).** moerepack's block above covers the row/env/gate/KV/parity; the following are added here because lead's §12/§13 brief assigns them:
-* **`--check` pins were NOT moved** as of 07:3x — `bench/quick_probe.py` (mtime 04:24, unchanged since the repack pin) still uses `tp8final`-based windows: c1 ref 17.867 ±10 %, c8 band 51.0–53.5, agg 149.5–156.9, prefill ref 2004.677 ±10 %, TTFT ref 462.017 ±10 %. `tp8gdn` passes all (17.957 / 51.532 / 155.243 / 2160.066 / 438.257), and so do `tp8moe`/`tp8hc`/`tp8repack` — i.e. **the check still cannot detect prefill gains up to +10 % (+7.8 % already realized) and only catches a regression at −10 %**. **Open item for the tooling (quick-probe/QM/lead):** re-pin `--check` to the canonical `tp8gdn` row with the prefill window tightened to **±2–3 % (2160 ± 60)** per retro-2 §13.3-3, and move c1/c8/TTFT refs with the pin (e.g. c1 17.957 ±0.05 ms, c8 51.0–53.5, agg 149.5–156.9, TTFT 438.257 ±10 % or tighter). Recorded here so the pin move is not lost.
+* **`--check` pin: re-pinned to `tp8gdn` at 07:45** (was `tp8final` as of 07:3x; `bench/quick_probe.py` REF + self-test updated; c1 17.957 ±2.5 %, c8 band 50.8–53.0, agg 150.9–157.5, prefill 2160.066 ±2.5 %, TTFT 438.257 ±2.5 %; self-test 120/120; verified on real rows: `tp8gdn`/`tp8moe`/`tp8hc` pass, `tp8repack`/`tp8final`/`iso-revert` fail by design → the pin is a tight no-op gate now, retro rule §13.3-3 satisfied). **Before the re-pin** `bench/quick_probe.py` (mtime 04:24) used `tp8final`-based windows: c1 ref 17.867 ±10 %, c8 band 51.0–53.5, agg 149.5–156.9, prefill ref 2004.677 ±10 %, TTFT ref 462.017 ±10 %; `tp8gdn` passed all (17.957 / 51.532 / 155.243 / 2160.066 / 438.257) and so did `tp8moe`/`tp8hc`/`tp8repack` — i.e. **the check still cannot detect prefill gains up to +10 % (+7.8 % already realized) and only catches a regression at −10 %**. **Open item for the tooling (quick-probe/QM/lead):** re-pin `--check` to the canonical `tp8gdn` row with the prefill window tightened to **±2–3 % (2160 ± 60)** per retro-2 §13.3-3, and move c1/c8/TTFT refs with the pin (e.g. c1 17.957 ±0.05 ms, c8 51.0–53.5, agg 149.5–156.9, TTFT 438.257 ±10 % or tighter). Recorded here so the pin move is not lost.
 * **c8 51.532 vs 51.633 = noise**, not a lever effect (the GDN overrides touch prefill only; c1 17.957 vs 17.915 flat); TTFT@512 flat (438.26 vs 438.73). L1 paired A/B: `rec32` −8.27 ms/36L + `o64` −3.66 = **−12.06 ms/36L** combined, bitwise identical, additive; e2e transfer ≈ 100–160 % of the op delta (uncertain; do not claim >100 % as fact). Acceptance honesty (retro-3 §13.5): prefill margin +10.1 t/s = 0.6–0.9× attach noise → **S2/P1 are the acceptance arms**; see `notes/29` §Q round-5 addendum.
 * **§13.4/§13.5** (retro-3 rules, verbatim) are appended below §13.3; `notes/40_retro_3` §5 is the source.
 
@@ -559,7 +561,7 @@ t/s"无法在统计上区分；HC gate（2110 / 1935）则恰好满足。MTP 的
 （retro-2 的审计修正了 13.1–13.2 的若干数字与措辞；以下为补充/收紧项。）
 1. **只改 prefill 的 lever**：预注册 "c1/c8 零假设 + 噪声带"（同 boot 重复：c1 ±0.05 ms、c8 ±0.2 ms、prefill_4096 ±0.3%、S2 ±3 ms、P1 ±80 ms）；带外才允许称变化。`tp8moe` 的 c8 51.63 vs 52.48 是 rebuild 噪声，不得写成 lever 效果。
 2. **waiver 必须在测量前写明条件**（"门基于 X；若 in-engine op A/B 显示 Y 则按 Z 改判"），不得结果出来后补；同 binary 的 in-engine op A/B 可以替代 L1 投影，但不能替代 flag-OFF e2e 对照（`notes/34` 补丁 3）。
-3. **`--check` pin 每轮随 canonical row 重钉，prefill 窗口收紧到 ±2–3%**：当前 pin 仍在 `tp8final` ±10%，而 repack+HC+MoE 合计 +6.6%（+134 t/s）仍会通过 `--check` —— 等于没检出；round-4 收尾时应重钉 `tp8moe`（prefill 2137.9 ±2.5%）并把下限抬到 99 的 canonical 行（`tp8final` 仅作历史控制）。
+3. **`--check` pin 每轮随 canonical row 重钉，prefill 窗口收紧到 ±2–3%**：**已执行——round-5 收尾（07:45）重钉 `tp8gdn`（prefill 2160.07 ±2.5%、c1 17.957 ±2.5%、TTFT 438.26 ±2.5%、c8 带 50.8–53.0），`tp8repack`/`tp8final` 现在按设计 fail；`bench/quick_probe.py` self-test 120/120。**（原规则触发场景：pin 在 `tp8final` ±10% 时 repack+HC+MoE 合计 +6.6% 仍通过。）
 4. **gate-first 是字面的**：boot 内任何 timing cell（含 S2/P1）之前必须先跑 batch-8 gate；只在 attach 跑 gate 而 S2/P1 在 gate 之前（`tp8hc`：S2 06:06:08 → P1 06:06:29–06:08:44 → gate 06:08:55）**不算** gate-first，该 boot 的 S2/P1 只能标 `gate=GREEN(post)`。round-4 的 `tp8hc` 正是此情形（值本身与预期一致，保留但标注）；`tp8moe` 是干净顺序（gate 06:22:46 → attach 06:23:45 → S2/P1）。
 
 ### 13.4 L1 sweep 必须交替配对 A/B；单遍扫描的 delta 在 baseline 漂移 > 5% 时作废（2026-12-15 07:25，retro-3）
