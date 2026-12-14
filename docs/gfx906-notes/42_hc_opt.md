@@ -759,3 +759,79 @@ and the `gdn-outproj`-alone c1 was 17.95. So with the M-gate the layout flag is 
 492.6 baseline there), and keeps its prefill_4096 share. The c1 attribution is therefore: the
 +1.77 was the ungated copy; the M-gate removes it. (The other c1 movement between `hc-mmq` and
 `tp8final` is the adopted `GDN_OUTPROJ` lever, not any prefill flag.)
+
+---
+
+## 12. Round 4 — the HC elementwise prefill chain: `combine_norm` was re-reading `block_output` 4× (measured −30.5 ms S2 / −1.02 s P1, bit-exact)
+
+*The last contained prefill lever of the HC family, found after the GEMM-layout fix (§11) and
+adopted into the canonical config as `VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1`. The 94 ms P4 trace
+breakdown was `_hc_combine_norm` 66.8 ms (95 calls × 0.70), `_hc_gate_mix` 25.3 (97 × 0.26),
+`_hc_silu` 1.6. L1 at the real shapes (T=4096, hidden 10240, HC=4, HC_DIM=2560; graph replay,
+15 samples) gives:*
+
+| kernel | shipped ms/call | GB/s (% 769 roof) | candidate | GB/s | saving |
+|---|---:|---|---:|---|---:|
+| `_hc_combine_norm` | **0.627** | 536 (70 %) | **0.364** (grid=(T,), block once) | 749 (**97 %**) | **0.263 ms/call → −24.9 ms** (95 calls) |
+| `_hc_gate_mix` | 0.241 | 782 (~100 %) | — already at the byte roof — | | 0 |
+| `_hc_silu` | 0.019 | tiny/launch-bound | — | | 0 |
+
+Scale check, same kernel (all bit-exact): T=2048 0.310→0.188; T=1024 0.150→0.099-0.102;
+T=512 0.072→0.056-0.059. Chain at T=4096: **84.8 → 59.8 ms (−29.5 % of the elementwise chain)**.
+
+**Mechanism.** The shipped `_hc_combine_norm` launches `grid=(T, HC)`; each of the four stream
+programs loads the *whole* `block_output` row (`block[2560]`) even though it only multiplies it by
+that stream's injection scalar → 4 × 21 MB = 84 MB of block reads instead of 21 MB. Its HBM traffic
+is therefore 84 (res) + 84 (block×4) + 84 (out) + 84 (y) = 336 MB/call at 536 GB/s. The new
+`_hc_combine_norm_fast_kernel` launches `grid=(T,)`, loads `block_output` and `injection` once, and
+loops the four streams in registers (same fp32 combine, fp16 round before the norm, same
+`[NUM_TILES_PAD, BLOCK_SIZE]` two-axis RMSNorm reduction tree and Gemma `1+w` affine) → 273 MB/call
+at 749 GB/s, which is 97 % of the 769 GB/s roof and within 3 % of the 0.354 ms byte floor. **Out and
+y are bit-exact** against the shipped kernel (exact fraction 1.0, rel 0.0, max|Δ| 0.0 at
+T=512/1024/2048/4096), so the change is numerically invisible.
+
+**Fusion options checked, and why this is the end of the chain:** (a) one kernel for
+combine_norm + gate_mix + silu is not possible — the down and up GEMMs sit between
+combine_norm → silu → gate_mix, and the activation order in the trace is
+`combine_norm → down GEMM → silu → up GEMM → gate_mix`; (b) narrowing: after deduplicating the
+block read the kernel is at the byte floor (273 MB/call), and `gate_mix` already runs at ~100 % of
+roof; (c) GEMM-epilogue absorption: `gate_mix` could save up to ~147 MB/mix (≈18 ms) if folded into
+the up-GEMM epilogue, and combine_norm could fold into the down GEMM (it would remove `y`'s
+write+read, ~168 MB/mix ≈ 21 ms), but both require a custom GEMM that beats rocBLAS's 13.2 TF
+(down) / 19.4 TF (up) on these shapes — recorded as the follow-up, out of this timebox. `silu`
+(1.8 ms total) and `gate_mix` (23.4 ms at roof) are closed.
+
+**Implementation (Triton-only, no rebuild).** `vllm/models/qwen4_exp/amd/ops/hc.py`:
+`_hc_combine_norm_fast_kernel` + dispatch in `_hc_combine_norm` behind
+`VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1` and **`rows >= 128`** (prefill chunks of 512/1024/2048/4096
+were measured; decode rows ≤ 8 keep the shipped `4*N`-program grid, where the single-program grid
+would underfill the 60 CUs); `vllm/envs.py` registers both this flag and the existing
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT`; `tests/models/qwen4_exp/test_hc_ops_amd.py` adds
+`test_hc_combine_norm_fast_is_bit_exact` (`torch.equal` on out and y, flag-on vs flag-off, at
+T=17/512/1024/2048/4096; 17 rows covers the below-gate no-op). The new kernel is JIT-compiled by
+Triton at the first prefill call (~1-2 s during warmup; measured e2e figures are after warmup).
+`envs.py` registration removes the "unknown env variable" warning for both HC prefill flags.
+
+**E2E (`tp8hc` boot vs `tp8repack`, FINAL_ENV 15 vars + `VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1`,
+FINAL_FLAGS, `.so ff25938d2c7d`, tree `8ff8970557`, KV 536,707, gate GREEN):**
+
+| metric | `tp8repack` | **`tp8hc`** | delta |
+|---|---:|---:|---:|
+| step_c1 | 17.956 ms | **17.890 ms** | −0.07 (noise) |
+| step_c8 | 52.382 ms | **52.476 ms** | +0.09 (noise; agg 152.45 vs 152.72) |
+| prefill_4096 | 2090.69 t/s | **2118.711 t/s** | **+1.34 %** |
+| TTFT@512 | 447.912 ms | **445.603 ms** | −2.3 ms |
+| TTFT@4096 | 1959.16 ms | **1933.25 ms** | **−25.9 ms** |
+| S2 (4096/256, w1+2r) | 1957.9 ms | **1927.4 ms** (1928.8 / 1926.0) | **−30.5 ms (−1.56 %)**, 2125 t/s |
+| P1 (131072/1, w0+2r) | 68 137.96 ms | **67 115.1 ms** (67 074.0 / 67 156.2) | **−1022.9 ms (−1.50 %)**, 1953 t/s |
+
+The −30.5 ms S2 is the −24.9 ms L1 saving plus the trace's in-engine overhead (the P4 trace showed
+`combine_norm` at 0.70 ms/call vs 0.627 in isolation), consistent with the predicted 1930-1934 ms.
+c1/c8 are unchanged as expected (the flag cannot reach decode ≤ 8 rows, and the kernel is
+bit-exact). Batch-8 numerics gate: **GREEN**, run as the first measurement of the attach run
+(`logs/quick_probe/gate-20261214T220855Z-tp8hc`); the attach row is `results/scoreboard.csv`
+label `tp8hc`, utc 2026-12-14T22:09:55Z, `env_sha a9c70667`, trace
+`results/quick_probe/20261214T220955259569-attach-8ff89705578c.json`, `bin_stale=0`.
+**Adopted** into FINAL_ENV for the canonical config (`VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1`); the
+unit test was added but not executed on a GPU this round (the boot + gate exercised the real
+module; bit-exactness was established by the L1 harness and the gate).
