@@ -320,7 +320,22 @@ window accounting, chunk-step and mixed-window start (PASS, no GPU).
 
 ---
 
-## 6. Experiment plan — 5 mandatory arms + 2 conditional, 1 boot each (~7–11 min/arm)
+## 6. Experiment plan — 3-boot slot (A → E → B → stop), follow-ups only if B wins
+
+**Slot order (lead, 23:40, after the 96–98 % prefill-work finding re-ranked the arms):**
+the only arm with real upside is **B (breakable + PIECEWISE)**, because it attacks the
+prefill/mixed step itself; E/C/F are small by construction. So the slot is **A → E (churn
+coverage check) → B**, then **stop and hand the board back** regardless of whether E is
+null. If B wins (`chunk_step` / S3 TTFT / long-burst wall > 3 % better than A), a
+follow-up slot is worth it for **D = B+C** (then C, F); if B is null too, the whole
+scheduler line is closed with 3 boots. C, F, G remain pre-registered below so the
+follow-up slot needs no re-design.
+
+**The `.so` is rebuilt in the upcoming burst** (combined HC + wide-GEMV build): all arms
+must run *after* that build and share its binary hash. `quartermaster` announces the build
+SHA/mtime before my first boot; `m36_provenance.py` records `_C.abi3.so` sha256/size/mtime
+and code commit for every arm and the report FAILs the provenance row if they differ from
+arm A. If the rebuilt hash is not the announced one, the arm is relabelled, not compared.
 
 All arms use the shipped model/config except the stated delta. Boot with
 `bench/server_restart.sh` on port 8100 (writes startup log + KV/all-reduce witness).
@@ -381,36 +396,39 @@ resolves and require the same code identity + binary hash in every arm; if the t
 `_C.abi3.so` is older than the last code commit, say so in the arm record (the binary is
 the measured code, the tree is not).
 
-**Pre-registered cut rule (lead, 2026-12-14, refined after reading the dispatch code):**
-arm E only touches FULL *decode* capture grids, so by construction it **cannot** change
-`chunk_step_ms` (mixed/prefill steps are eager under FULL_DECODE_ONLY). Its real signal is
-`churn` `itl_by_batch` at the padded sizes **b5/b6/b7/b3** plus the decode ITL p90/p99.
-Cut rule: after arms **A and E**, if churn b6 and b5 and mixed-2 p99 are each within 3 %
-of A (i.e. E's exact-size graphs buy nothing), the graph-coverage hypothesis is dead —
-stop, report the null, and do not spend the slot on B/D (the C/F policy axis is then only
-worth running if the slot has ≥ 25 min left and lead approves). `bench/m36_report.py`
-evaluates and prints this verdict automatically.
+**Pre-registered decision rules (lead, 2026-12-14, revised 23:40 after the E-mechanism
+fix and the prefill-share re-ranking):**
+
+* **A → E (`churn` coverage rule):** arm E only touches FULL *decode* capture grids, so by
+  construction it **cannot** change `chunk_step_ms` (mixed/prefill steps are eager under
+  FULL_DECODE_ONLY). Its real signal is `churn` `itl_by_batch` at the padded sizes
+  **b5/b6/b7/b3** plus the decode ITL p90/p99. If churn b6, b5 and mixed-2 p99 are each
+  within 3 % of A, E is null — exact-size decode graphs buy nothing. **E null does not
+  stop the slot**: B still runs, because piecewise attacks the prefill/mixed step and is
+  the one arm with real upside.
+* **A → B (piecewise rule / the whole scheduler line):** if B's `chunk_step_ms` (mixed-2
+  and long-burst), S3 TTFT and long-burst wall aggregate are all within 3 % of A, then
+  neither graph coverage (E) nor piecewise (B) buys anything → **the scheduler line is
+  closed after 3 boots**; stop, report the null, hand the board back early. If B wins,
+  the follow-up slot runs D = B+C first, then C and F.
+* `bench/m36_report.py` evaluates and prints both verdicts automatically.
 
 **Report order:** every arm report leads with `chunk_step_ms` (the prefill-step cost that
 ties the policy axis to `moerepack`'s kernel axis), then mixed-2/mixed-1 ITL p50/p90/p99,
 TTFT ladder ratios, long-burst wall aggregate, S3 TTFT and the pure-decode guard. The
 same order is printed by `bench/m36_report.py`.
 
-**Boot budget vs the 3-boots-per-hypothesis rule** (`notes/34_gpu_queue.md`, flagged by
-`quartermaster`): the 7 arms are **two hypotheses**, not seven shots at one:
-* **H1 graph axis** — A → E → B = 3 boots exactly (`prior`: is the log showing cheaper
-  prefill/mixed steps from graph coverage, or from piecewise?). Cut rule above after A+E.
-* **H2 policy axis** — C (cap) and F (interval) = 2 boots, each a distinct pre-registered
-  mechanism on top of the same A/E reference from the same slot; no further boot per arm.
-* D (B+C) and G (C+F) are only booted if *both* parents win on the headline metrics, and
-  each is the single interaction check of its pair — i.e. never more than one extra boot
-  per hypothesis. Total worst case 7 boots, expected 5, with a stop after 2 if the graph
-  axis is null.
+**Boot budget** (`notes/34_gpu_queue.md`: ≤ 3 boots/hypothesis, flagged by
+`quartermaster`): the slot is **A → E → B = 3 boots** — one hypothesis (does a cheaper
+prefill/mixed step exist?) tested in the only order that can still show it after the
+96–98 % prefill-share finding. C/F/D/G are the pre-registered **follow-up** slot and are
+not booted in this window even if E is null; only a B win earns them.
 
 **Expected cost in this slot** (`notes/38_cheap_validation.md`: the unit is boots; warm
-boot ~75–120 s): arm = boot (~2 min) + `measure` (~8 min incl. churn) → **A/E/B/C/F ≈ 50 min**; D/G
-add ~10 min each. The T+15-minute rule is respected: a boot that has not produced its
-first mixed-2 numbers within 15 min of health is killed and reported as a failed arm.
+boot ~75–120 s): arm = boot (~2 min) + `measure` (~8 min incl. churn) → **A/E/B ≈ 30–35
+min**, then `finish` (stop + rocm-smi 0 % + release lease). The T+15-minute rule is
+respected: a boot that has not produced its first mixed-2 numbers within 15 min of health
+is killed and reported as a failed arm.
 
 Base env from `logs/ab/server-final-8100.log.meta.txt`:
 
@@ -426,15 +444,22 @@ DECODE_GRID='-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]'
 
 ### Arm order (fixed; earlier arms are more informative if the slot is short)
 
+**Slot (3 boots, ~35 min):**
+
 | # | label | delta vs shipped | purpose |
 |---|---|---|---|
-| 1 | `m36-A-base` | none | same-boot reference |
-| 2 | `m36-E-sizes` | `-cc.max_decode_cudagraph_capture_requests=8` instead of the legacy capture-sizes flag | isolate decode-graph coverage (3/5/6/7 batches become graphed) |
-| 3 | `m36-B-breakable` | E + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + `FULL_AND_PIECEWISE` + `-cc.max_prefill_cudagraph_capture_tokens=4096` | isolate piecewise prefill-step cost (B vs E) |
-| 4 | `m36-C-lpt` | base + `$LPT` | cap: worst-case ITL / ladder; price prefill-rate cost |
-| 5 | `m36-F-int2` | base + `--prefill-schedule-interval 2` | interval: p50/mean ITL; prove inert on saturated topology |
-| 6 | `m36-D-both` *conditional* | B + `$LPT` | interaction (only if B and C both win) |
-| 7 | `m36-G-capint` *conditional* | C + `--prefill-schedule-interval 2` | complementarity under no backlog (only if C and F both win) |
+| 1 | `m36-A-base` | none | reference on the booted tree; records resolved config + binary hash |
+| 2 | `m36-E-sizes` | split decode grid `[1,2,3,4,5,6,8]` instead of the legacy capture-sizes flag | exact-size decode graphs for b3/b5/b6/b7; read `churn` `itl_by_batch` + p99 |
+| 3 | `m36-B-breakable` | E + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + `FULL_AND_PIECEWISE` + coarse prefill grid | piecewise prefill/mixed-step cost (the only real upside) → **stop, report, hand board back** |
+
+**Follow-up slot (only if B wins on `chunk_step` / S3 TTFT / long-burst wall > 3 %):**
+
+| # | label | delta vs shipped | purpose |
+|---|---|---|---|
+| 4 | `m36-D-both` | B + `$LPT` | interaction of the winner with the cap |
+| 5 | `m36-C-lpt` | base + `$LPT` | cap: worst-case ITL / ladder; price prefill-rate cost |
+| 6 | `m36-F-int2` | base + `--prefill-schedule-interval 2` | interval: p50/mean ITL; prove inert on saturated topology |
+| 7 | `m36-G-capint` *(optional)* | C + `--prefill-schedule-interval 2` | complementarity under no backlog (only if C and F both win) |
 
 ```bash
 # 1
@@ -518,22 +543,19 @@ frozen matrix (which is pre-decode-fix, §1). The serial ratio for long-burst is
 
 Decision rules:
 
-* **Headline wins are p99/p50 ITL + ladder ratio + chunk step**, with `window_agg` and
-  `long-burst wall agg` reported and guarded against regressions (> 2 % on 2 reps = fail).
-* Keep **E** iff `churn` b5/b6/b7/b3 drops ≥ 3–5 % while b8/b4/b2/b1 stay put (the
+* **Headline wins are `chunk_step_ms` + p99/p50 ITL + ladder ratio**, with `window_agg`
+  and `long-burst wall agg` reported and guarded against regressions (> 2 % on 2 reps =
+  fail).
+* Keep **E** iff `churn` b5/b6/b7/b3 drops ≥ 3 % while b8/b4/b2/b1 stay put (the
   exact-size graph win; code-free, and it also becomes B's baseline). Use churn, not
   `chunk_step_ms`, for this decision.
-* Keep **B** iff `chunk_step_ms` or `S3 TTFT` improves ≥ 2 % over **E** (that is the
-  piecewise effect) with no decode regression.
-* Keep **C** iff p99 ITL drops ≥ 1.5× with prefill rate cost ≤ 10 % (measured as
-  `chunk_step_ms` full-step proxies and long-request TTFT in mixed-2).
-* Keep **F** as a config only if the mixed-1 unsaturated topology shows the predicted
-  p50/mean gain and it is inert/no-regression on the cold-burst cells; otherwise it is a
-  documented no-op because of `prefill_capacity_bound` (§2.4).
+* Keep **B** iff `chunk_step_ms` / `S3 TTFT` / long-burst wall improve > 3 % over **E**
+  (that is the piecewise effect) with no decode regression. B is the gate for the whole
+  scheduler line (`m36_report.py` prints WIN/NULL).
+* Follow-up only: keep **C** iff p99 ITL drops ≥ 1.5× with prefill-rate cost ≤ 10 %; keep
+  **F** only if the mixed-1 unsaturated topology shows the predicted p50/mean gain and it
+  is inert/no-regression on the cold-burst cells; D/G only if their parents win.
 * Adopt only combinations that beat the best single arm on the headline metrics.
-
-Estimated slot: 5 boots × ~5 min + 5 × ~7 min measurement ≈ **60 min**; the two
-conditional arms add ~20 min.
 
 ---
 
