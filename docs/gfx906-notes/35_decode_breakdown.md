@@ -519,7 +519,12 @@ unchanged.
   operator correctness valid. **No `['CUSTOM']` node data exists**; the AR budget in
   §4/§7 stays the trace **6.07 / 7.23 / 11.51 ms**; the transfer-only ceiling
   (−2.2 / −5.3 ms) and optimistic ceiling (−3.1 / −6.5…−7.7 ms) remain unmeasured
-  potential. Status: notes/45 §8 (`d01ec75b65`).
+  potential. **Base caveat**: both retries were on the build#2 `/tmp` base
+  `b4fe2226cb37`, never on the fixed final `.so ff25938d2c7d` — the AR push csrc
+  stays in the tree/final `.so` (only the grouped-multivec csrc was reverted), so
+  push-8 was never tested on the final config; any future retry must be on the
+  final config vs `tp8final`. Status: notes/45 §8 (`d01ec75b65`), §0.3/§4
+  (`d617fcf30c`).
 * **MTP**: notes/41/09 now carry measured MTP results (c1 +43.4 %/+77.6 %, c5–c8 ~−55 %,
   single-stream only). That is a different decode regime; all §4–§7 numbers here are the
   non-MTP shipped base at `f8aaab7400`.
