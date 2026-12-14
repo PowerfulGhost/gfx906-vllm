@@ -78,6 +78,13 @@ the old binary (`a7bd9ce491`, `_C.abi3.so 4b3cb104`):
 * **Live proof that the wall is prefill-bound:** the same M8 cell with the faster decode
   path (`reval2mv`, pure step 63.0 → 59.7 ms, +5.4 % pure aggregate) moved the wall
   aggregate only **5.86 → 5.95 tok/s (+1.5 %)** — TTFT and prefill work are identical.
+* **Calibrated current-tree reference** (`bench/quick_probe.py`, 2 reps, spread
+  ≤1.3 %; `results/scoreboard.csv`): c1 **21.97 ms**, c8 **56.87 ms (BAND 55–60 ms,
+  agg 140.7 t/s, band 133–145)**, prefill_4096 **1663 t/s**, TTFT@512 497.1 ms,
+  KV 584,612, capture `[1,2,4,8]`, env MULTIVEC=1, `bin 7d9d98feac9d`, `bin_stale=0`.
+  Predictions below are **TP8-only**: if the adopted layout becomes TP2xPP4, boot A
+  first as the new reference and read every arm relative to it (`M36_LAYOUT=tp2pp4`);
+  the prefill-step arithmetic and the E signature are then re-measured, not assumed.
 * **The c5/c6/c8 plateau is the padding signature:** 55.5 / 56.2 / 57.1 ms are within
   3 % of each other because the legacy `[1,2,4,8]` capture grid runs a 5- or 6-request
   batch through the **8-request graph** (8 padded rows; notes/31 §9.7 and its §9.2:
@@ -553,8 +560,13 @@ python bench/l3_e2e.py --cell S3 --arm m36-A-base --reps 1 --warmup 0 --driver r
   --max-model-len 262144 --max-num-seqs 8 --max-num-batched-tokens 4096 \
   --server-log logs/ab/m36-A-base-8100.log --no-server-start --tag m36-A-base
 ```
-Optional if time: `l3_e2e.py --cell M8 --reps 1` (3 min) to compare with the frozen cell
-on the same boot.
+`--scenario long-burst` **is** the M8 cell analogue (8×32 768 × 128 out, same
+`long_32768` prompt ids), so the M8-equivalent pure step / ladder / wall are already in
+every arm's record. The matrix cells themselves (`l3_e2e.py --cell M8,M4 --reps 1`) are
+only run on the **follow-up** slot if B wins (new GO) — M4 is 6 min/rep and adds only
+prompt depth; `long-burst` is enough for the go/no-go in this slot. If a follow-up is
+approved, run `l3_e2e --cell M8,M4` on both the policy winner and A in the same slot so
+the matrix's own frozen cells get a like-for-like comparison.
 
 ### Scoring sheet (filled per arm; lead with the first three columns)
 
