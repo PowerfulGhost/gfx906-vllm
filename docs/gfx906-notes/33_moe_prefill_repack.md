@@ -834,3 +834,170 @@ generalized to `kernel -> (default kwargs dict, env)`; env value is one
 `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` -> `Config({"BV":16}, w=4, ns=2)` (unchanged
 behaviour); `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` -> `Config({"BK":64,"BV":64},
 w=4, ns=2)`; `1`/`on` selects the defaults; unset/empty keeps the current pin.
+
+## 16. Round-4: MoE two-phase loader (the §5/§6 two-phase lever) — L1 win, w1 −19..−21 %
+
+**Motivation.** After the dense-repack round the canonical line is `tp8repack`
+(prefill_4096 2090.69 t/s, 0.955x llama.cpp's 2190; ~55 ms gap). The P4 map
+still has expert MoE at 25.8 % (630.1 ms) of which w1+w2 = 525.5 ms at 45-48 %
+of the 769 GB/s byte roof (§9.2); the wide-token-tile route is closed (§3-§4),
+so the remaining MoE lever is the **two-phase loader** of PR #21698: the dense
+repacked MMQ already uses it (`mmq_mi50.cuh`), the MoE prefill kernels still
+use the single-phase loader.
+
+**Code read (05:50-06:00).** Prefill dispatches `ggml_moe_a8` -> `moe_q8_0`
+(`csrc/quantization/gguf/moe.cuh` + `moe_common.cuh`): tile `MOE_X=8` tokens x
+`MOE_Y=128` rows, 256 threads (block=(32,8)), trace grids 2x5568 (w1) and
+20x5568 (w2). `load_tiles_q8_0` is **single-phase**: VRAM -> LDS inside the K
+loop, then `__syncthreads()` -> dp4a loop -> `__syncthreads()`; global weight
+loads and compute are serialized. `mmq_mi50.cuh` instead does
+`load_w/load_x` (VRAM -> **registers** for chunk n+1) before `compute_stage`
+of chunk n, and `store_stage` (registers -> LDS) at the top of the next
+iteration. Byte accounting with padded rows/tokens: w1 actually reads ~3.7 GB
+per layer (256 row-loads x 2720 B x 5355 token-blocks) -> ~489 GB/s = 64 % of
+roof (useful-bytes view: 367 GB/s = 48 %); w2 reads 1.40 GB -> 349 GB/s =
+45 %. So w1 has <=~1.3-1.5x headroom if the loader is the limiter; w2's limit
+is more likely per-block latency (3 K-blocks, 1 load phase, 111k tiny blocks).
+
+**Standalone probe** `scratch/moe_two_phase/moe_tp_probe.cu` (hipcc, no
+torch/engine, 1 GPU: device 1, 06:01:01-06:01:03 and repeat 06:03:10-06:03:14;
+raw `results/kernel/moe/moe-two-phase-20261215-0601/{probe.log,moe_tp_probe.cu}`):
+kernel copies at the real shapes w1 [512,192,2560] Q8_0 (80 blocks/row,
+522,240 B/expert), w2 [512,2560,96] Q8_0 (3 blocks/row, 261,120 B/expert),
+routing M=4096 x topk=10 over E=512 (nblocks 5354 -> grids 2x5354 / 20x5354);
+valid random Q8_0 weights (d=0.01) and q8_1 activations; 5 reps hipEvent;
+arms = current, two-phase, loader-only (same loads/syncs, no dp4a),
+current-repeat. Numerics: two-phase vs current elementwise, and current vs a
+host dequant fp32 reference.
+
+| arm | w1 ms/layer (CV) | w2 ms/layer (CV) |
+|---|---:|---:|
+| current `moe_q8_0` (single-phase) | 8.57-8.75 (CV 1.0-1.2 %, rep drift +0.17..0.19) | 3.684-3.697 (CV 0.4-0.8 %) |
+| **two-phase** | **6.90-7.05** (CV 0.9-1.0 %) | **3.520-3.527** (CV 0.0-0.2 %) |
+| delta vs current-repeat | **-1.83 ms/layer = -20.9..-21.0 %** (-19.2..-19.4 % vs first current) | **-0.167..-0.170 ms = -4.5..-4.6 %** |
+| loader-only (no dot) | 4.326-4.328 ms = **50 %** of current | 1.978-1.983 ms = **54 %** |
+| compute+sync remainder | ~4.41 ms | ~1.71 ms |
+| pair w1+w2 | current 12.43 -> two-phase 10.57 ms/layer = **-15.0 %** | |
+
+**Numerics:** two-phase vs current **BITWISE IDENTICAL** in both runs
+(0 / 7,864,320 and 0 / 104,857,600 half elements); current vs host dequant
+reference max|rel| 4.8e-4 (w1) / 4.4e-4 (w2) = fp16 rounding only.
+
+**Mechanism:** the loader is ~half the kernel time; register staging + one
+chunk lookahead hides ~40 % of w1's load time (-1.83 of 4.33 ms). w2 has a
+single K chunk (K=96 -> 3 blocks < 4 per iteration), so only the register
+staging applies there -> -4.5 %.
+
+**Probe-baseline caveat (SUPERSEDED by §16.1 — read that first):** the in-probe
+`current` copy ran w1 at 8.57-8.75 ms, but the engine's actual current kernel
+runs w1 at **7.59 ms** (in-engine op A/B, §16.1); the probe's two-phase
+(6.90-7.05) agrees with the engine's two-phase (7.08). So the probe's
+**relative** deltas above (-19.4 %/-4.5 %, pair -15 %) are inflated by a slow
+baseline copy and must NOT be used; the authoritative in-engine kernel delta is
+**w1 -6.7 %, w2 -2.0 %, chain -4.75 % = -28.4 ms per 48 layers** (§16.1), and
+the measured e2e row is **+0.91 % prefill / -13.3 ms S2 / -537 ms P1** (§16.2).
+Lesson: an L1 probe's "current" arm must be the engine binary's own op
+(`torch.ops._C`), not a copied kernel; otherwise the baseline error is charged
+to the optimization.
+
+**Engine patch (committed `a1b7c9e9da` on `8ff8970557`; `scratch/moe_two_phase/engine/moe.cuh.patch`, 233
+lines, csrc-only, 1 file):** new `moe_q8_0_twophase<scalar_t, need_check>`
+kernel in `csrc/quantization/gguf/moe.cuh` (drop-in from the probe) +
+dispatch in `ggml_moe_q8_0_q8_1_cuda` behind `VLLM_GFX906_MOE_TWO_PHASE=1`
+(`std::getenv`, read once, default OFF = legacy kernel). Tile, LDS (20.2 KB /
+block) and weights are unchanged -> **0 VRAM impact**; c1 unchanged (decode
+<=4 tokens uses `ggml_moe_a8_vec`); c8 decode hits `ggml_moe_a8` only if it
+takes the MMQ path -> bitwise identical and equal/faster. Isolation compile
+`test_moe_tp.cu` (ggml-common + vecdotq + moe_common + the new kernel, half +
+float instantiations, both need_check branches) passes clean. Because it is
+csrc, adoption needs a `_C` rebuild + new `.so` + manifest and a fresh boot
+(`tp8moe`: FINAL_ENV + HC `VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1` +
+`VLLM_GFX906_MOE_TWO_PHASE=1`) with the batch-8 gate first (bitwise
+identical -> GREEN expected) and S2/P1 vs `tp8repack` (2090.69 / 1959.16 /
+1957.9 / 68137.96) and `tp8hc`.
+
+### 16.1 In-engine op A/B (authoritative kernel delta) — why the probe over-stated the win
+
+`kernels/gfx906_moe/prefill_tile_probe.py --dev 0 --m 4096 --tiles 0 --reps 3
+--routing uniform`, 1 GPU (lease `…86ad97ea`, released; 06:28:27-06:28:34), on
+the **new binary** `_C.abi3.so` `66b8fb133cef` (engine `a1b7c9e9da`), the same
+`torch.ops._C.ggml_moe_a8` the prefill calls (`_gguf_moe_use_mmq(Q8_0,4096)` ->
+`block_size=token_tile(0)` -> `ggml_moe_q8_0_q8_1_cuda` -> `std::getenv` ->
+`moe_q8_0_twophase`; env witness in the container confirms the flag; the new
+`.so` carries the `moe_q8_0_twophase` symbols), `VLLM_GFX906_MOE_TWO_PHASE=0`
+vs `=1`:
+
+| arm (same binary) | w1 µs | w2 µs | w1+w2 chain µs | 48L |
+|---|---:|---:|---:|---:|
+| env=0 (legacy `moe_q8_0`) | 7592.8 | 3983.4 | 12462.5 | 598.2 ms |
+| env=1 (two-phase) | **7082.7 (−510.1, −6.7 %)** | **3903.0 (−80.4, −2.0 %)** | **11870.7 (−591.8, −4.75 %)** | **569.8 ms (−28.4 ms)** |
+| delta | −6.7 % | −2.0 % | −4.75 % | **−28.4 ms/48L** |
+
+So the true in-engine kernel gain is **−6.7 % w1, −2.0 % w2, −4.75 % chain
+(−28.4 ms per 4096-token prefill)**, not the probe's −19.4 %/−4.5 %: the
+probe's *current* copy ran w1 8.57-8.75 ms vs the engine's 7.59 ms (the
+probe's two-phase 6.90-7.05 ≈ engine's 7.08 — the two-phase absolute agrees;
+the baseline was ~13 % slow, and w2 was the opposite sign: probe 3.69 vs
+engine 3.98). Two-phase fires for all 48 layers at prefill; w2 has one K chunk
+(K=96) so only register staging applies there. Practical consequence: the
+hardware ceiling of this lever is **~−28 ms**, not −76 ms; `notes/37` rev 5.23
+projections (0.994× / 1.007× parity) were corrected to the measured 0.976×.
+
+### 16.2 `tp8moe` e2e row (gate GREEN; acceptance hairline miss)
+
+Build: commit `a1b7c9e9da` (on `8ff8970557`), `./infra/build_vllm_gfx906.sh
+--build`, log `logs/moe_build_061053.log`, rc 0; installed
+`vllm-0.1.dev12632+ga1b7c9e9d.rocm714`; new `_C.abi3.so`
+`66b8fb133cefd6a080ef9763378ad6b32b6eee561c897aa2ad1cbf41b3b5bb92` (131,265,920
+B); manifest `scratch/build_manifest_a1b7c9e9da.txt`. `_rocm_C` hash changed
+(`ff928eb5…`, 40,690,056 B vs `6997287e…`, 40,685,960 B): full editable rebuild
+is not bit-reproducible (all 7 `.so` hashes change every build; `_rocm_C`
+sources unchanged; prior builds did the same). Boot `tp8moe` :8100, env =
+16-var `tp8hc` env + `VLLM_GFX906_MOE_TWO_PHASE=1` (17 vars), FINAL_FLAGS,
+`HEAD e621d34947` (engine `a1b7c9e9da` + docs), KV 536,707, `dirty=0`,
+`bin_stale=0`, `csrc_dirty_since_build=0`, env_sha `bf1e8d4a`, `capture [1..8]`;
+`logs/tp8moe/`.
+
+| row | tp8repack | tp8hc (HC) | **tp8moe (HC+MoE)** | Δ vs tp8hc |
+|---|---:|---:|---:|---:|
+| c1 ms | 17.956 | 17.89 | **17.915** | +0.02 |
+| c8 ms (agg) | 52.382 (153.27) | 52.476 (152.5) | **51.633 (154.94)** | −0.84 (see below) |
+| prefill_4096 t/s | 2090.69 | 2118.71 | **2137.91** | **+19.2 (+0.91 %)** |
+| TTFT@4096 ms | 1959.16 | 1933.25 | **1915.89** | **−17.36** |
+| TTFT@512 ms | 447.91 | 445.60 | **438.73** | −6.9 |
+| S2 TTFT ms | 1957.9 | 1927.4 | **1914.15** | **−13.25** |
+| P1 ms | 68137.96 | 67115.1 | **66577.8** | **−537.3 (−0.80 %)** |
+| ratio vs llama 2190 | 0.955× | 0.968× | **0.976× attach / 0.977× S2 (2140.0 t/s)** | |
+
+Gate GREEN (first measurement, 06:22:46; `--dir logs/reval2 --tag moe`):
+prompt_ppl 1.231880, batch1 [1.11947, 1.11947] repeat-identical, batch8 16 vals
+1.072-1.251 (median 1.1646), first_div [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61],
+8/8 coherent (bitwise-identical MoE -> expected).
+
+**Acceptance:** pre-registered `prefill_4096 >= 2140` or `S2 <= 1905` ->
+**MISSED by a hair**: 2137.91 (−2.1 t/s) and 1914.15 (+9.2 ms). Positives are
+consistent across all three e2e rows (TTFT@4096 −17.4, S2 −13.3, P1 −537 over
+32 chunks = −16.8/chunk) and the in-engine op delta is −28.4 ms; e2e transfer
+is ~50-60 % of the op-level delta, and note `tp8hc` was measured on the old
+`.so` `ff25938d` while `tp8moe` is on the rebuilt `66b8fb13` (sources = same +
+`moe.cuh` only) — the row delta mixes flag + full-rebuild codegen drift (a
+flag-OFF control on the new `.so` would separate them; not run).
+
+**c8 −0.84 ms is NOT two-phase:** c8 decode does take `ggml_moe_a8`
+(8 >= mmq-min 5 -> mmq path) so the new kernel runs there too, but c8 MoE is
+only ~144 w1 blocks + ~1440 w2 blocks -> expected ~10-20 µs; the 0.84 ms is
+rebuild/noise within the 51.6-52.5 c8 row spread; c1 flat (+0.02).
+
+**Adoption status — ADOPTED (lead decision 06:35, hairline miss waived; canonical row `tp8moe`).**
+The 2140/1905 gate was pre-registered on the inflated L1 projection; the
+in-engine truth (−6.7 % w1 / −2.0 % w2 / −28.4 ms per 48L, chain −4.75 %) and
+the consistent e2e gains (TTFT@4096 −17.4 ms, S2 −13.3 ms, P1 −537 ms, both
+reps; bitwise identical; gate GREEN; c1 flat; 0 VRAM) make this a real,
+zero-risk gain, and binary/tree/env are already aligned (reverting to strict
+`tp8hc` would need a revert + rebuild + re-verify boot). **Canonical `tp8moe` =
+17-var env (16-var `tp8hc` env + `VLLM_GFX906_MOE_TWO_PHASE=1`), FINAL_FLAGS,
+`.so 66b8fb133cef`, engine `a1b7c9e9da` (csrc diff vs `8ff8970557` = `moe.cuh`
+only), KV 536,707, env_sha `bf1e8d4a`.** c8 51.633 is recorded as "unchanged
+within rebuild noise (51.63-52.48 across the three rows), NOT a two-phase
+effect". Parity: **2137.91 attach / 2140.0 S2 vs llama.cpp 2190 = 0.976x
+(attach) / 0.977x (S2)**; remaining gap ~52 t/s (~2.4 %).
