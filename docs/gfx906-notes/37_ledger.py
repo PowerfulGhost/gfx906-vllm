@@ -62,6 +62,11 @@ DENSE_KEYS = ['shexp', 'gdn', 'gdn_extra', 'qsa', 'indexer_p', 'hc', 'lm_head',
 ACT_KEYS = ['attn_gather', 'qsa_kv_write', 'gdn_state_rw', 'indexer_cache']
 
 total = sum(B.values())
+print("REV 5.10 c8 CAVEAT: all build#2 c8 timings (kfusion-gdn 55.58, 01:11 trace c8 column,")
+print("  hc-mmq 55.847, gdn-outproj 52.314) are TIMING-ONLY on a batch-8-corrupt-output base")
+print("  (build#2 grouped-multivec rows 5-8; root cause d8c175c0f0). c1/c4 coherent. c8 baselines")
+print("  VOID pending fixed-base control; expected fixed-base c8 56.2-58 base / 54.1-54.7 arm")
+print("  (delta ~-3.3 ms, L1-bounded -3.40). Byte/roof arithmetic below is unaffected.\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -204,13 +209,13 @@ print("  HC call-form: P4/L1 ceiling -147 ms; moerepack A/B measured -124 ms")
 # measured hc-mmq combined row (prefill-attn 02:29; sha 77f688818c, env_sha 0f74af27)
 ctrl = {'c1': 21.433, 'c8': 55.580, 'agg': 143.94, 'prefill': 1666.53, 'ttft4096': 2457.80, 'ttft512': 492.57}
 comb = {'c1': 23.213, 'c8': 55.847, 'agg': 143.25, 'prefill': 2017.10, 'ttft4096': 2030.64, 'ttft512': 528.90}
-print("  combined prefill row hc-mmq MEASURED: c1 23.213 (+1.78) c8 55.847 (+0.27) agg 143.25 (-0.69)")
+print("  combined prefill row hc-mmq MEASURED (prefill VALID; c8 cells VOID): c1 23.213 (+1.78, HC-layout leak, fixed e0098e0562)")
+print("    c8 55.847 (+0.27) / agg 143.25 (-0.69) — build#2 corrupt-output timings, VOID")
 print(f"    prefill_4096 {comb['prefill']:.1f} t/s (+{comb['prefill']-ctrl['prefill']:.1f}, "
       f"+{100*(comb['prefill']/ctrl['prefill']-1):.1f} %), TTFT@4096 {comb['ttft4096']:.1f} ms "
       f"(-{ctrl['ttft4096']-comb['ttft4096']:.1f} ms), TTFT@512 {comb['ttft512']:.1f} (+{comb['ttft512']-ctrl['ttft512']:.1f})")
-print("    decode caveat NOT QSA: QSA flag inert for base_programs <= 512; regression attributed by")
-print("    exclusion to non-QSA flags (HC layout / FLA chunk_h / MMQ arm / E grid); no isolation boot")
-print("    as of 02:35; combined arm not adopted; base stays kfusion-gdn")
+print("    decode caveat NOT QSA: QSA flag inert for base_programs <= 512; HC-layout leak (fixed e0098e0562);")
+print("    no isolation boot as of 02:35; combined arm not adopted; base stays kfusion-gdn")
 anchor = comb['ttft4096']; parity = 4096 / 2190 * 1e3
 print(f"  parity with llama.cpp 2190 t/s = {parity:.0f} ms -> need -{anchor-parity:.0f} ms from the anchor: "
       f"repack -88 + ~38 % GDN, or ~84 % GDN alone")
@@ -218,12 +223,15 @@ print(f"    +dense repack -88 -> {anchor-88:.0f} ms ({4096/((anchor-88)/1e3):.0f
       f"+GDN -190 +repack -88 -> {anchor-278:.0f} ms ({4096/((anchor-278)/1e3):.0f} t/s, 1.07x)")
 print("  push-8: NOT viable as-is (flag slows host load ~6x even warm; no A/B row) - AR line stays")
 print("    trace-based; potential ceilings only")
-print("  GDN out_proj e2e MEASURED (gdn-outproj; HEAD 08cccc14e9, env_sha 935ef39f, dirty 0):")
-print("    c1 17.952 ms (-3.48, -16.2 %), c8 52.314 ms (-3.27, -5.9 %), agg 152.92 t/s (+9.0, +6.2 %)")
-print("    attach 17.954 / 52.292; prefill 1664.6, TTFT 493.5 unchanged; PPL/NLL bit-identical")
-print("    L1->e2e mask 1.01 @c1 / 0.96 @c8; kernel block c1 9.17->5.69 (486 GB/s), c8 32.05->28.78 (246 GB/s)")
-print("    practical: c1 %.1f t/s, c8 %.1f t/s aggregate; base row stays kfusion-gdn (adopt recommended)"
-      % (1/0.017952, 8/0.052314))
+print("  GDN out_proj e2e (gdn-outproj; HEAD 08cccc14e9, env_sha 935ef39f, dirty 0): c1 VALID / c8 VOID")
+print("    c1 17.952 ms (-3.48, -16.2 %; attach 17.954) — coherent c1 output, banked")
+print("    c8 52.314 / agg 152.92 / -3.27 / +9.0 — VOID pending fixed-base control (build#2 base")
+print("      batch-8 corrupt, root cause d8c175c0f0; expected fixed-base arm c8 54.1-54.7, delta ~-3.3)")
+print("    prefill 1664.6, TTFT 493.5 unchanged; PPL/NLL bit-identical (0.00 % rel)")
+print("    L1->e2e mask 1.01 @c1 (c8 mask void); c1 kernel block 9.17->5.69 (486 GB/s); c8 block 28.78 VOID")
+print("    practical c1 %.1f t/s; c8 aggregate void (fixed-base expected 146-148 arm / 138-142 base)"
+      % (1/0.017952,))
+print("    adopt c1, hold c8 (notes/47 acca6ffce1/dc2ee21166); base row stays kfusion-gdn")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
