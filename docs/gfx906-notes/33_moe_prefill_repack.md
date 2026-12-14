@@ -1001,3 +1001,81 @@ only), KV 536,707, env_sha `bf1e8d4a`.** c8 51.633 is recorded as "unchanged
 within rebuild noise (51.63-52.48 across the three rows), NOT a two-phase
 effect". Parity: **2137.91 attach / 2140.0 S2 vs llama.cpp 2190 = 0.976x
 (attach) / 0.977x (S2)**; remaining gap ~52 t/s (~2.4 %).
+
+## 17. Round-5: GDN chunked prefill — recompute_w_u BK=BV=32 + chunk_o 64x64x4 (−12.06 ms/×36; adopted)
+
+**Target.** GDN has **36 layers** (48-layer model = 36 GDN + 12 QSA, s9.2); trace
+GDN-chunked 86.3 ms = `chunk_h` 0.617 + `recompute_w_u` 0.783 + `chunk_fwd_o`
+0.486 + `merge64` 0.144 + `kkt` 0.128 + `scalar_sigmoid_mul` 0.175 + `cumsum`
+0.008 + ~0.06 ms/layer. Per-prefill saving = per-layer delta x **36**.
+
+**Harness (1 GPU, no engine, scratch only):** `scratch/gdn_r5/gdn_r5_probe.py`
+(single-pass config sweep) and `scratch/gdn_r5/gdn_r5_paired.py` (paired A/B,
+8 alternating (base, candidate) rounds x 3 reps, round-median + CV, numerics
+vs base); chain = `chunk_gated_delta_rule_fwd` at T=4096, H=6 value heads, Hg=2,
+K=V=128, BT=64 (one GDN layer). Raw `results/kernel/moe/gdn-r5-20261215-0720/`
+(`full.{csv,log}`, `paired.{csv,log}`, `validate.csv`). Lease `…b9a46ea6`
+(dev 0-1) acquired 07:07:03, released 07:14:07; rocm 0 %; no containers.
+
+**What the kernels actually are (code read):**
+* `recompute_w_u_fwd_kernel`: `@triton.autotune` varies only `num_warps` in
+  {2,4,8} x `num_stages` in {2,3,4} (9 configs, `configs=[Config({}, ...)]` with
+  **empty kwargs**); **BK=64 and BV=64 are hardcoded call arguments** in
+  `wy_fast.recompute_w_u_fwd` and are NOT autotuned. The autotuner picks 4
+  warps (trace block=(256,1,1) = 4x64) — no per-call autotune overhead (the
+  0.59-0.78 ms is GPU kernel time). Grid = (NT=64, B*H=6) = 384 programs, each
+  doing 4 `tl.dot`s of 64x64; bytes ~24 MB/layer (memory roof ~31 us) vs
+  0.36-0.78 ms -> not memory bound.
+* `chunk_fwd_o`: autotune BK/BV in {32,64} x warps {2,4,8} x stages {2,3,4};
+  pinned first config BK=32,BV=32,w=2.
+* `chunk_h`: override BV=16/w=4/ns=2; BV in {32,64} autotune set, warps
+  {2,4,16} pre-prune, s3/s4 exceed LDS (64 KiB).
+* `scalar_sigmoid_mul` is the C++ `SigmoidAndMul` (`torch.sigmoid(gate)*x`,
+  qwen2_moe gate path), not a config-tunable GDN Triton kernel -> no lever.
+* A split-N variant of recompute (grid (NT, B*H, 4), one program per u/w
+  64-slice; 4x programs, same dots, bitwise identical) was tested and is
+  **not faster** (chain 1.696 vs 1.671 ms -> +0.03 ms/layer): 384 programs is
+  not fixed by more blocks; BK=BV=32 wins by pipelining narrower dots inside
+  the same program.
+
+**Single-pass sweep caveat:** `full.csv` had clock/thermal drift (baseline
+1.666 ms at start -> 1.877 ms at end, +13 %), so its per-arm deltas are
+unreliable (e.g. the early `rec_32x32` arms looked like -0.21 ms, the late
+`chunk_h` arms inflated). **The paired A/B is the L1 record** (round-CV 1-2 %):
+
+| arm (vs base: chunk_h 16x4, pinned others, autotuned recompute) | paired delta/layer | x36 = per prefill | round-CV | numerics vs base |
+|---|---:|---:|---:|---|
+| **rec32**: recompute BK=32,BV=32,w=4,s=2 | −0.2298 ms | **−8.27 ms** | 2 % | bitwise identical (o 0/3,145,728; final 0/98,304) |
+| **o64**: chunk_o BK=64,BV=64,w=4,s=2 | −0.1018 ms | **−3.66 ms** | 5 % | bitwise identical |
+| **rec32+o64 (combined)** | **−0.3350 ms** | **−12.06 ms** | **1 %** | **bitwise identical** (rounds −0.331…−0.341; base 1.690±0.2 %, cand 1.356±0.3 %) |
+| rec32s3+o64 | −0.3194 ms | −11.50 ms | 2 % | bitwise identical |
+| rec64w4s4+o64 | −0.1266 ms | −4.56 ms | 6 % | bitwise identical |
+
+Additive ✓ (−8.27 + −3.66 = −11.93 ≈ −12.06). Direct recompute alone (synthetic
+A): 0.357 ms/layer (64x64,w4) -> 0.191 ms/layer (32x32,w4). Config space swept:
+w2/w8 and BK/BV in {128x64, 64x128, 128x128, 32x64, 64x32} all worse; chunk_o
+BK/BV=128 (+0.3…+2.4 ms/layer), warps 8, stages 1/3 all worse; chunk_h only
+BV=16/w=4/ns2 is best (s3/s4 out of LDS; BV 8/32, w2/w8, s1 worse). **No
+further config win in kkt/merge64/solve16** (s15) or chunk_h.
+
+**Implementation (Python-only, no rebuild, `_C` stays `66b8fb13`):**
+* `vllm/model_executor/layers/fla/ops/wy_fast.py`: `recompute_w_u_fwd` reads
+  `VLLM_GFX906_FLA_RECOMPUTE_TILE` ("BKxBV" or "BKxBVxwarps", e.g. `32x32` /
+  `32x32x4`) -> BK/BV call args; unset = 64x64 + full autotune (unchanged).
+* `vllm/model_executor/layers/fla/ops/gfx906_pin.py`: `_OVERRIDES` generalized
+  (`{kwargs}, env`, value = x-separated kwargs values + warps): chunk_h
+  `16x4` (unchanged) + chunk_o `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` ->
+  `Config({"BK":64,"BV":64}, w=4, ns=2)`; when the recompute env is set the
+  module pins `recompute_w_u_fwd_kernel` to `Config({}, w=4, ns=2)` (avoids a
+  9-config autotune on the new (BK,BV) key) and logs
+  `gfx906: FLA pin overrides active: …` (startup witness); unset = byte-for-byte
+  current behaviour. CPU parser test: 19/19 checks OK (env unset -> None;
+  "16x4"/"64x64x4"/"32x32"/"32x32x4"/"on"/bad inputs).
+* Boot `tp8gdn`: tp8moe 17-var env + `VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` +
+  `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` = **19 vars**, FINAL_FLAGS.
+
+**Projection (100 % transfer):** TTFT@4096 1915.89 -> ~1903.8 ms (~2151.5 t/s);
+S2 1914.15 -> ~1902.1 ms; P1 66577.8 -> ~66192 ms; c1/c8 unchanged.
+Acceptance: prefill >= 2150 t/s or S2 <= 1908 ms — predicted to pass on both
+legs by a hair (prefill margin ~1.5 t/s, S2 margin ~6 ms vs +-10-15 ms e2e
+noise); 0.982-0.983x llama. e2e row below when the boot lands.

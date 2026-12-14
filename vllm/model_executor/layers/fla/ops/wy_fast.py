@@ -9,6 +9,8 @@
 
 # ruff: noqa: E501
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
@@ -184,6 +186,33 @@ def recompute_w_u_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = 64
+    # gfx906 pinned tile override (default OFF): VLLM_GFX906_FLA_RECOMPUTE_TILE
+    # = "<BK>x<BV>" sets the call args BK/BV (they are NOT autotuned -- the
+    # autotune set only varies num_warps/num_stages). 32x32 measured -0.23 ms/
+    # layer on the GDN prefill chain at T=4096, H=6, Hg=2, K=V=128, BT=64,
+    # bitwise identical (notes/33 s17); gfx906_pin.py pins warps/stages to
+    # (4, 2) when this env is set. Unset keeps 64x64 + full autotune.
+    _tile = os.getenv("VLLM_GFX906_FLA_RECOMPUTE_TILE", "").strip().lower()
+    if _tile:
+        try:
+            if _tile in {"1", "on", "true", "yes"}:
+                _bk, _bv = 64, 64
+            else:
+                _parts = [int(p) for p in _tile.split("x")]
+                if len(_parts) not in (2, 3):
+                    raise ValueError(_tile)
+                _bk, _bv = _parts[0], _parts[1]
+            if _bk <= 0 or _bv <= 0:
+                raise ValueError(_tile)
+            BK, BV = _bk, _bv
+        except Exception:  # noqa: BLE001
+            from vllm.logger import init_logger
+
+            init_logger(__name__).warning(
+                "gfx906: ignoring invalid VLLM_GFX906_FLA_RECOMPUTE_TILE=%r "
+                "(expected '<BK>x<BV>', e.g. 32x32)",
+                _tile,
+            )
 
     if _is_gfx906_rocm() and not GFX906_GDN_TRITON_PREFILL_ENABLED:
         return _recompute_w_u_fwd_eager(
