@@ -47,13 +47,20 @@ launch-config / register-allocation problem recoverable without a new kernel?
    (TP4, group_size 6), only for `base_programs > 512`; + `iterative-ilp`. The existing
    `gs=8/12` rules (TP1/TP2) are untouched, decode (`base_programs ≤ 8`) is untouched.
    Python-only, no rebuild. CPU-only L0 test `tests/gfx906/test_qsa_prefill_narrow_dispatch.py`.
-5. **Expected e2e: −141…−153 ms on the 4096-token prefill** (12 × ~11.8–12.3 ms,
-   depending on whether the engine runs the L1 23.9 ms or the trace's 24.65 ms base) =
-   **5.8–6.1 % of the prefill** → prefill_4096 **1666 → ~1765–1775 t/s**; decode c1/c8
-   and TTFT@512 unchanged by construction (rule requires `base_programs > 512`;
-   T=512 at TP8 is exactly 512). **This does not reach the 1800 t/s / 177 ms mission
-   target**: the launch-config ceiling measured here is **1.99×** (295.8 → ~143 ms),
-   and the remaining ~100–190 ms needs a new kernel (§7).
+5. **E2E, measured in the combined prefill boot `hc-mmq`** (flag folded with HC
+   prefill layout + FLA chunk_h + MMQ arm; §6.1): prefill_4096 **1666.5 → 2017.1 t/s,
+   TTFT@4096 2457.8 → 2030.6 ms = −427.2 ms (−17.4 %, +350.6 t/s)**; the 1800 t/s
+   acceptance is cleared by the combined arm. **QSA's own share is −141…−149 ms
+   (5.8–6.1 % of the prefill) by L1 and additive-with-L1**: HC −124 (A/B) + QSA
+   −141…−149 (L1) + FLA −125 (A/B) = −390…−398 ms predicted vs −427 ms measured
+   (29–37 ms better than the sum → no masking). QSA alone was not booted separately;
+   its L1 implies ~1765–1775 t/s alone, i.e. the 1800 target is a combined-lever
+   target, not a QSA-launch-config one: the launch-config ceiling is **1.99×**
+   (295.8 → ~143 ms; the remaining ~100–190 ms needs a new kernel, §7).
+   Decode: the QSA flag is **inert** for `base_programs ≤ 512` (c1/c8 ≤ 8 at TP8,
+   T=512 prefill = exactly 512); the combined boot's c1 +1.78 ms / TTFT@512 +36 ms
+   regressions are therefore from the other combined flags/E grid, attributed by
+   exclusion and isolated separately (§6.1).
 6. **Closed lead — the remaining headroom is a denser multi-row masked attention
    kernel.** Per-row top-k indices are independent, so the current kernel loads a K/V
    tile for only 3 Q heads. Rows 0–2046 are dense causal; rows 2047–4095 select 50 %
@@ -328,11 +335,20 @@ prefills same, `gs=8/12 → None`, decode/small-prefill `base_programs ∈
 `CUDA_VISIBLE_DEVICES= /opt/venv/bin/python -m pytest tests/gfx906/test_qsa_prefill_narrow_dispatch.py -q`
 (10 passed).
 
-**Dispatch check on GPU** (`scratch/qsa_prefill_l1.py --dispatch-check`): calls the
+**Dispatch check on GPU** (`scratch/qsa_prefill_l1.py --dispatch-check`; dev 0,
+02:15:14–02:15:25, 1 GPU, released, run after the commit `9cad80af02`): calls the
 real `qsa_sparse_paged_attention` entry point with the env flag `0` and `1` on the
-same inputs. With `0` it must reproduce the base arm (23.9 ms, max abs 0 vs base);
-with `1` the bn16_w1_ilp arm (11.9 ms, max abs 2.4e-4 vs base). `VLLM_GFX906_QSA_PREFILL_NARROW`
-unset/`0` → identical code path to the current tree (the branch is the only change).
+same inputs (`results/kernel/qsa/prefill-dispatch-20261215-0215.csv`):
+
+| env `VLLM_GFX906_QSA_PREFILL_NARROW` | ms/layer | x12 ms | max abs vs base arm | mean abs |
+|---|---:|---:|---:|---:|
+| `0` (also the unset/default) | **23.905** | 286.9 | **0.000000** (bit-identical) | 0.0 |
+| `1` | **11.962** | 143.5 | 0.000244 | 1.0e-6 |
+
+Same-run direct kernel arms: base 23.911 / `bn16_w1_ilp` 11.917 → the launcher adds
+~0.03 ms and the flag selects exactly the narrow+ilp config; `0` is bit-identical to
+the pre-change kernel. **Default-off is verified to be the old code path, and the
+on-path is verified on the real entry point** (not only the direct kernel call).
 
 ---
 
@@ -342,14 +358,70 @@ unset/`0` → identical code path to the current tree (the branch is the only ch
 
 **Expected from L1**: the trace kernel is 24.65 ms/layer; L1 says 23.9 → 11.9 ms is
 reproducible on the exact shape, so 12 layers should save 12 × ~11.8–12.3 ms =
-**−141…−148 ms** → prefill_4096 from 1666.5 t/s (2457.9 ms) to **~1765–1775 t/s**.
-`c1`/`c8`/`TTFT@512` unchanged. **Not 1800 t/s**: that needs −177 ms from the
-2457.9 ms baseline, i.e. the kernel would have to fall to ~9 ms/layer (2.7×), beyond
-the measured launch-config ceiling of 1.99×.
+**−141…−148 ms** → prefill_4096 from 1666.5 t/s (2457.9 ms) to **~1765–1775 t/s**
+if QSA ran alone. **Not 1800 t/s alone**: that needs −177 ms from the 2457.9 ms
+baseline, i.e. the kernel would have to fall to ~9 ms/layer (2.7×), beyond the
+measured launch-config ceiling of 1.99×.
 
-### 6.1 Boot result
+QM folded the flag into one **combined prefill boot** (two-flag base +
+`VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` + `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` +
+`VLLM_GFX906_QSA_PREFILL_NARROW=1`, grid `[1..8]`), with the HC call-form fix
+(moerepack's A/B: −124 ms) and FLA/MMQ arms in the same boot. Attribution is
+**additive-with-L1**: HC −124 ms (A/B) + QSA −141…−149 ms (this note's L1) →
+predicted prefill ≈ 2060–2185 ms → **~1870–1990 t/s** (range 1830–2000) for the
+prefill levers; `c1` unchanged; `c8` = MMQ arm only (QSA and HC rules are
+prefill-gated by construction, above). The measured row and the attribution by
+construction are recorded in §6.1.
 
-*(to be filled)*
+### 6.1 Boot result: combined prefill arm `hc-mmq`
+
+Boot: `qwen38-ab-hc-mmq-8100`, lease `hc-mmq-boot` 02:22:26–02:30+; tree HEAD
+`77f688818c`, engine `.so` **`b4fe2226cb37`** (unchanged, `bin_stale=0`,
+`csrc_dirty_since_build=0`), `dirty=0`, KV 589,491 tokens; flags
+`--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
+-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`; env = two-flag base
+(`Q8_MULTIVEC=1`, `GDN_GROUPED_MMVQ=1`) + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` +
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + **`VLLM_GFX906_QSA_PREFILL_NARROW=1`** +
+`VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` (env_sha `0f74af27`). Control: `kfusion-gdn`
+row (18:51+08 boot, `.so` `b4fe2226cb37`, env_sha `83b30def`).
+
+| row (`quick_probe`, attach) | c1 ms | c8 ms | agg c8 t/s | prefill_4096 t/s | TTFT@4096 ms | TTFT@512 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| control `kfusion-gdn` (boot) | 21.433 | 55.580 | 143.94 | 1666.53 | 2457.80 | 492.57 |
+| `hc-mmq` attach #2 (18:26:23 UTC) | 23.201 | 55.903 | 143.11 | 2014.51 | 2033.25 | 526.07 |
+| **`hc-mmq` attach #3 (18:28:18 UTC)** | **23.213** | **55.847** | **143.25** | **2017.10** | **2030.64** | 528.90 |
+| **Δ (3rd attach − control)** | **+1.78** | +0.27 | −0.69 | **+350.6 (+21.0 %)** | **−427.16 (−17.4 %)** | +36.3 |
+
+(Boot row 18:25:34 is a cold first pass: 908 t/s / 4511 ms — ignore; attach #2/#3
+agree within 0.2 %.) `sha` of the row is `77f688818c` (HEAD at boot; the QSA commit
+`9cad80af02` is its ancestor, and the QSA flag is in `env_delta`).
+
+**Attribution by construction + additive-with-L1:**
+* **QSA flag**: fp16 only, `head_dim=256`, `group_size ∈ {3,6}` (TP8/TP4), and
+  `base_programs = q.shape[0] · kv_heads > 512` → **only ≥513-row prefills**. c1 and
+  c8 decode grids are ≤ 8 programs; a 512-token prompt at TP8 is exactly 512; the
+  existing `gs=8/12` rules are excluded. So QSA's contribution is prefill-only;
+  its L1 share is **−141…−149 ms** (12 × 11.8–12.4 ms; 1.99×), and the dispatch
+  check (§5) verified env 0 → 23.905 ms bit-identical to the pre-change kernel and
+  env 1 → 11.962 ms through the real entry point.
+* **Combined prefill**: measured **−427.2 ms**; additive prediction HC (−124, A/B)
+  + QSA (−141…−149, L1) + FLA (−125, A/B) = **−390…−398 ms** → measured is
+  29–37 ms better than the sum, so there is no masking in this boot (the sum is a
+  lower bound on the combined win, or the MMQ arm contributes a little prefill).
+  Prefill_4096 **2017.1 t/s ≥ 1800** → the mission acceptance is met by the combined
+  arm; QSA alone would be ~1765–1775 t/s.
+* **Decode is not QSA**: the combined boot's c1 **+1.78 ms**, c8 **+0.27 ms**,
+  TTFT@512 **+36.3 ms** cannot come from the QSA flag (`base_programs ≤ 512` → the
+  helper returns `None`; c1/c8/T=512 execute the same launch config and the same
+  kernel as before). They belong to the other combined flags / E grid
+  (`HC_PREFILL_LAYOUT`, `FLA_CHUNK_H_TILE`, `MMQ_MIN_TOKENS=64`,
+  `decode_cudagraph_capture_request_sizes=[1..8]`) and are being isolated by
+  QM/lead; QSA-alone expects c1/c8/TTFT@512 identical to control. *(If the
+  isolation boot changes the row, update this table with the isolated row.)*
+* **Isolation caveat**: QSA was folded into the combined boot (one boot instead of
+  two); the −427 ms prefill delta is the combined HC+QSA+FLA(+MMQ) number. QSA's
+  −141…−149 ms share rests on the L1 + dispatch check + the additive sum being a
+  lower bound on the measured delta (measured −427 < predicted −390…−398).
 
 ---
 
@@ -410,10 +482,17 @@ limit**, not a dispatch limit:
   `qsa_prefill_l1.py` first imports vllm before any CUDA tensor), `scratch/qsa_diag.py`.
 * **Data**: `results/kernel/qsa/prefill-compile-20261215.json`,
   `prefill-l1-20261215-0151.csv` (+ log), `prefill-l1-20261215-0154-2.csv` (+ log),
-  `prefill-l1-20261215-0156-3.csv` (+ log).
-* **Code**: `gfx906-vllm/vllm/models/qwen4_exp/amd/ops/qsa.py` (`_qsa_prefill_narrow_tile`
-  + branch + ilp), `gfx906-vllm/tests/gfx906/test_qsa_prefill_narrow_dispatch.py`,
-  `.gitignore` allowlist entry. Default OFF.
+  `prefill-l1-20261215-0156-3.csv` (+ log),
+  `prefill-dispatch-20261215-0215.csv` (+ log); e2e rows in `results/scoreboard.csv`
+  (`kfusion-gdn`, `hc-mmq`) and `logs/ab/server-hc-mmq-8100.log*`.
+* **Code**: commit **`9cad80af02`** on `gfx906-opt` (parent `319ea3b612`): 4 files —
+  `vllm/models/qwen4_exp/amd/ops/qsa.py` (`_qsa_prefill_narrow_tile` + env-gated
+  branch + ilp; also `not is_int8 and not is_int4` so only fp16 caches take it),
+  `tests/gfx906/test_qsa_prefill_narrow_dispatch.py` (new, 10 CPU-only tests pass),
+  `.gitignore` (+1 allowlist line), `docs/gfx906-notes/49_prefill_attn.md`
+  (+ workspace `notes/49`). `git diff a154805d8d..HEAD -- csrc` empty → no rebuild.
+  Default OFF (`VLLM_GFX906_QSA_PREFILL_NARROW=1` enables). Follow-up docs-only
+  commit adds the §5 dispatch check + §6.1 e2e (`docs/gfx906-notes/49` only).
 * **Correction broadcast**: `roofline-model` (notes/37 rev 5.3), `moerepack`
   (notes/33 §9.2/§9.3), lead; notes/37's "QSA headroom up to 2×" now reads
   "1.99× launch-config ceiling, ~1.99× achieved on the kernel".
