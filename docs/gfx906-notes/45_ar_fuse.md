@@ -31,7 +31,9 @@ interaction is unexplained. On the **final config** (`tp8final`, `.so ff25938d2c
 `profile-decode`'s coherent re-take, notes/35 §11) the AR line was re-measured on the
 same 99 nodes: **5.93 ms @c1 (31.1 % of busy) / 11.22 ms @c8 (21.6 %)** — the AR cost
 barely moved while the kernel block fell; AR is now the largest family at c1 and
-second at c8. The push-8 e2e was never tested on that binary (the load regression was
+second at c8. **c4 is not re-taken**: the build#2 batch-8 corruption touched rows 5–8
+only, so the B4 (4-row) trace was coherent; the c4 AR line stays **7.23 ms** — final
+AR line = **5.93 / 7.23 / 11.22 ms @c1/c4/c8**. The push-8 e2e was never tested on that binary (the load regression was
 seen on the two-flag build `b4fe2226cb37`).
 
 ---
@@ -78,6 +80,9 @@ seen on the two-flag build `b4fe2226cb37`).
    99 nodes**; final kernel block 5.95 / 26.24 ms → **AR is 31.1 % of busy at c1 and
    21.6 % at c8** (≈33 % / 22 % of the unprofiled step) — the AR cost barely moved
    (6.07→5.93, 11.51→11.22); the share rose because everything else got faster.
+   **c4 does not change: 7.23 ms** (the batch-8 corruption touched rows 5–8 only, so
+   the B4 4-row trace was coherent on build#2; no c4 re-take) → final AR line
+   **5.93 / 7.23 / 11.22 ms @c1/c4/c8**.
 4. **NCCL env-only is a dead end**: `NCCL_ALGO=Tree` is neutral at 5 KB (83.5 vs
    83.8 µs eager) and worse ≥10 KB; `NCCL_PROTO=Simple` is 137 µs at 5 KB; Tree+Simple
    120 µs. Matches `profile-decode`'s sweep.
@@ -337,8 +342,11 @@ and 32.05→**26.24** (c8) through the adopted levers. With unprofiled step 17.9
 50.47 (matrix c8 52.195; 50.47 is the homogeneous-routing MoE map), the AR share is
 **33 % @c1 / 22 % @c8** of the unprofiled step; AR is now the **largest single family
 at c1** (collective 5.93 vs norm_elem 3.39, hc 3.17, gemm_dense 2.71) and second at c8
-(hc 11.48 > collective 11.22 > gemm_dense 9.24). The
-transfer floor (3.53/7.57) and transport-only savings (2.2/5.3) are unchanged; the
+(hc 11.48 > collective 11.22 > gemm_dense 9.24). **c4 is not re-taken: the batch-8
+corruption touched rows 5–8 only, so the B4 (4-row) trace was coherent on build#2 and
+the c4 AR line stays 7.23 ms** — the final AR line is **5.93 / 7.23 / 11.22 ms
+@c1/c4/c8**. The transfer floor (3.53/7.57) and transport-only savings (2.2/5.3) are
+unchanged; the
 skew component on the final trace is ~2.4 ms @c1 / ~3.65 ms @c8 (5.93−3.53, 11.22−7.57,
 minus the 2 extra collectives). **The push-8 e2e was tested only on the two-flag build
 `b4fe2226cb37`, never on the final binary** `ff25938d2c7d`; whether the host-load
@@ -647,9 +655,10 @@ adoption gate: c1 ≤ 20.0 / c8 ≤ 52.0 (two-flag base; `kfusion-gdn` 21.433 / 
   changing the model maths.
 * **The AR baseline: transfer floor 36.8 µs @5 KB / 78.9 µs @40 KB (chain L1);
   real-step collective 6.07 ms @c1 / 7.23 @c4 / 11.51 ms @c8 across 99 nccl nodes
-  (two-flag trace, §4) and 5.93 / 11.22 ms @c1/c8 on the final config (notes/35 §11);
-  budget residual after AR+HBM: 11.76 / 22.02 / 34.85 on the two-flag base (final
-  base: kernel block 5.95 / 26.24 ms, AR 31.1 % / 21.6 % of busy).** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
+  (two-flag trace, §4) and **5.93 / 7.23 / 11.22 ms @c1/c4/c8** on the final config
+  (notes/35 §11; c4 unchanged from B4); budget residual after AR+HBM: 11.76 / 22.02 /
+  34.85 on the two-flag base (final base: kernel block 5.95 / 26.24 ms, AR 31.1 % /
+  21.6 % of busy).** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
   @c8** (what a faster kernel can remove) and **peer-arrival/skew ~2.5 ms @c1 / ~3.9 ms
   @c8** (what it cannot). The skew is a separate lever (stream ordering / replay
   alignment; early-node inflation after the 17–19 ms graph-launch skew; prefill tail
