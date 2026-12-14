@@ -854,6 +854,19 @@ final bundle at GO. Nothing below is a model or an expectation; **c8/agg deltas 
 | 6 | prefill bundle: `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated ≥2048) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` + `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4` (final bundle) | combined boot `hc-mmq`: warm passes prefill **2014.5 / 2017.1 t/s** = 2033.3 / 2030.6 ms vs 2457.8 ms (build#2) baseline; c8 55.85–55.97 † (MMQ=64 arm); c1 23.19–23.21 and TTFT@512 526–529 with the ungated HC flag | prefill **−427.2 ms / +21.0 %** (valid; prefill path clean; beats additive L1 sum −390…−398 ms by 29–37 ms, no masking); c1/TTFT regression = HC-layout leak, removed empirically by the `rows ≥ 2048` M-gate `e0098e0562`; c8/agg † void | combined arm on build#2, additive attribution by construction (HC −124 A/B + QSA −141…−149 L1 + FLA −125 A/B); c8/agg void; **final matrix measures the gated bundle on the coherent config: prefill 2008.8 t/s (S2), TTFT@512 462.0 ms (attach) / 464.5 ms (S1), c1 17.87 ms — no c1/TTFT regression, and TTFT@512 is 29 ms *better* than the old 491–493** | `notes/33` §12, `notes/49` §6.1, `notes/37` rev 5.6/5.8, `docs/gfx906-notes/42_hc_opt.md` §11.6 |
 | 7 | `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8` (final bundle) | measured only on the corrupt base: boot c1 21.437 / c8 54.622 † / agg 146.46 † / prefill 1665.5; attach c1 21.545/21.502, c8 54.549/54.571 †, agg 146.66/146.60 † | c8 **−0.96…−1.03 ms** on build#2 = **not admissible**; L1 predicts −1.06…−1.13 ms; c1/prefill unchanged by construction; **the final matrix is the first coherent measurement of this lever** | L1: n=8 `_small_m_gemv` 17.9 µs vs `triton_matmul` 106.5 µs; numerics max_rel 6.6e-5, ≤7 ULP on 0.3 %; probe boot `qsa-maxm` (build#2, `env_sha d4030b20`) | `notes/48` §4/§5–§7 |
 
+**Not adopted — MTP (coherent-base re-test, `mtp-final`, 04:33:11–04:50:15; `notes/41` §5.4/§6).**
+On the same binary/env as the final row plus `--speculative-config {"method":"mtp",
+"num_speculative_tokens":2}` and the fused MTP GGUF (KV 466,957 = −20.8 %), MTP n2 is a **c1/c2
+accelerator only**: **S1 74.93 t/s (+33.6 % vs 56.07)**, **S2 78.23 (+43.5 % vs 54.53)**, **c2
+90.3 pure agg (+9.7 % vs 82.3)**; **c3–c8 lose −47…−58 %** (c3 **−58.3 %**, c8 **−47.3 %**) because
+verify grows past the 8-row multivec band (c3 = 9 rows is the cliff; c8 = 24 rows, step 221.3 ms).
+**The old build#2 "p2 collapse at batch ≥5" is VOID** — on the coherent base p2 = .34–.47 and
+p1 = .65–.72 at every concurrency; the draft ran at 5/6/8 rows on build#2, inside the corrupt
+band. Gate on the MTP boot = **RED on criterion D only** (first-divergence 69 > 64 window; the
+corruption signature 1–3 is absent, min 4; A/B/C/E/G GREEN, C = the hold trigger; lead-waived;
+non-MTP-calibrated D — future MTP boots should fail only on <3). No scoreboard row; verdict =
+**c1/c2-only serving mode, not adopted, not in the canonical env**; old MTP rows are c8-void.
+
 ### 17.3 Landed/validated during the round, end-to-end status
 
 These are the round's later levers. Each has **L1 measured** and a pre-registered e2e gate; the
@@ -939,7 +952,11 @@ ff25938d…`, final env + `--profiler-config`, KV 592,596) took the **coherent c
 (`logs/tp8final/trace/`; see §18). (6) `M4` has **2 passes**, M2/M8 **3**, S1–S4 **3 reps
 + 1 discarded warmup**, P1 **3 reps** (no warmup), ladder **2 reps + 1 warmup**, churn **2 reps**.
 (7) `results/scoreboard.csv` has the `tp8final` attach row; `results/2026-12-14/l3/*-tp8final-*`
-and `results/2026-12-15/l3/*-tp8final-c*` hold the runs.
+and `results/2026-12-15/l3/*-tp8final-c*` hold the runs. (8) **MTP re-test is a separate boot**
+(`mtp-final`, 04:33:11–04:50:15): same `.so ff25938d…`/`FINAL_ENV`/`FINAL_FLAGS` + `--speculative-config
+{"method":"mtp","num_speculative_tokens":2}` + fused MTP GGUF, tree `995c084e1d` clean at boot, KV
+466,957, boot 5 m 40 s; no scoreboard row; results `notes/41` §5.4/§6 and §19.1 #10. It is **not**
+part of the canonical row.
 
 ### 17.5 Final L3 matrix (full matrix; S1–S4, P1, M2/M4/M8)
 
@@ -1004,7 +1021,12 @@ prompt; churn b8 50.70 a long-context bucket — do not mix). §18 is written fr
 build#2 trace is kept only for the old-vs-new comparison (its c8 column is c8-void). (7) **Model-loading/boot figures are cold-cache:** 158.7 s slowest rank (77.0 s
 fastest) and 237 s to ready; a warm reload is ~54 s. (8) The gate ran **first**; no timing cell was
 measured before the GREEN verdict. (9) `quick_probe` attach ran with `--no-check` (the old
-`kfusion-gdn`-pinned bands are stale).
+`kfusion-gdn`-pinned bands are stale). (10) **MTP is a separate, non-canonical boot** (`mtp-final`,
+04:33:11–04:50:15; `FINAL_ENV` + `FINAL_FLAGS` + `--speculative-config {"method":"mtp",
+"num_speculative_tokens":2}` + fused MTP GGUF, `.so ff25938d…`, tree `995c084e1d`, KV 466,957):
+c1 S1 74.93 t/s (+33.6 %), S2 78.23 (+43.5 %), c2 +9.7 %, c3–c8 −47…−58 % (c3 = 9-row verify
+cliff), p2 .34–.47 (no collapse), gate RED on D only (late 69s; lead-waived), no scoreboard row —
+§19.1 #10, `notes/41` §5.4/§6.
 
 **Scorecard vs the llama.cpp yardstick (same weights, same box** — `pp512 857`,
 `pp4096 2190`, `pp131072 1728`, `tg128 46.2 / 41.5 / 35.3 t/s at 0/32k/128k`**)**: **vLLM (post-fix, final config) vs llama.cpp, same weights/box — measured ratios:**
@@ -1057,6 +1079,18 @@ accumulation-order/dtype drift vs the old `.so` (the fixed binary carries the cs
 out_proj reduction-order change; within-boot repeat-identical is True for batch-1), not a
 regression; the batch-8 gate is the admissible criterion. **The first-launch gate aborted on a
 path bug — the relaunch's gate and numerics are the ones quoted.**
+
+**MTP boot gate (separate `mtp-final` boot, §19.1 #10):** `gate=RED` on **criterion D only** —
+first-divergence `[4,4,24×6,27×4,60,60,69,69]` vs window `[3,64]`: the corruption signature
+1–3 is absent (min 4) and the two 69s are *later* divergence than any healthy non-MTP sample
+(4–61; batch-1 and batch-8 agree longer); A prompt 1.231880 ✓, B b1 [1.174, 1.174] repeat-identical
+✓, **C batch-8 PPL 1.069–1.153 ✓ (the documented hold trigger)**, E 8/8 coherent ✓, G 8×128 ✓;
+F skipped by design (`bench/ppl.py` HTTP-400s on the speculative config). Criterion D is calibrated
+on non-MTP; **a future MTP boot should fail D only on <3 (or compare MTP tokens against the
+non-MTP reference)**. Lead waived the strict RED rule for this one-sided range miss and approved
+publication with the label `gate=RED (D-only upper-bound; A/B/C/E/G GREEN; no 1–3 corruption
+signature; MTP later-divergence)`; no scoreboard row was written. **The canonical `tp8final` gate
+remains GREEN.**
 
 ## 18. Where the time goes now (round-2 state)
 
@@ -1311,7 +1345,7 @@ the detail.
 | 7 | **NCCL_ALGO=Tree / Simple (env-only collective win)** | eager 5 KB: default Ring **83.84 µs**, Tree **83.52**, Simple **137.20**, Tree+Simple **119.68**; at 10 MB Tree 1380 vs 939 µs | **dead end**; no free NCCL env win; matches `profile-decode`'s sweep | `notes/45` §0/§4, `notes/35` §3 |
 | 8 | **Push-8 custom AR** (`VLLM_GFX906_CUSTOM_AR_PUSH=1`) | **L1 timing INVALID**: in a spawned process `import vllm` degrades the RCCL group 10–10,000× (5 KB AR 87.5 µs → 1.48 s; push-8 242–247 ms), independent of flag and import order; the in-graph arm had a one-rank spin. **Correctness valid**: order-exact vs deterministic rank-order fp32-accumulate reference (`torch.equal`), all 8 ranks bit-identical, ≤1 fp16 ULP vs RCCL (`max abs(push−ref)` 3.39e-3 @5 KB, 3.88e-3 @10 KB). **E2E NOT MEASURED in two env-ON boots**: the custom path engages at init (`push-based one-shot on 8 PCIe ranks`, `Using ['CUSTOM']`) but neither boot reached a forward. Boot #1 (00:52–01:03) was cold-cache (PLE 173 s, 4.4 weights/s); the warm retry #2 (02:16–02:21, **`Cached` 196–197 GB throughout**) reproduced a **~6× slower host weight load with the flag ON** (first load phase 178–185 s vs 30–31 s flag-OFF; 1,812/6,224 warnings at the 5-min cut), killed on the health cut. Mechanism **open**; not the page cache, not `CustomAllreduce.__init__`, no AR kernel runs during loading | **NOT MEASURED, default-OFF**; no claim for or against the speedup; transport-only headroom remains ~2.2 ms c1 / ~5.3 ms c8; a retry needs the load-path interaction diagnosed first (`notes/45` §8.5), not just a pre-warm | `notes/45` §0/§7/§8/§9 |
 | 9 | **Breakable CUDA graphs + FULL_AND_PIECEWISE** | capture failed at `Capturing CUDA graphs (PIECEWISE): 0/13`, 2m13s in: `breakable_cudagraph.py:398 _capture` → `qwen4_exp/amd/model.py:331 linear_attn` → `gdn_linear_attn.py:1128` → `fla/ops/chunk.py:212` → `fla/ops/cumsum.py:210` → **`fla/ops/index.py:29 prepare_chunk_indices`: `triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()`** → `RuntimeError: Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned`. Not OOM (0.07 GiB captured), deterministic, every prefill-bearing batch hits it; a coarser grid cannot help. Escape `VLLM_QWEN4EXP_GDN_CHUNK_PREFILL=0` changes the prefill algorithm → not a fair test | **blocked, not a null** — the piecewise/prefill-graph lever is untested until the host sync is hoisted out of the captured region (static chunk indices per captured shape or a break point at the GDN op); no retry spent | `notes/36` §6.5.2/§6.5.4 |
-| 10 | **MTP** (old verdict "−26.4 % / −32.4 %, real loss, reject") | **the old A/B never booted the MTP arm on the shipped config**: `bench/ab_l3.py:276-288` applied `--extra-flags` to all arms and then **overwrote** the `mtp2` arm's flags, discarding the cudagraph block; base arm resolved `mode=NONE, FULL_DECODE_ONLY, [1,2,4,8]`, MTP arm `mode=VLLM_COMPILE, FULL_AND_PIECEWISE`, capture sizes up to 48 — so "−26 %" compared MTP-on-arm-A (33.6 t/s) against base-arm-B (45.7 t/s), i.e. it folded three config deltas into "MTP". The other three arms were audited clean (`repack`, `moe_ladder`; `tp` never ran result). **Clean re-test** — one boot `mtp-retry` (02:02:33, tree `c6dd65fa47`, `.so` `b4fe2226cb37`, KV 463,018 = 1.77×, `Model loading took 20.85 GiB`, resolved grid `[1,2,3,4,5,6,8,9,12,15,18,24]` max 24, main FULL 7/7 + speculator prefill/decode 7/7, **no PIECEWISE**): two-flag base + `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8] --speculative-config {"method":"mtp","num_speculative_tokens":2}` on the fused 178 GiB MTP GGUF, same binary/two-flag env as the control | **clean verdict: single-stream win only — not a throughput win; default OFF at concurrency ≥5.** **S1 66.91 t/s** (+43.4 % vs control 46.66; +46.6 % vs the old arm-A 45.65), tpot 15.00 ms, TTFT 494.1 ms, L = 1.98 → engine step **29.7 ms** (tpot×L; 1.39× baseline; breakeven L×21.433 = 42.4 ms, margin 1.43×); **S2 79.53 t/s** (L = 2.49, step 31.4 ms = 1.40× the 22.44 ms S2 baseline; prefill 1661.95–1668.55 and TTFT unchanged — no draft overhead on prefill); **c5/c6/c8 were measured on the corrupt build#2 base → NOT admissible as clean results; reopen/re-measure on the coherent base.** The build#2 numbers (c8-void) were: c5 pure agg **52.6** / wall 48.85, step ~173 ms; c6 pure **57.5** / wall 52.44, ~192 ms; c8 8.14 t/s/stream → pure agg **65.1** / wall 58.63, step ~222 ms vs 55.58 † (breakeven L×55.58 = 100 ms); they are recorded as *measured on the corrupt base; likely partly the build bug; not re-measured* — **do not claim the MTP c8 loss or the −55 % as a clean result.** **No `quick_probe` scoreboard row exists** (the probe's 200 ms ITL-stall heuristic cannot classify bimodal MTP ITLs; the c8 cell aborted at the stall guard, no trace written); the `46.93 t/s / 144.45 agg` pair that briefly circulated as "MTP" is the **pdprof control trace, not MTP**. Recorded as row-less: l3 cells `results/2026-12-14/l3/20261214T180833Z-mtp-retry-l3/` (S1,S2), `…181108Z-mtp-retry-c8`, `…181144Z-mtp-retry-b5`, `…181211Z-mtp-retry-b6`, `scratch/mtp_retry_score.json`. **Open finding (not just a cost):** weighted overall acceptance L = 1.861 over 7,560 verified / 3,780 draft steps (p1 0.675 / p2 0.187), but **per-position p2 collapses at batch ≥5** (0.10–0.17 vs 0.39–0.66 at c1; avg draft acceptance 37–44 % vs 49–74 %) — the draft's second token is nearly always rejected at high concurrency regardless of verify cost, so this is a batch-≥5 draft-path issue (QSA indexer / `share_mtp_topk_indices` / captured draft-graph row mapping), not merely the 24-row verify cost; needs a greedy-text equality check at c8. **Update after the batch-8 defect: the p2 collapse and the c5–c8 loss were measured on the corrupt build#2 base — the p2 collapse is plausibly partly the same rows-5–8 build bug (the draft's verify/draft rows at batch ≥5 went through the corrupt sharded Q8 path), so reopen/re-measure on the coherent base; the c1/S2 win stands (c1 coherent).** c2/c3/c4 unmeasured; c3 (9-row verify) is the likely cliff; a 2-stream check is the next measurement, not a claim. Pre-registered rule (`notes/41` §3.6): `dec_c1` > baseline +5 % and `L ≥ 1.5` with FULL graphs, but c8 step > 56.5 ms → "single-stream win only — ship for c1-dominated serving, report both, do not claim a throughput win". KV caveat: lookahead slots cost **−20.8 % of the pool (463,018 vs 584,612 tokens @262144, max concurrency 1.77×)**. Boot provenance: tree `c6dd65fa47`, engine `a154805d8d`, `_C` `b4fe2226cb37`, `post_boot_commit=226718843d` (FLA chunk_h, Python-only, `.so` unchanged); `mode=NONE`+`FULL_DECODE_ONLY`, main FULL 2/2+7/7, spec prefill/decode FULL 7/7, zero PIECEWISE. No quick_probe scoreboard row was written; `46.93 / 144.45` was the pdprof control trace from an early score fallback bug, **never MTP**. Open: depth-1 c8 arm (would still verify 16 rows, so not the fix) + batch-size gating (≤2 concurrent; c2/c3/c4 unmeasured, c3 = 9 rows expected cliff) — a serving-mode option, not adopted into the canonical config | `notes/41` §1/§2.2/§3.4–§3.6/§4/§5–§7, `notes/40` §4.1 |
+| 10 | **MTP** (old verdict "−26.4 % / −32.4 %, real loss, reject"; build#2 re-test "c1 +43.4 % / S2 +77.6 %, c5–c8 −55 %, p2 collapse") | **Old A/B = harness confound; build#2 re-test = c8-void; the coherent-base re-test settles it.** `mtp-final` :8100, 2026-12-15 04:33:11–04:50:15: `FINAL_ENV` (14 vars verbatim) + `FINAL_FLAGS` split `[1..8]` + `--speculative-config {"method":"mtp","num_speculative_tokens":2}` + fused MTP GGUF; tree `995c084e1d` clean at boot, engine diff `d8c175c0f0..HEAD` empty, `.so ff25938d…`; KV **466,957** (1.78×, **−20.8 %** vs 589,491), 20.85 GiB/rank, zero offload, boot 5 m 40 s; resolved `mode=NONE` + `FULL_DECODE_ONLY`, decode req `[1..8]`, capture grid `[1,2,3,4,5,6,8,9,12,15,18,21,24]` (draft one-token graphs `[1,2,3,4,5,6,8]`, q=3 verify graphs `{3,6,9,12,15,18,21,24}`), main FULL `2/2+8/8`, spec prefill FULL `8/8`, decode FULL `7/7`, zero PIECEWISE/VLLM_COMPILE. **Result vs non-MTP `tp8final` (same binary/env): win at c1 and c2, lose at c3–c8.** **c1 S1 74.93 t/s** (74.85/75.00; tpot 13.40 ms; L≈1.97, step ≈26.4 ms = 1.48×; TTFT 467.6, prefill 1095) vs 56.07 → **+33.6 %** (+33.9 % vs canonical 17.867/55.97; breakeven 35.3 ms, margin 1.34×); **c1 S2 78.23 t/s** (78.14/78.31; 12.83 ms; L≈2.16) vs 54.53 → **+43.5 %** (breakeven 39.8 ms); **c2 45.14/stream, pure agg 90.3** (L 1.99, step 44.3 ms) vs 82.3 → **+9.7 %**. **c3 15.17/stream, pure agg 45.5 → −58.3 %** (step 136.8 ms = 4.98×); c4 55.8 → −56.8 %; c5 64.4 → −46.9 %; c6 65.8 → −52.2 %; c7 65.6 → −52.6 %; **c8 9.94/stream, pure agg 79.5 (wall 72.4), tpot 101.0 ms, L 2.19 → −47.3 %** (−48.1 % vs canonical; step 221.3 ms = 4.18× the 53.0 ms ladder / 52.195 canonical). **The "p2 acceptance collapse at batch ≥5" is VOID** — it was the build#2 rows-5–8 bug (the draft runs at 5/6/8 rows exactly): on the coherent base **p2 .34–.47 at every concurrency** (c5 .44, c6 .42, c7 .38, c8 .47; c1 .36–.48), p1 .65–.72, L 1.99–2.19 → **the c3–c8 loss is verify-width cost only**; the real cliff is **c3** (verify 9 rows = first above the 8-row multivec band; c8 verify 24 rows, 221.3 ms ≈ old-build 222 ms → the 24-row cost is real).  | **Gate on this boot = RED on D only** (`logs/quick_probe/gate-20261214T203932Z-mtp-final/`): A prompt PPL 1.231880 ✓, B b1 [1.174, 1.174] repeat-identical ✓ (MTP sampling path; healthy band), **C batch-8 PPL 1.069–1.153 ✓** (the documented hold trigger), E 8/8 coherent ✓, G 8×128 ✓; D first-divergence `[4,4,24×6,27×4,60,60,69,69]` vs window `[3,64]` — corruption signature **1–3 absent (min 4)**, the two **69s are *later* divergence** (batch-1 and batch-8 agree longer than any healthy non-MTP sample 4–61); criteria D is non-MTP-calibrated; MTP-vs-non-MTP reference dumps c1 27 / c8 4,24,27,6,24,4,27,4 = healthy tie-flip family. **Label `gate=RED (D-only upper-bound; A/B/C/E/G GREEN; no 1–3 corruption signature; MTP later-divergence)`, lead-waived; no scoreboard row written; `bench/ppl.py` does not tolerate the speculative config (gate F skipped by design).** **Verdict: single-stream and two-stream win only (c1–c2); not a throughput config; not adopted** (not in the canonical env; needs MTP-aware gate D — fail only on <3 — and ≤2-concurrent admission control; KV −20.8 %). Old build#2 MTP rows (S1 66.91 / S2 79.53 / c5–c8 −55 % / p2 collapse) are **c8-void and superseded** — the old +43.4 %/+77.6 % were against the stale 46.66/44.78 controls; the coherent gains are +33.6 %/+43.5 %, c2 +9.7 %, c3 −58.3 %. Depth-1 is not justified (c8 would still verify 16 rows). | `notes/41` §5.4/§6/§7 (`1045bf319b`), `notes/29` §5.2/§5.3/§Q, §19.3 |
 | 11 | **QSA c8 "fused-path fallback"** (`≤4→≤8` guard) | the native `run_qsa_decode` path is disabled at **all** M in the shipped env: `qsa.py:769-770` requires `VLLM_GFX906_QSA_FUSED_PREPARE != "0"` but the shipped env sets `=0`, and `qsa.py:886-898` additionally requires `not is_current_stream_capturing()` while decode is FULL-graph replay; the trace has the **same 8 kernel names and same 98 calls/step at c1/c4/c8** (only durations scale). The `notes/31` §9.5 `attn_done` c4→c8 delta is 4 extra rows through the generic chain, not a fallback premium. **The real c8 regression** was the 12-call indexer projection: `LLGemm1` 6.7 µs (c1) → `_small_m_gemv` 13.3 µs (c4) → **`triton_matmul` 112.3 µs (c8)** = 1.35 ms (handled by `notes/48`, §17.3) | **dead as framed**; do not build a ≤4→≤8 guard arm; a native-fused arm needs `QSA_FUSED_PREPARE=1` (TP8 unproven — the `=0` was a TP4 shape-assert workaround), `<=8`, capture-safety or eager-only, and a numeric gate — its own phase | `notes/35` §5, `notes/46` §0.7, `notes/31` §9.5  **Timing caveat:** the trace that prices the indexer switch and the 1.35 ms c8 claim is build#2 (timing-only, c8-void); the coherent trace's attention family is **2.67 ms at c8** (gemm_dense 9.24), and the switch's own c8 gain is not isolated on the coherent base — it is measured only inside the final bundle (attach c8 52.20 ms vs control 56.64, −4.45 ms). |
 | 12 | **MoE expert de-duplication** (merge duplicate routes) | routed experts contribute 3.008 GB/step at c8 but only 0.225 GB (7.5 %) is removable by de-duplication; at most **≤0.4 ms** (0.41 ms priced) | **dropped**; not worth a kernel change | `notes/37` §7②, `docs/gfx906-notes/43_wide_gemv.md` §1.3 |
 | 13 | **MoE 144→96 launches** (merge w1/w2 or experts) | waves are already large (w13 `960` blocks = 1920/2400 wavefronts at c1; w2 `12800` blocks at c1): consolidation adds no waves and saves only 48 graph nodes ≈ **0.06–0.18 ms** | **dropped**; not worth a build | `notes/46` §0 item 4/§3 |
@@ -1320,39 +1354,34 @@ the detail.
 | 16 | **Launch-count / "~2000 launches × 5.9 µs" ledger line** | current tree: **≈1.2–1.5 k launches at c1 / ≈1.5–1.8 k at c8**; the smallest real GEMV node measures **3.74 µs in-graph**, not the 1.26 µs `fill_` node floor; graph replay is **not node-bound** (2.5 ms node floor vs 21.5 ms step) | **stale line retired**; the remaining block is kernel execution/latency, not dispatch; "11.85 ms c1 residual = launch overhead" is wrong | `notes/46` §0.5/§1, `notes/35` §2/§0 |
 | 17 | **MoE `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64`** (c8: route 8 rows to the per-route vec path) | predicted −2…3.5 ms at c8 (`notes/35` §0/§8) vs "≤~2 ms, not a top lever" (`notes/37` §7②); measured in the combined `hc-mmq` boot: **c8 55.85–55.97 ms vs 55.58 † = +0.3 ms** (no-win; both c8-void); c1 and 4096-token prefill unchanged by construction | **NO-WIN → dropped from the final env**; the c8 MoE cost is not the MMQ/vec switch | `notes/33` §12, `notes/35` §0/§8, `notes/37` §7② |
 
-**MTP in one paragraph.** On the shipped FULL-decode config MTP is a genuine single-stream
-accelerator: S1 **66.91 t/s vs 46.66** (+43.4 %; +46.6 % vs the old arm-A 45.65), S2 **79.53 t/s
-vs 44.78** (+77.6 %), with prefill and TTFT unchanged. Acceptance is healthy at low concurrency
-(weighted overall **L = 1.861** over 7,560 verified / 3,780 draft steps; per-cell L = 1.98 at S1,
-2.49 at S2, 1.80 at c8; per-position p1 0.675 / p2 0.187 overall), and the engine step is
-**29.7 ms = 1.39× the 21.43 ms baseline** while emitting ~2 tokens (breakeven 1.98×21.43 = 42.4 ms,
-margin 1.43×; S2 31.4 ms = 1.40× the 22.44 ms baseline). At 8 streams the verify batch is
-8 × 3 = **24 rows**, past the 5–8-row multivec band, and the (void, corrupt-base) step goes 55.58 † → **~222 ms** →
-**65.1 t/s pure aggregate (−54.8 %)**; c5 = 52.6 pure / 48.85 wall agg at ~173 ms (−54.7 % vs
-E plain 43.1 ms), c6 = 57.5 pure / 52.44 wall at ~192 ms (−56.8 %). **Caveat: every c5–c8 MTP
-number here and the p2 acceptance collapse were measured on the corrupt build#2 base (§19.3) —
-they are c8-void and likely partly the build bug; they are recorded as measured-on-corrupt-base
-and reopen/re-measure on the coherent binary — do not claim the MTP c8 loss as a clean result.**
-There is a second candidate defect behind the loss: **per-position acceptance collapses at
-batch ≥5** (p2 0.10–0.17 vs 0.39–0.66 at c1; avg draft acceptance 37–44 % vs 49–74 %), so the
-draft's second token is nearly always rejected at high concurrency no matter what the verify cost
-is — a batch-≥5 draft-path issue (QSA indexer / `share_mtp_topk_indices` / captured draft-graph
-row mapping), plausibly partly the same rows-5–8 build bug, recorded as an open finding and not
-re-measured on the coherent base; it needs a greedy-text equality check at c8. The **c1/S2 win
-(1 row, coherent)** stands. So "MTP is +17–40 %" (the external fork's claim) is true for this model only at low
-concurrency, and "MTP is −26 %" was our harness comparing two different configurations.
-**Neither "adopt" nor "reject" is the right single word: it is a serving-mode choice** — if ever
-shipped, gate it to **≤2 concurrent requests** (verify = 6 rows, inside the 8-row band); c2/c3/c4
-are unmeasured, c3 (9-row verify) is the likely cliff, and a depth-1 arm would still verify
-16 rows at c8, so it would not rescue throughput. It is not in the canonical throughput config.
-**Scope note (`notes/41` §5/§7, commit `08e81e7f0f`):** MTP was measured on the **pre-final
-two-flag+E config** (`_C` `b4fe2226cb37`, control c1 21.433 / c8 55.58, prefill 1666.5, TTFT
-492.6, KV 584,612) — **not on `tp8final`**, and MTP is excluded from the final env. Re-test is
-required before quoting MTP on the final stack; extrapolation only: MTP c1 step 29.7 ms vs
-`tp8final` breakeven 35.4 ms (margin ~1.19×), c8 222 ms vs 94 ms breakeven. The relative
-c1-win / c5–c8-loss verdict is not expected to change (and c5–c8 are c8-void on the corrupt base
-anyway). Owner record: `notes/41` §1–§7 (filled 02:20 → scope note `08e81e7f0f`); numbers
-reconciled with `quartermaster`/`lead`.
+**MTP in one paragraph (coherent base, `tp8final` + MTP n2; `mtp-final` 04:33–04:50).** On the
+venue-final binary and env, MTP is a **c1/c2 accelerator only**: **c1 S1 74.93 t/s vs 56.07
+(+33.6 %)**, **c1 S2 78.23 vs 54.53 (+43.5 %)**, **c2 90.3 vs 82.3 pure agg (+9.7 %)**; **c3–c8
+lose −47…−58 %** (c3 **−58.3 %**, c8 **−47.3 %** = 79.5 vs 151.0 pure agg) because the verify
+batch grows past the 8-row multivec band: **c3 verify = 9 rows is the measured cliff** (step
+4.98×); c1 verify 3 rows and c2 verify 6 rows stay in-band and win. Acceptance is healthy at
+**every** concurrency on the coherent base — **L 1.99–2.19, p1 .65–.72, p2 .34–.47** (c5 .44,
+c6 .42, c7 .38, c8 .47) — so **the old "p2 collapse at batch ≥5" (p2 .10–.17) is VOID**: it was
+the build#2 rows-5–8 corruption, since the draft runs at exactly 5/6/8 rows at c5/c6/c8. The
+c8 step 221.3 ms ≈ the old-build 222 ms: the 24-row verify cost is real, not an artifact. The
+boot's batch-8 gate is **RED on criterion D only** — first-divergence `[4,4,24×6,27×4,60,60,69,69]`
+vs `[3,64]`: the corruption signature (1–3) is absent (min 4) and the two 69s are *later*
+divergence than the healthy non-MTP 4–61; A/B/C/E/G are GREEN (prompt 1.231880; b1 [1.174, 1.174]
+repeat-identical; **C batch-8 PPL 1.069–1.153 — the documented hold trigger — GREEN**; 8/8
+coherent; token dump 8×128). D's upper bound is calibrated on non-MTP, so the lead waived the
+strict RED rule for this one-sided range miss; the label is `gate=RED (D-only upper-bound;
+A/B/C/E/G GREEN; no 1–3 corruption signature; MTP later-divergence)`, no scoreboard row was
+written, and a future MTP boot should fail D only on <3 (or compare tokens against the non-MTP
+reference). **Verdict:** "MTP is −26 %" was our harness comparing two configurations; "MTP is
+−55 % at batch ≥5" was the build#2 bug; the coherent answer is **win at c1–c2, lose at c3–c8 —
+a serving-mode choice for ≤2-concurrent, c1/c2-dominated traffic, not a throughput win and not
+adopted**; KV costs **−20.8 %** (466,957 vs 589,491). **What is resolved vs the old text:**
+(a) the old A/B confound is fully explained by the config drift; (b) the old build#2 re-test's
+c5–c8 numbers, step timings and the p2 collapse are c8-void and replaced; (c) c2 (+9.7 %) and
+c3 (−58.3 %) are now measured (the old "c2–c4 unmeasured" is closed); (d) the c1/S2 win is
+restated against the coherent `tp8final` baseline (+33.6 % / +43.5 %, not +43.4 % / +77.6 %
+against the stale build#2 controls); (e) a depth-1 arm would still verify 16 rows at c8 and is
+not justified. Owner record: `notes/41` §5.4/§6/§7 (`1045bf319b`), `notes/29` §5.2/§5.3/§Q.
 
 ### 19.2 Numbers that were corrected or withdrawn this round
 
@@ -1361,7 +1390,7 @@ reconciled with `quartermaster`/`lead`.
 | fills = 2.9 % of prefill (72 ms) | **0.6–0.8 %** (15–19 ms); the 2.9 % trace was the 2-layer dummy model | `notes/33` §5, `notes/37` §7⑤ |
 | QSA split-k ≈ 0.52 TF / 12.9 GFLOP/layer, 1–2 % of peak, "up to ~280 ms headroom" | FLOPs were **2× low** (PV dot dropped): **19.34 GFLOP/rank/layer useful** (25.8 all-pairs), **0.78 TF useful / 1.08 TF padded = 3–4 %** of the 26.4 TF roof; headroom ~3–4×, not ~30×; launch-config ceiling **1.99×** | `notes/49` §0, `notes/33` §9.3, `notes/37` §7④ |
 | HC prefill "L1 335.9 ms vs trace 499.8 ms, unresolved +49 %" | resolved: the engine's `F.linear(x, W[336,10240])` selects the slow `MT128x64x16_SE` tile (7.7 TF); row-major B / `x @ W.t().contiguous()` selects `MT128x128x16_SE` (11.4 TF L1; 13.2 TF ceiling); worth **~−120…−147 ms** (see §17.3/§20) | `notes/35` §6 (open), `notes/33` §9.5/§10.4, `docs/gfx906-notes/42_hc_opt.md` §11 |
-| "MTP is a real −26 %/−32 % loss" | **harness config drift** (see §19.1 #10); old verdict withdrawn in `notes/29` §5.2. Clean re-test on build#2: **c1 +43.4 % (S1) / +77.6 % (S2)** — valid (c1 coherent); **c5–c8 ≈ −55 % and the p2 collapse were measured on the corrupt build#2 base → c8-void/reopen**, likely partly the build bug; verdict = single-stream/≤2-concurrent serving mode only, c5–c8 re-measure on the coherent base | `notes/40` §4.1, `notes/41` §2.2/§5–§6, §19.3 |
+| "MTP is a real −26 %/−32 % loss"; then "c1 +43.4 % / S2 +77.6 %, c5–c8 −55 %, p2 collapse" | **harness config drift** (old verdict withdrawn) and **build#2 c8-void** for the middle numbers; **coherent-base re-test `mtp-final`** (§19.1 #10, `notes/41` §5.4/§6): **c1 S1 74.93 t/s (+33.6 %), S2 78.23 (+43.5 %), c2 90.3 pure agg (+9.7 %); c3–c8 −47…−58 % (c3 −58.3 % = 9-row verify cliff); p2 collapse VOID** (p2 .34–.47 everywhere; it was the build#2 rows-5–8 bug); gate = RED on D only (late-divergence 69 vs non-MTP-calibrated 64 window; A/B/C/E/G GREEN; lead-waived); verdict = **c1/c2-only serving mode, not adopted** | `notes/40` §4.1, `notes/41` §2.2/§5–§6/§5.4 (`1045bf319b`), `notes/29` §Q, §19.3 |
 | "`kfusion-gdn` c8 55.58 ms / 143.94 t/s is the baseline" (and `pdprof` 55.676, `gdn-outproj` 52.31, `qsa-maxm` 54.55, `hc-mmq` 55.85, sched-E b5–b8) | **c8/agg void**: every build#2 boot (`.so b4fe2226cb37`, 00:27–03:11) had corrupt batch-8 decode output (§19.3). The **timings** are valid device-time numbers but **not admissible as coherent baselines or deltas**; the coherent before is `iso-revert` **56.66/56.64 ms, agg 141.19/141.24**, c1 21.48; c8/agg are re-measured on the fixed binary by the final matrix. `kfusion-gdn` c1 21.43 is valid (superseded by 21.48 on the fixed binary) | `notes/37` rev 5.10, `iso-revert` rows, §19.3 |
 | c8 kernel-block/family map (old 32.05 / 28.78 ms; "measured c8 wall 427/386 t/s") | **old map is build#2/void; replaced by the coherent post-matrix trace** (`tp8prof`, `logs/tp8final/trace/`, 04:23): c8 trace control 50.47 ms = AR **11.22** + HBM 9.22 + nodes 3.78 + **kernel block 26.24 ms (270 GB/s)**; families **hc 11.48 (22.1 %), gemm_dense 9.24 (17.8 %), norm_elem 5.75, moe 5.28, gdn 4.23, attention 2.67**; 3003 kernels/step. The old build#2 c8 moe 7.95 was **inflated by the corrupt routing** (coherent 5.28, −2.67) and gemm_dense 12.44 → 9.24 (−3.20: out_proj + indexer + revert) — the kernel-block drop 32.05 → 26.24 is those two; the revert added +216 kernels/step. The **arithmetic** 1105 / 433 / 391 / 1948 / 105 on the byte ledger stands (recomputed with 11.22) | `logs/tp8final/trace/summary_F1F8.md`, §18.1/§18.3 |
 | "push-8 AR flag makes weight loading 15–20× slower" → "it was only the cold page cache" (two successive hypotheses, 01:03 / 02:14) | **the first retraction was itself retracted**: boot #2 on a verified warm cache (`Cached` 196–197 GB) reproduced a **~6× slower host weight load with the flag ON** (178–185 s vs 30–31 s flag-OFF for the first load phase; 1,812/6,224 weight warnings at the 5-min cut). The flag **is** implicated in an unexplained host-load slowdown; E2E still NOT MEASURED; AR default-OFF. (`UNMAP_CHECKPOINT` drops the checkpoint at **load completion**, not shutdown — so "warm" must be verified, not assumed.) | `notes/45` §8.1–§8.5 (commits `96c376d763`, `d01ec75b65`) |
@@ -1419,7 +1448,8 @@ coherent baselines or c8 deltas**, and c8 decode-quality numbers are void.
 
 **What it invalidates (all build#2-era rows):**
 * `kfusion-gdn` c8 55.58 / agg 143.94, `pdprof` c8, sched A/E b5–b8 and the E-grid ladder
-  (b5 43.1 / b6 45.1 / b7 53.7 / b8 55.7), `mtp-retry` c5–c8 and the p2-acceptance collapse,
+  (b5 43.1 / b6 45.1 / b7 53.7 / b8 55.7), the old `mtp-retry` c5–c8 and p2-acceptance collapse
+  (superseded by the coherent re-test: c1/c2 win, c3–c8 −47…−58 %, p2 .34–.47, §19.1 #10),
   `hc-mmq` c8/agg and its batch-8 numerics red flag, `gdn-outproj` c8 52.31 / agg 152.9,
   `qsa-maxm` c8 54.55–54.62 / agg 146.5, and the build#2 c8 trace-derived family map / kernel
   block (32.05, 28.78 ms; c8 moe 7.95) — the old c8 map is **replaced** by the coherent
@@ -1434,12 +1464,13 @@ coherent baselines or c8 deltas**, and c8 decode-quality numbers are void.
 * The coherent before/after is: **`iso-revert` 21.48 / 56.65 / 141.2 / 1665–1668 / 491–493**
   → final matrix (fixed binary, bundle).
 
-**Cross-link with MTP (open, unproven):** the MTP p2-acceptance collapse at batch ≥5 and the
-c5–c8 loss were measured on build#2's corrupt base; the draft's verify/draft rows at batch ≥5
-went through the corrupt sharded Q8 path, so the collapse is **plausibly partly this bug** — the
-c5–c8 MTP loss and p2 finding are marked *measured on the corrupt base; likely partly the build
-bug; not re-measured*, and are not claimed as clean results. MTP's c1/S2 win (1 row, coherent)
-stands.
+**Cross-link with MTP — RESOLVED as a build#2 artifact.** The MTP p2-acceptance collapse at
+batch ≥5 (p2 .10–.17) and the old c5–c8 loss were measured on build#2's corrupt base, where the
+draft ran at exactly 5/6/8 rows; the coherent-base re-test (`mtp-final`, §19.1 #10) shows **p2
+.34–.47 at every concurrency, no collapse**, the **c3–c8 loss is verify-width cost only**
+(c3 = 9 verify rows = cliff; c8 = 24 rows, 221 ms), and **c1/c2 win** (+33.6 % / +43.5 % / +9.7 %).
+So the old "p2 collapse" finding is **VOID** and the old c5–c8 numbers are superseded; the
+"likely partly this bug" cross-link is confirmed for the p2 collapse and the old c5–c8 figures.
 
 **Why it was missed on first read:** the per-arm numerics gates were prompt-PPL + forced-NLL +
 c1-canary; `notes/47` §6.3 treated the c8-intra-identical diagnostic as "diagnostic only" (the
@@ -1466,7 +1497,7 @@ in §19.
 | 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
 | 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
 | 8 | **QSA native fused decode** | not a c8 fallback (retracted, §19.1 #11); a real native-fused arm is a separate phase: `QSA_FUSED_PREPARE=1` at TP8 (unproven; the `=0` workaround was a TP4 shape assert), guard `<=8`, capture-safety or eager-only, numeric gate | only after numeric/PPL validation at TP8; not a quick launch-count win | `notes/46` §0.7 |
-| 9 | **MTP as a serving mode** (low-concurrency only) | S1 **66.9 t/s** (+43 %), S2 **79.5 t/s** (+78 %) vs 45.5/44.6 (c1 coherent — valid); **c5–c8 (65.1 t/s aggregate / b5–b6 ~52–58 in the build#2 run) are c8-void** — measured on the corrupt base, likely partly the build bug, **reopen/re-measure on the coherent base**; KV −20–24 % (463 k vs 585 k tokens); a `quick_probe` scoreboard row is not usable (pooled-ITL metric is meaningless under multi-token steps, `notes/41` §3.4) | if a c1-dominated/voice-style workload is ever the target: batch-size-gate MTP (ON only when RUNNING ≤2), verify with the l3 S1/S2 cells + per-position acceptance **on the coherent binary**; `num_spec_tokens=1` at c8 open; not a throughput lever. The p2 acceptance collapse at batch ≥5 was measured on the corrupt base → likely partly the same rows-5–8 bug; not claimed | `notes/41` §3.4–§3.7/§5–§7  **Measurement scope:** on the pre-final two-flag+E config (`.so b4fe2226cb37`, control c1 21.433 / c8 55.58), **not on `tp8final`**; MTP excluded from the final env (`notes/41` §5/§7 `08e81e7f0f`) — re-test before quoting on the final stack (extrapolation: c1 step 29.7 ms vs tp8final breakeven 35.4 ms, ~1.19× margin; c8 222 vs 94 ms). |
+| 9 | **MTP as a serving mode** (c1/c2 only; measured on the coherent final config) | **c1 S1 74.93 t/s (+33.6 %) / S2 78.23 (+43.5 %) / c2 90.3 pure agg (+9.7 %)** vs non-MTP `tp8final` (56.07 / 54.53 / 82.3); **c3–c8 lose −47…−58 %** (c3 45.5 = −58.3 % — 9-row verify = first past the 8-row multivec band; c8 79.5 = −47.3 %, step 221.3 ms = 4.18×); **p2 collapse VOID** (p2 .34–.47, p1 .65–.72, L 1.99–2.19 at every concurrency — the old p2 .10–.17 at batch ≥5 was the build#2 rows-5–8 bug); KV **−20.8 %** (466,957 vs 589,491; max conc 1.78×); `mtp-final` 04:33–04:50, same `.so ff25938d`/env as `tp8final` + `--speculative-config n2` + fused MTP GGUF, tree `995c084e1d`, zero PIECEWISE; gate RED on D only (late 69s; A/B/C/E/G GREEN; lead-waived; no scoreboard row) | if a c1/c2-dominated latency-sensitive workload ever justifies a separate pool: **admission-gate MTP to ≤2 concurrent** (no engine flag — needs policy), re-verify with l3 S1/S2 + per-position acceptance, and add an **MTP-aware gate D** (fail only on <3 / compare vs non-MTP reference). Not a throughput lever; not adopted; depth-1 not justified (c8 would still verify 16 rows) | `notes/41` §5.4/§6/§7 (`1045bf319b`), `notes/29` §Q, §19.1 #10 |
 
 ---
 
@@ -1659,7 +1690,8 @@ corruption was only found at 02:44 by comparing their batch-8 PPL against the ol
   precondition for every boot whose numbers will be quoted.
 * **What the defect costs in the record:** every build#2-era c8 timing is demoted to
   "device-time, output-invalid" and every c8 delta from 00:27–03:11 is void — `kfusion-gdn`'s
-  55.58/143.94, sched A/E's b5–b8, `mtp-retry`'s c5–c8 and p2 collapse, `hc-mmq`'s c8/agg,
+  55.58/143.94, sched A/E's b5–b8, the old `mtp-retry` c5–c8 and p2 collapse (superseded by the
+  coherent MTP re-test, §19.1 #10), `hc-mmq`'s c8/agg,
   `gdn-outproj`'s c8, `qsa-maxm`'s c8, and the old build#2 c8 trace family map (replaced by the
   coherent post-matrix trace, §18.1). c1, prefill/TTFT and all L1 numbers survive; the coherent
   before is `iso-revert` 21.48 / 56.65 / 141.2. The final matrix re-measures c8 on the coherent
@@ -1782,6 +1814,20 @@ coherence**, and an engine-path layout test through the real op wrapper; `notes/
    as history, but are never baselines or deltas for c8.
 2. **A boot's numerics are part of its result.** A timing row without the batch-8 gate is not
    admissible; the old per-arm "prompt + c1 canary" gate was insufficient.
+
+**MTP re-test (separate, non-canonical boot — `notes/41` §5.4/§6/§7):** same `FINAL_ENV` +
+`FINAL_FLAGS` + `--speculative-config {"method":"mtp","num_speculative_tokens":2}` on the fused
+MTP GGUF (`Q8_0_with_mtp_layer/Qwen3.8-Flash-Next-Q8_0_with_mtp.gguf`; `mtp-final` :8100, boot
+04:33:11–04:50:15, 5 m 40 s, KV 466,957, tree `995c084e1d`, `.so ff25938d…`). Assert resolved
+`mode=NONE`, `FULL_DECODE_ONLY`, decode req `[1..8]`, grid `[1,2,3,4,5,6,8,9,12,15,18,21,24]`
+(draft `[1,2,3,4,5,6,8]` + verify `{3,6,9,12,15,18,21,24}`), main FULL `2/2+8/8`, spec prefill
+`8/8` + decode `7/7`, zero PIECEWISE; measure with `bench/l3_e2e.py` cells (S1/S2 + c2–c8) and
+read acceptance from `vllm:spec_decode_*` `/metrics` deltas (`logs/mtp_final/{measure.log,spec-cN-*}`
+→ `scratch/mtp_final_parsed.json`). **Gate caveat:** the automatic gate returns RED on D only
+(late-divergence 69 > the non-MTP-calibrated 64 window; A/B/C/E/G GREEN; C is the hold trigger) —
+lead-waived for this boot; a proper MTP-aware D should fail only on <3 or compare against
+`logs/tp8final/tokens-final-c{1,8}.json`. `bench/ppl.py` does not tolerate the speculative config
+(HTTP 400; gate F skipped by design). No scoreboard row is written for the MTP boot.
 
 The authoritative per-row record is `results/scoreboard.csv`; the raw traces/tables are under
 `results/` (`results/2026-12-14/`, `results/2026-12-15/`, `results/kernel/`, `results/mixed/`,
