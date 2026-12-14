@@ -928,15 +928,26 @@ first-divergence 1–3 (§19.3).
 
 | gate item | final matrix (fill from `logs/tp8final/metrics.json` `numerics`) | verdict |
 |---|---|---|
-| teacher-forced prompt PPL (512) | `<<FINAL_NUM_PROMPT_PPL>>` (ref 1.231880 ± 2 %) | `<<FINAL_NUM_PROMPT_VERDICT>>` |
-| batch-1 decode PPL | `<<FINAL_NUM_BATCH1_PPL>>` (ref 1.167915; healthy 1.05–1.30) | `<<FINAL_NUM_BATCH1_VERDICT>>` |
-| batch-8 decode PPL per stream | `<<FINAL_NUM_BATCH8_PPL>>` (healthy each 1.00–1.35; corrupt was 2.5–93) | `<<FINAL_NUM_BATCH8_VERDICT>>` |
-| c8 first divergence vs batch-1 | `<<FINAL_NUM_FIRSTDIV>>` (healthy pattern like [49,27,49,4,27,4,4,4]; corrupt 1–3) | `<<FINAL_NUM_FIRSTDIV_VERDICT>>` |
-| coherence (8 streams / 4 prompts) | `<<FINAL_NUM_COHERENCE>>` | `<<FINAL_NUM_COHERENCE_VERDICT>>` |
-| greedy canary / repeat | `<<FINAL_NUM_CANARY>>` | `<<FINAL_NUM_CANARY_VERDICT>>` |
-| overall | `<<FINAL_NUM_OVERALL>>` | `<<FINAL_GATE_VERDICT>>` |
+| teacher-forced prompt PPL (512) | `**1.231880** (run-1; = iso-revert ref)` (ref 1.231880 ± 2 %) | `PASS` |
+| batch-1 decode PPL | `**[1.1195, 1.1195]**, repeat-identical **True** (ref 1.167915; the shift is the expected GDN out_proj reduction-order change — the same value the gdn-outproj arm measured)` (ref 1.167915; healthy 1.05–1.30) | `PASS (1.05–1.30)` |
+| batch-8 decode PPL per stream | `**[1.072, 1.251, 1.214, 1.180, 1.218, 1.133, 1.150, 1.118]** × 2 reps (16 values, all 1.00–1.35; median **1.1646**; corrupt was 2.5–93)` (healthy each 1.00–1.35; corrupt was 2.5–93) | `PASS (each 1.00–1.35)` |
+| c8 first divergence vs batch-1 | `rep0 **[24, 27, 4, 27, 27, 61, 4, 4]**, rep1 **[27, 24, 4, 27, 27, 61, 4, 4]** (range 4–61)` (healthy pattern like [49,27,49,4,27,4,4,4]; corrupt 1–3) | `PASS (3–64; corrupt was 1–3)` |
+| coherence (8 streams / 4 prompts) | `8/8 streams over 4 prompts **coherent**` | `PASS` |
+| greedy canary / repeat | `batch-1 repeat sequence identical **True**; c8 intra-stream identical False (expected: multi-stream fp16 reduction order; not a gate)` | `PASS on the applicable item` |
+| overall | `**GREEN** (`logs/reval2/numerics_gate-final.json`: gate GREEN)` | `**PASS — the final config's batch-8 decode output is clean on the coherent binary.**` |
 
-`<<FINAL_NUMERICS_NOTES>>`
+**Gate mechanics and the run-1 incident.** The gate is `scratch/numerics_gate.py`, run **first on
+every boot, before any timing cell is trusted**: prompt PPL 1.15–1.32, batch-1 PPL 1.05–1.30,
+batch-8 PPL each stream 1.00–1.35, first divergence 3–64, coherence coherent. On the first
+`tp8final` launch (03:21:49) the driver aborted at 03:25:15 with `NUMERICS GATE: RED — missing
+logs/tp8final/numerics-final.json`: a **tooling path bug, not a numerics failure** — the numerics
+script writes `logs/reval2/numerics-final.json`, the orchestrator looked in `logs/tp8final/`; fixed
+by copying/gating with `--dir logs/reval2`, and the run-1 evidence is preserved in
+`logs/tp8final/boot1-gatepath-bug/`. The relaunch (03:26:28) re-ran the gate first and continued to
+the timing cells. **Note for readers: `bench/ppl.py`'s b8 lines ~1.31–1.37 are the stale
+llama.cpp-band reference and are NOT a numerics gate** — the decode-PPL gate above is the primary,
+and a reader should not read those lines as failures. Numerics for the relaunched run are in
+`logs/tp8final/numerics-final.json` (same criteria; §17.4 `<<FINAL_NUMERICS>>`).
 
 ## 18. Where the time goes now (round-2 state)
 
