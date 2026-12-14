@@ -70,6 +70,21 @@ i.e. tens of milliseconds, plus one extra resident copy of the dense weights
 (4.07 GB model-wide; 2.0 GB/GPU at TP2, 0.51 GB/GPU at TP8). The canonical
 tensor is kept for decode/MMVQ, which is why the copy is not free.
 
+**In-engine size cost, measured on the final config (`tp8repack`, 2026-12-15 05:05–05:12, TP8,
+`FINAL_ENV` + `VLLM_GFX906_Q8_REPACK_MMQ=1`; `notes/29` §Q round-3 addendum):**
+`Model loading took 20.95 GiB` vs `20.31 GiB` without the flag → **+0.64 GiB/rank** (≈ +5.1 GiB
+model-wide), and `GPU KV cache size: 539,812` vs `589,491` tokens → **−49,679 tokens (−8.43 %)**,
+max concurrency 2.25× → **2.06×** at 262,144 (still > 2×: two concurrent full-262k streams still
+fit). The copy is therefore resident in VRAM alongside the canonical layout, exactly as predicted
+above; the 0.51 GB/GPU (TP8) estimate is ~35 % low (measured 0.64 GiB ≈ 0.69 GB/rank —
+allocator/alignment and non-sharded tensors). **The brief's "no VRAM cost" premise is wrong — no
+zero-VRAM claim holds.** The e2e trade is prefill_4096 +4.29 %, TTFT@4096 −80 ms, P1 +4.03 %,
+TTFT@512 −14 ms for KV −8.4 %; c1/c8 unchanged. `tests/gfx906/test_q8_0_repack.py --report`
+(CPU-only, re-run 05:1x): 0 mismatches, every shape round-trips bit-exact; packed-vs-canonical
+**byte** overhead +0.147 % (K=10240) / +0.245 % (K=6144) / +0.735 % (K=2048) / +1.176 % (K=1280) /
++2.353 % (K=640) — that is the header/alignment delta of the layout, not the engine cost; the
+engine cost is the duplicate resident two-plane payload.
+
 ## 3. Kernel
 
 `csrc/quantization/gguf/mmq_mi50.cuh`, `mul_mat_q8_0_repacked<scalar_t,

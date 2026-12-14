@@ -271,6 +271,8 @@ Validated: arm-2/arm-3 dumps GREEN; `iso-legacy`, `iso-fix`, `iso-nogdn`, `qsa-m
 immediately after boot provenance and **tears down + exits 2 on RED**. Report text:
 `notes/99` §19.3/§21.6.
 
+**Round-3 `tp8repack` boot (05:05:30–05:12:27; `FINAL_ENV` + `VLLM_GFX906_Q8_REPACK_MMQ=1`) also ran this gate first: GREEN** — prompt 1.231880, batch1 [1.1195, 1.1195] repeat-identical True, batch8 1.072–1.251 (median 1.1646), first-div 4–61, coherence 8/8; scoreboard row `tp8repack` (`gate=GREEN`, env_sha `fc6b76ea`).
+
 ## A. The pre-fix historical matrix — arm B (cudagraph) at `85873c9833`
 
 **Quote this section.** The only difference from the eager baseline in §0–§3 is the decode
@@ -644,6 +646,14 @@ use S1/S2 (fixed pair) so repack's prefill effect and moe_ladder/mtp's decode ef
 directly comparable; repack additionally keeps P1 because its verdict metric list includes
 `P1.prefill_tok_s`. None of the arm cells has concurrency > 2, so the §4 crash does not
 affect them.
+
+> **Round-3 outcome (2026-12-15 05:1x):** the `repack` arm was finally booted on the final
+> config as `tp8repack` (`FINAL_ENV` + `VLLM_GFX906_Q8_REPACK_MMQ=1`, `.so ff25938d…`):
+> **prefill_4096 2004.68 → 2090.69 t/s (+4.29 %), TTFT@4096 −80 ms, P1 +4.03 %, TTFT@512 −14 ms;
+> c1/c8 unchanged; KV 589,491 → 539,812 (−8.43 %, 2.06× at 262k); model loading +0.64 GiB/rank**;
+> adopted. The `+34..55 % prefill` in the row above was an L1/old-path expectation and is
+> **superseded** by this e2e measurement (+4.3 % on the already-fused prefill path). Full
+> numbers and the explicit trade: §Q round-3 addendum.
 
 ### 5.1 A/B harness bug found on the first real run (fixed)
 
@@ -1147,12 +1157,20 @@ that win afterwards). Open: whether `7` joins the grid (`[1..8]`) — sched chec
 
 Measured 2026-12-15 03:26:28 CST → 04:12:17 (last attach; board-free after teardown 04:12:45; planned slot end 2026-12-15 04:15:28 CST) on one boot (label `tp8final`, port 8100), all 8 GPUs exclusive. Sources: `logs/tp8final/metrics.json`, `tables.txt`, `logs/ab/server-tp8final-8100.log*`, `results/2026-12-1(4, 5)/l3/*-tp8final-*`, `results/mixed/tp8final-churn/*/results.json`, `results/scoreboard.csv`.
 
+> **Round-3 update (2026-12-15 05:1x; lead ruling): `VLLM_GFX906_Q8_REPACK_MMQ=1` is ADOPTED and is
+> now part of the canonical config; the canonical scoreboard row is `tp8repack` (round-3 addendum
+> at the end of §Q). The `tp8final` rows and tables in this section were measured on the same
+> `.so`/FLAGS without the flag and remain the pre-repack reference: c1/c8 unchanged within noise,
+> prefill +4.3 %, KV −8.4 % (539,812 vs 589,491 tokens).**
+
 ### Q. Canonical config (verbatim)
 
 ```bash
-export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8'
+export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8;VLLM_GFX906_Q8_REPACK_MMQ=1'
 export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]'
 ```
+
+**`tp8repack` = this ENV/FLAGS + `.so ff25938d…` (round-3 canonical).** The `tp8final` measurements below were taken on the same ENV *without* the final `;VLLM_GFX906_Q8_REPACK_MMQ=1` token.
 
 | field | value |
 |---|---|
@@ -1174,8 +1192,10 @@ export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FU
 | c1 step ms | c8 step ms | agg t/s | prefill_4096 t/s | TTFT@512 ms | KV | capture | `sha` | `env_sha` | `binary_c` | `bin_stale` |
 |---:|---:|---:|---:|---:|---:|---|---|---|---|---|
 | **17.867** | **52.195** | **153.271** | 2004.677 | 462.017 | 589491 | `[1,2,3,4,5,6,7,8]` | `551bce3909b09b6ead0963af8285d42f5805d225` | `a9cee315` | `ff25938d2c7d` | 0 |
+| **17.956** | **52.382** | **152.724** | **2090.69** | 447.912 | 539812 | `[1,2,3,4,5,6,7,8]` | `84dc14db8076e344d437b1818ba0ca53995b81d4` | `fc6b76ea` | `ff25938d2c7d` | 0 |
 
 Row `utc=2026-12-14T20:12:17+00:00`, mode `attach`, `ok=1`, `boot_s=`, `bin_stale=0`, `csrc_dirty_since_build=0`, `note=final TP8 matrix venue config (two-flag base + adopted wins; split [1..8] grid; 95bee55420 M=1-only grouped GDN)`.
+Row `tp8repack` (round-3 canonical): `utc=2026-12-15T05:09:45+08:00`, mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=14.03`, `note=round-3 repack boot: FINAL_ENV + VLLM_GFX906_Q8_REPACK_MMQ=1; .so ff25938d2c7d; gate first`, trace `results/quick_probe/20261214T210945518758-attach-84dc14db8076.json`.
 
 **Delta vs the fixed-binary control row** (label `iso-revert`, utc 2026-12-14T19:16:12+00:00, same `.so` `ff25938d2c7d`, env = two-flag base, flags `[1..8]`): c1 **17.867 vs 21.484 (−16.8 %)**, c8 **52.195 vs 56.642 (−7.9 %)**, agg **153.27 vs 141.24 (+8.5 %)**, prefill **2004.7 vs 1668.3 (+20.2 %)**, TTFT **462.0 vs 491.3 (−6.0 %)**.
 
@@ -1272,6 +1292,35 @@ One boot (`tp8final`, 03:2x-04:0x), board free. Order: boot -> provenance -> **b
 
 * **Adopted:** split decode grid `[1,2,3,4,5,6,7,8]` (vs legacy `[1,2,4,8]`); `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (GDN out_proj fp16 -> `_hc_gemv`); `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (M-gated, >=2048 rows); `VLLM_GFX906_QSA_PREFILL_NARROW=1`; `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`; `VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`; `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (now M=1-only after 95bee55420; c1 -0.54 ms win retained); `VLLM_GFX906_Q8_MULTIVEC=1` (vecs 5-8, retained from reval2)
 * **Not in config (unmeasured/cut at GO):** `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` dropped (no-win in combined boot); MTP excluded from the default config (separate c1–c2 serving mode: re-tested on this exact base in `notes/41` §5.4 — c1 +33.6 %, c2 +9.7 %, c3–c8 −47…−58 %; p2 collapse earlier attributed to MTP was the build#2 rows-5–8 bug); no `--check` (bands pinned to kfusion-gdn, whose c8 cell is void on the old build); no separate boot for other candidate arms at GO (only the levers in the verbatim env are in this config).
+
+### Q. Round-3 addendum — `VLLM_GFX906_Q8_REPACK_MMQ=1` adopted (label `tp8repack`, 2026-12-15 05:05–05:12)
+
+**Verdict: ADOPTED** (lead ruling 05:1x): batch-8 gate GREEN + **prefill_4096 2090.69 t/s (+4.29 %)**; every latency/throughput cell improved or held; `.so` unchanged. **The one regression is KV headroom:** 589,491 → **539,812** tokens (**−49,679, −8.43 %**; 2.25× → **2.06×** at 262,144) and **+0.64 GiB/rank** model memory (20.31 → 20.95 GiB/rank). Still **> 2× at 262,144** (two concurrent full-262k streams fit); the flag is reversible (`VLLM_GFX906_Q8_REPACK_MMQ=0`) if KV headroom ever becomes binding.
+
+**Config delta vs `tp8final`:** `FINAL_ENV` verbatim **+ `VLLM_GFX906_Q8_REPACK_MMQ=1`** (only delta; env_sha `a9cee315` → **`fc6b76ea`**); `FINAL_FLAGS` verbatim; `.so ff25938d2c7d` unchanged before/after; HEAD `84dc14db80` at boot and end; csrc_dirty 0 / bin_stale 0 / dirty `[]`; `git diff d8c175c0f0..HEAD -- csrc vllm tests` empty. Boot 05:05:30 → ready 05:07:59 (149 s, warm cache); capture `FULL 2/2 then 8/8`; no offload line; `Using []` tp0+ep0; **witness:** `gfx906 Q8_0 prefill GEMM: two-plane repacked layout + 64x128 dp4a tile (dense; decode keeps the canonical layout). Kill switch VLLM_GFX906_Q8_REPACK_MMQ=0.`
+
+**Canonical scoreboard row `tp8repack`** (17th row, 37 cols — the `gate` column is appended here; utc `2026-12-15T05:09:45+08:00`; trace `results/quick_probe/20261214T210945518758-attach-84dc14db8076.json`; `gate=GREEN`): sha `84dc14db8076e344d437b1818ba0ca53995b81d4`, env_sha `fc6b76ea`, bin `ff25938d2c7d`, bin_stale 0, csrc_dirty 0, dirty 0, KV **539,812**, capture `[1,2,3,4,5,6,7,8]`, allreduce `[]`, probe_s 14.03.
+
+| metric | `tp8final` (pre-repack) | **`tp8repack` (canonical)** | Δ |
+|---|---:|---:|---:|
+| c1 step ms | 17.867 | **17.956** | +0.09 (+0.50 %) — unchanged |
+| c8 step ms | 52.195 | **52.382** | +0.19 (+0.36 %) — unchanged |
+| agg t/s | 153.271 | 152.724 | −0.36 % |
+| **prefill_4096 t/s** | 2004.677 | **2090.69** | **+86.01 (+4.29 %)** |
+| TTFT@512 ms | 462.017 | 447.912 | −14.1 (−3.05 %) |
+| TTFT@4096 ms | 2039.04 | **1959.162** | −79.8 (−3.92 %) |
+| KV tokens | 589,491 (2.25×) | **539,812 (2.06×)** | **−49,679 (−8.43 %)** |
+| Model loading | 20.31 GiB/rank | **20.95 GiB/rank** | **+0.64 GiB/rank** |
+
+**S2 (4096/256, warmup1 + 2 reps; `results/2026-12-14/l3/20261214T210945Z-tp8repack-s2`):** TTFT 1957.0 / 1958.8 → **1957.90 ms** (−81.1 ms, −3.98 %); TPOT 18.32 / 18.49 → 18.41 (unchanged); decode 54.54 t/s (unchanged); **prefill 2093.0 / 2091.1 → 2092.04 t/s (+4.14 %)**.
+**P1 (131072/1, warmup0 + 2 reps; `results/2026-12-14/l3/20261214T211006Z-tp8repack-p1`):** TTFT 68,119.2 / 68,156.7 → **68,137.96 ms** (−2,730.6 ms, −3.85 %); **prefill 1924.2 / 1923.1 → 1923.63 t/s (+4.03 %)**. Smoke: TTFT 454.3 ms / prefill 1127.0 t/s / out 57.632 t/s.
+
+**Batch-8 gate (first measurement, 05:08:43): GREEN** — prompt PPL 1.231880; batch1 decode [1.1195, 1.1195], repeat-identical True; batch8 decode PPL 1.072–1.251 (16 values: rep0 [1.0717, 1.2507, 1.2141, 1.1796, 1.2176, 1.1495, 1.1333, 1.1179], rep1 [1.2507, 1.0717, 1.2141, 1.1796, 1.1333, 1.2176, 1.1179, 1.1495]; median 1.1646); first-div rep0 [24, 27, 4, 27, 27, 4, 61, 4] / rep1 [27, 24, 4, 27, 61, 27, 4, 4] (range 4–61); coherence 8/8 over 4 prompts; c8 dump 8×128. (`bench/ppl.py` not run in this short boot → gate F skipped; decode gate C is primary.) `logs/tp8repack/gate.out`; quick_probe re-ran the gate on attach for the `gate=GREEN` row (`logs/quick_probe/gate-20261214T210845Z-tp8repack/`).
+
+**Explicit trade (recorded so a future operator can flip the flag back):** prefill +4.3 % / TTFT@4096 −80 ms / P1 −2.73 s / TTFT@512 −14 ms **vs KV −8.4 %** (2.06× at 262k) and **+0.64 GiB/rank**; c1/c8 unchanged. Flip `VLLM_GFX906_Q8_REPACK_MMQ=0` to trade the prefill gain back for the KV tokens. **No "zero VRAM cost" claim holds:** `notes/13`'s original "one extra resident copy … not free" was right; its 0.51 GB/GPU (TP8) estimate is ~35 % below the measured +0.64 GiB/rank — the two-plane copy is resident in VRAM alongside the canonical layout (decode keeps canonical; prefill reads the repacked copy). `tests/gfx906/test_q8_0_repack.py --report` (CPU-only, re-run 05:1x): 0 mismatches, all shapes round-trip bit-exact; packed-vs-canonical **byte** overhead +0.147 % (K=10240) / +0.245 % (K=6144) / +0.735 % (K=2048) / +1.176 % (K=1280) / +2.353 % (K=640) — that is the layout's header/alignment delta, not the engine cost; the engine cost is the duplicate resident payload.
+
+**Ladder/churn were not re-run on `tp8repack`** (decode keeps the canonical layout; c1/c8 and S2 TPOT confirm unchanged). `tp8final` remains the pre-repack row (env_sha `a9cee315`, KV 589,491); `iso-revert` remains the fixed-binary two-flag control (env_sha `9f208440`, KV 584,168). `results/scoreboard.csv` is now 17 rows / 37 cols.
+Artifacts: `logs/tp8repack/{summary.txt,venue_addendum.md,run.log,gate.out,numerics-repack.json,quick_probe.log,s2.log,p1.log,smoke.log}`, `logs/reval2/{numerics-repack.json,tokens-repack-c1.json,tokens-repack-c8.json}`, `logs/quick_probe/gate-20261214T210845Z-tp8repack/`, `logs/ab/server-tp8repack-8100.log*`, scoreboard row `tp8repack`; lease `20261215-050238-g292-z20-0-d767e5ac` acquired 05:02:38 / released 05:12:5x; teardown 05:12:23–27, containers [], rocm 0 % all 8, 0 live leases.
 
 ### Q. Artifacts
 

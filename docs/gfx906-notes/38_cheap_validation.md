@@ -466,3 +466,28 @@ is no longer a manual step for probe boots.
   dir/JSON/output tail.
 * Gate dirs: `logs/quick_probe/gate-<utc>-<label>/` (numerics, tokens, ppl logs,
   `numerics-gate.out`, `numerics_gate-quick.json`); marker: `logs/ab/server-<label>-<port>.log.gate.json`.
+
+## 12. Round-3 addendum — the repack row (`tp8repack`) and the gate/`--check` bands (2026-12-15 05:1x)
+
+`VLLM_GFX906_Q8_REPACK_MMQ=1` was adopted after one gate-first boot on the final config
+(`tp8repack`, boot 05:05:30 → attach 05:09:45, teardown 05:12:23–27; `notes/29` §Q round-3
+addendum). For the probe/gate defaults this means:
+
+* **FINAL env in `notes/29` §Q now ends with `;VLLM_GFX906_Q8_REPACK_MMQ=1`** (`tp8repack` =
+  `FINAL_ENV` + flag, `env_sha fc6b76ea`); `tp8final` (`env_sha a9cee315`) is the pre-repack row and
+  `iso-revert` (`env_sha 9f208440`) the two-flag control. Anything that labels from `env_delta`
+  shows the flag; `--no-levers` / `--no-gdn` / `--no-multivec` arms are unchanged.
+* **The gate ran first and was GREEN** — same deterministic values as `tp8final`: prompt 1.231880,
+  batch1 [1.1195, 1.1195] repeat-identical True, batch8 1.072–1.251 (median 1.1646), first-div
+  range 4–61, 8/8 coherent; `tp8repack` is scoreboard row 17 (`gate=GREEN`, 37 columns after the
+  first append; 17 rows / 37 cols now).
+* **The `--check` bands pinned to `tp8final` still pass on the repack row** (all within ±10 % /
+  the c8 band): c1 17.956 (ref 17.867), c8 52.382 (band 51.0–53.5), agg 152.724 (149.5–156.9),
+  prefill_4096 2090.69 (2004.677 ±10 % → ≤2205), TTFT@512 447.912 (462.017 ±10 %). c1/c8 are
+  unchanged within noise; the prefill/TTFT cells are the intended improvement (no band widening
+  needed; `--check` remains a regression gate against the `tp8final` reference).
+* **KV is the cost and is not silent:** `tp8repack` reports KV **539,812** (2.06× at 262,144) and
+  `Model loading 20.95 GiB/rank` vs `tp8final` 589,491 (2.25×) / 20.31 GiB/rank — the two-plane
+  copy is resident in VRAM alongside the canonical layout. A row with `kv_tokens` ≈ 540k and
+  `env_delta` containing `VLLM_GFX906_Q8_REPACK_MMQ=1` is the repack config, not a KV regression
+  bug; a row without the flag should still read ≈589k.

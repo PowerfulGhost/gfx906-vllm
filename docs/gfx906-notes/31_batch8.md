@@ -562,3 +562,5 @@ Churn b1..b8 (decode step by active batch, 2 reps; legacy-A and E-split are buil
 **c8 is the ladder/attach cell, not churn b8:** ladder c8 pure 53.0 / TPOT 52.89 (reps 52.86–52.92), attach row 52.20; churn b8 50.7 is the short-prompt churn bucket.
 
 Full tables, provenance, numerics and the scoreboard row: `notes/29` §Q and `logs/tp8final/{venue_note.md,tables.txt,metrics.json}`.
+
+**Round-3 repack (`tp8repack`, 2026-12-15 05:05–05:12; `FINAL_ENV` + `VLLM_GFX906_Q8_REPACK_MMQ=1`):** c1 **17.956** / c8 **52.382** ms — unchanged within noise (decode keeps the canonical layout); **prefill_4096 2090.69 t/s (+4.29 %)**, TTFT@4096 **1959.16 ms** (−79.8), TTFT@512 447.91 ms; S2 prefill **2092.04 t/s (+4.14 %)**, TTFT 1957.90 ms; P1 TTFT **68,137.96 ms (−2.73 s)**, prefill **1923.63 t/s (+4.03 %)**; gate GREEN (batch8 1.072–1.251, first-div 4–61, 8/8 coherent). **KV 539,812 (2.06×) vs 589,491 (2.25×) = −8.43 %**, model loading 20.95 vs 20.31 GiB/rank — the two-plane copy lives in VRAM alongside the canonical layout; adopted with that trade recorded. Ladder/churn not re-run on the repack config; full numbers and the explicit trade: `notes/29` §Q round-3 addendum.
