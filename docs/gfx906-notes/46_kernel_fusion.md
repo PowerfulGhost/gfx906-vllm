@@ -11,7 +11,14 @@ Status: **complete and adopted.** L1 decision tables measured; implementation (G
 grouped + `row>=128` multivec guard) built into `_C.abi3.so` `b4fe2226cb37…` (engine `a154805d8d`),
 correctness-gated PASS 9/9, e2e A/B measured, and **adopted by lead into the shipped config**
 (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`; reference row `kfusion-gdn` 21.433 / 55.580 ms / 143.94 t/s).
-See §7 for the measured result and the QSA retraction. Artifacts:
+**STATUS UPDATE 03:12 (build#3, fixed base).** A batch-8 decode corruption was found on build#2 and
+traced to a csrc dispatch arm from this note (shared grouped/sharded MMVQ dispatch, matrix-major output
+into vec-major callers, rows 5–8, env-independent). The Python split fix alone did not cure it;
+`d8c175c0f0` reverts the csrc arm (+the `row>=128` guard), rebuilt `_C.abi3.so` `ff25938d2c7d…`
+(`scratch/build_manifest_d8c175c0f0.txt`, `logs/kfusion_rebuild_d8c175c0f0.log`). **c8 grouped path and
+the build#2 c8 timing rows are VOID; c1 (21.43, grouped at M=1) is retained; c8 must be re-measured on
+the fixed base.** See §7 (timing, as timing only) and §8 (root cause + fix + gate). The QSA candidate
+stays retracted (§0 item 7). Artifacts:
 `results/kernel/kfusion-occ/occ.log` (waves/occupancy/plans), `results/kernel/kfusion-2345/l1_m1.{csv,log}`
 (M=1 shipped-kernel map).
 
@@ -394,40 +401,55 @@ Artifacts:
 
 ---
 
-## 8. Post-adoption addendum — batch-8 corruption, root cause, fix, and the missing gate
+## 8. Batch-8 corruption: corrected root cause, fix, and the mandatory numerics gate
 
-**Symptom (2026-12-15 02:20–02:50).** Every build#2 boot (`_C.abi3.so` `b4fe2226cb37…`, adopted two-flag
-env) produced **garbage batch-8 decode** (batch8 PPL 1.7–92 and degenerate texts) while batch-1 and
-prompt PPL stayed bit-clean; the pre-build#2 `.so` (`7d9d98fe…`) was coherent at c8. A legacy
-`[1,2,4,8]`-grid boot reproduced it, exonerating the capture-grid/flags changes. The only default-on,
-rows-5–8-only code in build#2 was the GDN in-proj grouped path added by this note's implementation.
+**Symptom.** Build#2 (`_C.abi3.so` `b4fe2226cb37…`, engine `a154805d8d`) produced **garbage batch-8
+decode** (batch8 PPL 1.2–92, degenerate texts) with batch-1 and prompt PPL bit-clean; the pre-build#2
+`.so` (`7d9d98fe…`) was coherent at c8. Both `[1,2,4,8]` and `[1..8]` capture grids reproduced it, and
+it appeared with and without `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ`, so the grid, the flag, and the Python
+output split were each ruled out in turn.
 
-**Root cause.** The output-layout handling in `try_grouped_gguf_linear_mmvq` (`gguf.py`) added in
-`f81b1bc04b`: the commit assumed the grouped Q8_0 launch wrote **matrix-major** output segments and
-split it with `flat[off:off+vecs*size].view(vecs,size)`; in the engine path that split scrambles the
-four GDN in-projections at rows 5–8. The kernel arithmetic itself was fine (isolated 1-GPU check:
-grouped vs separate launches bit-identical at M=8 against the same-math reference, `6.6e-4`), which
-is exactly why the isolated gate missed it — **the defect was only in the Python view/split applied
-to the op output in the model path**. Fix: restore `return list(torch.split(out, split_sizes, dim=-1))`
-and restrict the rows>4 grouped call to the verified M=1 case until the output layout is re-verified
-end-to-end.
+**Corrected root cause (build#2 csrc, env-independent).** The new kernel
+`mul_mat_vec_q8_0_grouped_multivec` was armed **inside `ggml_mul_mat_vec_q8_grouped_dispatch`**
+(`gguf_kernel.cu`), which is shared by two Python-visible ops: `ggml_mul_mat_vec_q8_grouped_same_type`
+(the GDN in-proj path) **and `ggml_mul_mat_vec_q8_sharded[_out]`** (used by
+`fused_mul_mat_gguf_sharded_mmvq_q8` for collected same-type shard groups in
+`GGUFLinearMethod.apply` and the fused silu+down path). The arm had no caller guard, ignored
+`dst_stride`/`row_offset`, and wrote **matrix-major** output; the sharded callers expect **vec-major**
+`dst[v * dst_stride + row]` at `vecs 5..8`. Every sharded same-type Q8 group at rows 5–8 was therefore
+corrupted, independently of the GDN flag and of the Python split. The isolated 1-GPU check did not see
+it because it called the full-output grouped op directly (row_offset 0, single group) and never
+exercised the sharded dispatch. The Python split fix (`95bee55420`) was necessary but **not
+sufficient**: the iso-fix boot (fix active, GDN grouped off at rows>4) stayed corrupt.
 
-**Fix (Python-only, no rebuild).** `95bee55420` on `gfx906-opt`: `gguf.py` reverts the special-case
-split; `gdn_linear_attn.py` keeps the grouped 4→1 launch at **M=1 only** (`num_tokens == 1`) and uses
-the pre-adoption separate launches for M=2..8. `.so` unchanged (`b4fe2226cb37…`); `git diff
-a154805d8d..HEAD -- csrc/` empty. Expected: batch-8 numerics restored; c1 keeps the measured
-−0.54 ms (grouped M=1, bit-identical); c8 falls back to guard-only ≈56.2–56.4 ms (the grouped path's
-c8 −0.4…−0.9 ms is **not** claimed until it passes the gate below).
+**Fix (two commits).**
+* `95bee55420` (Python, no rebuild): restored the plain `torch.split(out, split_sizes, dim=-1)` and
+  restricted the grouped GDN 4→1 call to **M=1** (verified bit-identical; M=2..8 use the pre-adoption
+  separate launches). Kept as the defensive path.
+* `d8c175c0f0` (csrc revert, engine): restores `csrc/quantization/gguf/gguf_kernel.cu` to its
+  pre-fusion state (`git diff f81b1bc04b^ == 0`) — removes the grouped-multivec kernel + unguarded
+  arm **and** the `row>=128` guard. Rebuilt `.so` **`ff25938d2c7d2b38cda3b9ba64badc939e255dfc68…`**
+  (131,145,368 B, 03:11:43; `_rocm_C` `6997287e…`), build log
+  `logs/kfusion_rebuild_d8c175c0f0.log`, manifest `scratch/build_manifest_d8c175c0f0.txt`; installed
+  `vllm-0.1.dev12580+gd8c175c0f`; `strings _C.abi3.so | grep grouped_multivec` = 0. Engine sources at
+  build = `d8c175c0f0` (shared HEAD `dc2ee21166` = docs-only ahead); `git diff a154805d8d..HEAD --
+  csrc` = this revert only.
 
-**Gate added to the plan (mandatory from now on).** Any new rows>4 kernel/fusion path must pass, in
-the same boot as the timing row: (1) batch-8 coherence/PPL vs the batch-1 reference (numerics check,
-not only `quick_probe` timing), (2) an engine-path layout test that exercises the op through
-`try_grouped_gguf_linear_mmvq` with real modules (not only a direct `torch.ops._C` comparison), and
-(3) `quick_probe --attach` numerics canary. The isolated L1 correctness gate (grouped vs separate)
-was necessary but **not sufficient**; `quick_probe` alone cannot catch decode-text corruption.
+**Result after the fixed base.** Every grouped/sharded caller is back to build#1 behaviour, so the
+batch-8 corruption path is gone. Retained win: **c1 ≈21.4 ms** (grouped GDN in-proj at M=1, which uses
+the pre-existing generic grouped kernel). Not retained: the guarded/grouped **c8** gains (both my csrc
+hunks reverted); c8 on the fixed base should read build#1 level (≈56.7–56.9 ms) and must be
+re-measured; the `quick_probe --check` c8 band must be re-based for the fixed base.
 
-**Lesson for the launch-count lever.** The timing A/B in §7 (rows `kfusion-gdn`/`pdprof`) remains
-valid as timing, but the adopted c8 number for the grouped path is withdrawn pending the gate; the
-`row>=128` guard's c8 share (L1 −0.42 ms) is unaffected. Credit: `profile-decode`/`reval2` isolated
-the symptom (numerics JSONs), `gdn-outproj`/QM ran the legacy-grid isolation, `lead` halted the
-report; fix authored by `kernel-fusion`.
+**Mandatory gate from now on (added to the plan).** Any kernel/fusion that changes a shared dispatch
+helper must, in the same boot: (1) hit **every Python-visible caller** of that helper in a numerics
+test (here: grouped *and* sharded same-type at vecs 5–8, real modules / real ops), (2) batch-8
+coherence/PPL vs the batch-1 reference (not only `quick_probe` timing), and (3) keep the old
+vec-major `dst_stride` output contract for the shared dispatch. The post-fix 1-GPU script
+`scratch/kfusion/check_fixed_base.py` covers (1) for both ops on the fixed `.so` and should run in the
+next PROBE gap.
+
+**Lesson for the launch-count lever.** Timing A/B rows in §7 stay as timing evidence only; the c8
+grouped claim is withdrawn (VOID) pending the fixed-base numerics + re-measure. The c1 grouped win
+(M=1, generic kernel) stands. Credit: `profile-decode`/`reval2` isolated the symptom, `gdn-outproj`/QM
+ran the bisect boots, `lead` halted the report; root cause + fix authored by `kernel-fusion`.
