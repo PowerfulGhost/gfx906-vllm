@@ -1,11 +1,15 @@
 # 36 — Serving-throughput collapse at concurrency > 1: prefill admission diagnosis & experiment plan
 
-Status: **SLOT COMPLETE 2026-12-15 01:52** — 3 boots on TP8, build `b4fe2226cb37…`
-(engine `a154805d8d`): **A base + E sizes-only measured; E WINS and is adopted into the
-canonical config; B (breakable + FULL_AND_PIECEWISE) BOOT-FAILED in graph capture and is
-blocked, not null (FLA GDN host sync)**. Board released 01:53. Owner: `sched-throughput`.
-Parent goal: the second-largest remaining opportunity after the decode-step cost
-(`notes/29_e2e_matrix.md` §A.2/§A.4). Results in §6.5.
+Status: **SLOT COMPLETE 2026-12-15 01:52; FINAL BUNDLE COMPLETE 04:12 — note updated
+04:45.** 3 boots on TP8, build `b4fe2226cb37…` (engine `a154805d8d`): **A base + E
+sizes-only measured; E WINS and was adopted into the canonical config; B (breakable +
+FULL_AND_PIECEWISE) BOOT-FAILED in graph capture and is blocked, not null (FLA GDN host
+sync)**. The final matrix (`tp8final`, 14-flag env + split grid `[1..8]`, binary
+`ff25938d…`) then landed: **M8 wall 7.156 tok/s (143.1 s), M2/M4 3.402/3.416, c1 17.867 ms,
+c8 52.195 ms, prefill 2004.7 t/s**, and the `churn` b1..b8 sweep closed the `7`-in-grid
+question with a measured **b7 = 49.55 ms** (not the predicted 46–48) — see §6.5.3 and
+§6.6. Owner: `sched-throughput`. Parent goal: the second-largest remaining opportunity
+after the decode-step cost (`notes/29_e2e_matrix.md` §A.2/§A.4). Results in §6.5 and §6.6.
 
 Everything below was read from the fork `gfx906-vllm` @ `gfx906-opt` and the frozen
 2026-12-14 measurements; no GPU was used. The mixed-workload driver is
@@ -31,12 +35,14 @@ aggregate), and the whole comparison is re-run after `moerepack`'s prefill kerne
    off**) is the existing knob that caps the chunk, so yes: **threshold = 0 is exactly what
    makes one prefill run to completion before another starts** (`scheduler.py:807-822`,
    `:861-865`, `:1428-1431`).
-3. **Wall aggregates on the M4/M8 cells are ~98 % unavoidable prefill work.** M8: 262 144
-   prefill tokens at 1606 t/s = 163.2 s of its 178.6 s wall; decode tokens already ride
-   those chunk steps for free. Scheduler headroom is **+7 % (M8) / +1.6 % (M4)** at best.
-   The 538/651 ms cell-mean TPOT is a **latency/QoS artifact**, not lost output
-   throughput. No admission policy can move those cells much; only cheaper prefill can —
-   hence `moerepack` and the breakable-graph arm are the throughput levers.
+3. **Wall aggregates on the M4/M8 cells are unavoidable prefill work.** M8: 262 144
+   prefill tokens at 1606 t/s = 163.2 s of its 178.6 s wall (old binary); decode tokens
+   already ride those chunk steps for free. Scheduler headroom was **+7 % (M8) / +1.6 %
+   (M4)** at best. The 538/651 ms cell-mean TPOT is a **latency/QoS artifact**, not lost
+   output throughput. The **final bundle** (`tp8final`, §6.6) improved prefill +20 % to
+   2004.7 t/s and cut M8 wall to 143.1 s / 7.156 tok/s — and the share is still **91.4 %
+   prefill work** (130.8 s) with only **~4 % scheduler headroom** (floor 137.3 s). No
+   admission policy can move these cells; only cheaper prefill steps can.
 4. **The policy knobs move QoS, which is what we now lead with.** During a long prefill
    every decoding stream gets 1 token per 2.5 s chunk step ⇒ **3.1 tok/s aggregate at 8
    streams vs the 61 tok/s pure-decode engine**. `--long-prefill-token-threshold 1024`
@@ -63,15 +69,28 @@ aggregate), and the whole comparison is re-run after `moerepack`'s prefill kerne
    b8/b4/b2/b1 unchanged; mixed-2 short ITL p50 54.9→45.7 ms, pure-decode aggregate
    145.8→174.9 tok/s, run wall 60.4→58.3 s. `chunk_step_ms` and long-burst are unchanged
    (2579 vs 2587 ms; 171.5 s / 5.97 tok/s) as predicted. **E is adopted into the canonical
-   config**; one line on the missing `7`: add it (`[1..8]`) — b7 only −2.5 % because it
-   still pads to the 8-graph, one extra graph costs ~0.003–0.005 GiB ≈ 0.1 % KV.
+   config.** The missing `7` was added in the final matrix (`[1..8]`, 8/8 graphs): b7
+   lands at **49.55 ms** (final bundle), only **1.15 ms** below b8 — the exact 7-graph
+   dispatches but the >4-row path still pays a ~1.15 ms 7→8 row penalty inside MoE/GDN,
+   and the step from b6 43.65 → b7 49.55 (+5.9 ms) is a geometry/path effect, not dispatch
+   padding. My pre-matrix estimate of 46–48 ms was wrong; see §6.5.3.
 7. **B is blocked, not a null:** breakable PIECEWISE capture dies at 0/13 prefill graphs
    because `prepare_chunk_indices` in the FLA GDN chunked-prefill path does a host sync
    (`.tolist()` on `cu_seqlens`, `fla/ops/index.py:29`) — `RuntimeError: Cannot copy
    between CPU and CUDA tensors during CUDA graph capture...`. Deterministic, independent
    of the capture grid, not OOM. The prefill-step lever has no config-level option left;
-   `chunk_step_ms` stays ~2.58 s and M8 wall stays 171.5 s / 5.97 tok/s until the FLA host
-   sync is hoisted or prefill kernels in the ~65 % non-GEMM slice get faster.
+   `chunk_step_ms` stays ~2.55 s (old binary) / **~2.04 s (final bundle, 130.8 s of chunk
+   steps)** and the wall is 91 % prefill work until the FLA host sync is hoisted or
+   prefill kernels in the ~65 % non-GEMM slice get faster.
+8. **Final bundle outcome (§6.6):** `tp8final` = 14 env flags + split grid `[1..8]`,
+   binary `ff25938d…`: c1 **17.867 ms** (−16.8 % vs two-flag control `iso-revert` 21.484),
+   c8 **52.195 ms** (−7.9 % vs 56.642), prefill@4096 **2004.7 t/s** (+20.2 % vs 1668.3),
+   TTFT@512 462.0 ms (−6.0 %), M8 wall **7.156 tok/s** (vs 5.95 old binary / 3.40 M2 /
+   3.42 M4), M8 pure step 56.0 ms → 142.9 tok/s. One build#2 **batch-8 output corruption**
+   (`f81b1bc04b`, 00:27–03:11) was found and fixed (`d8c175c0f0` revert, rebuild
+   `ff25938d`): my A/E timings are timing-valid (c1–c4 + prefill were exact; batch 5–8
+   outputs invalid) and the final `churn` reproduces the exact-vs-padded pattern on the
+   coherent build. Policy arms C/F/D/G remain un-run (no GO; B was the gate).
 
 ---
 
@@ -227,12 +246,17 @@ lose prefill throughput and why `threshold=512` is a bad choice on M4).
 |---|---:|---:|---:|---:|
 | M8 (8×32 768, 128 out) | 262 144 tok / 1606 t/s = **163.2 s** | 172.18 s (5.95 tok/s) | ≈ 163.2 + ~7 s tail (128 × 57 ms) = 170.5 s | 1024/170.5 = 6.00 → **+0.9 %**; even 5 % faster prefill steps buy ~+4.7 % wall |
 | M4 (4×131 072, 256 out) | 524 288 / 1524 t/s = **344.0 s** (depth-limited: 131 k prefill is 1524 t/s) | 356.55 s (2.87 tok/s) | ≈ 344 + ~10 s tail = 354 s | 1024/354 = 2.89 → **+0.8 %** |
+| **M8 final bundle** (`tp8final`, §6.6) | 262 144 / 2004.7 t/s = **130.8 s** | **143.1 s** (7.156 tok/s) | 130.8 + 6.5 tail (128 × 50.7 ms) = **137.3 s** | 1024/137.3 = 7.46 → **+4.2 %** |
+| **M4 final bundle** | 524 288 / 1854.8 t/s = **282.7 s** (S4 depth rate) | **299.8 s** (3.416 tok/s) | 282.7 + 8.6 = 291.3 s | 1024/291.3 = 3.52 → **+2.9 %** |
+| **M2 final bundle** | 262 144 / 1854.8 = **141.3 s** | **150.5 s** (3.402 tok/s) | 141.3 + 6.8 = 148.1 s | 512/148.1 = 3.46 → **+1.6 %** |
 
-**Wall aggregate in the long-burst cells is ~95–97 % unavoidable prefill work**, and the
-current faster decode pushes the share higher (measured: the +5.4 % pure-decode gain of
-`Q8_MULTIVEC=1` moved M8 wall only +1.5 %, 5.86 → 5.95 tok/s). No scheduler policy can
-move it; only cheaper prefill steps can — 5 % off the chunk step gives ~+4.7 % M8 wall,
-10 % gives ~+9.5 %.
+**Wall aggregate in the long-burst cells is ~91–97 % unavoidable prefill work**; the old
+binary was 95–97 % (the +5.4 % pure-decode gain of `Q8_MULTIVEC=1` alone moved M8 wall only
++1.5 %, 5.86 → 5.95 tok/s). The final bundle's +20.2 % prefill throughput cut 32.4 s off
+the 64 chunk steps, which is 90 % of the 28.4 s M8 wall reduction (178.6 → 143.1 s); the
+rest came from the faster decode tail. Even in the final bundle the scheduler can recover
+at most ~4 % (M8) / ~3 % (M4) — no admission policy can move it; only cheaper prefill
+steps can (5 % off the chunk step ≈ +4.7 % M8 wall).
 
 Model predictions for the arms (event-driven step model calibrated on the numbers above:
 `t_step(T) = 0.21 + T/1786` s, pure-decode step 0.131 s; no depth-dependence, no graph
@@ -647,6 +671,19 @@ base; recorded, not a failure). Loads: A warm 54.4 s (prewarm 18 s), E warm ~50 
 
 ### 6.5.1 Arm A vs arm E (headline metrics; `bench/m36_report.py`)
 
+**Timing-validity caveat (batch-8 outputs on build#2):** A and E ran on `_C.abi3.so
+b4fe2226cb37` (00:27 build). A later incident trace (`notes/queue_status.md` §5) found
+that committed `f81b1bc04b` (00:10) made the grouped-multivec arm (`type==8 && vecs 5..8`)
+write matrix-major output ignoring the sharded `dst_stride` in QSA `qkv_proj`, corrupting
+**token outputs for batches 5–8** from the 00:27 install until the 03:11 rebuild
+(`d8c175c0f0` revert + Python `95bee55420`); c1–c4 and prefill were exact, and *timings
+were valid*. So **E's b5/b6/b7/b8 timings are valid; its batch 5–8 token content was not**
+(not used by this driver — churn only records timings/medians, never token text). The
+E finding is a **step-time** effect (exact graphs vs padded graph), and the coherent
+final matrix reproduces the same exact-vs-padded pattern (b8 50.7 / b7 49.55 / b6 43.65 /
+b5 41.25, §6.6). A/E results stand as timing evidence; the final coherent numbers are
+those of §6.6.
+
 | metric | A base | E sizes-only | E vs A |
 |---|---:|---:|---:|
 | **`chunk_step_ms`** mixed-2 (rep0/rep1) | 2459.8 / 2457.4 | 2578.0 / 2579.7 | ≈ 0 (noise, expected: prefill steps are eager) |
@@ -711,7 +748,7 @@ documented dead end until the FLA chunk-index host sync is hoisted out of the ca
 region (code change).** `chunk_step_ms` stays ~2.58 s; M8-analogue wall stays 171.5 s /
 5.97 tok/s.
 
-### 6.5.3 The missing `7` in the decode grid — answer recorded
+### 6.5.3 The missing `7` in the decode grid — answered and MEASURED in the final matrix
 
 `decode_cudagraph_capture_grid(8)` (`vllm/config/compilation.py`) is "every count up to 6,
 then a step of the largest power of two not above 0.65·n^(2/3) (2 from 8…)": for
@@ -719,11 +756,40 @@ max_requests=8 that is `[1,2,3,4,5,6,8]`. **7 is skipped by the grid heuristic, 
 memory or capture budget.** Adding it is trivial and free within noise:
 `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]` (explicit list, never mixed
 with the legacy `cudagraph_capture_sizes`). Cost: E's 7 graphs cost 0.07 GiB vs A's 4 at
-0.06 GiB → ~+3.4 MB per graph, so one 7-request graph ≈ **+0.003–0.005 GiB (~0.1 % KV,
-~600–1000 tokens of 585 k)**. Expected gain: E measured b6 45.1–45.5 ms and b5 43.1–43.6 ms
-with exact graphs, while b7 is still 53.6–53.9 ms on the 8-graph → a 7-graph should land
-at **~46–48 ms, −11 to −14 % at b7**. Recommended for the final matrix (`[1..8]`) with a
-`churn` re-check to confirm b7; no extra boot was spent in this slot.
+0.06 GiB → ~+3.4 MB per graph, so one 7-request graph ≈ +0.003–0.005 GiB (~0.1 % KV).
+
+**The pre-matrix prediction was wrong and the measurement is what counts.** From E's
+b6 45.1–45.5 / b5 43.1–43.6 ms (exact) and b7 53.6–53.9 ms (still on the 8-graph) I
+predicted a 7-graph would land at ~46–48 ms. The final matrix (`tp8final`, `[1..8]`,
+`FULL:2/2 + 8/8` captured, `decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`,
+binary `ff25938d…`) measured on `bench/mixed_load.py --scenario churn --reps 2`:
+
+| active batch | n (expected) | legacy A `[1,2,4,8]` | E split `[1,2,3,4,5,6,8]` | FINAL `[1..8]` | FINAL vs E |
+|---:|---:|---:|---:|---:|---:|
+| b8 | ~256 | 55.55 | 55.8 | **50.7** | −9.1 % |
+| b7 | 224 | 55.35 | 53.75 | **49.55** (rep0 49.8 / rep1 49.3) | −7.8 % |
+| b6 | 192 | 54.65 | 45.3 | **43.65** | −3.6 % |
+| b5 | 160 | 54.45 | 43.35 | **41.25** | −4.8 % |
+| b4 | 128 | 34.45 | 34.0 | **31.0** | −8.8 % |
+| b3 | 96 | 33.95 | 30.6 | **27.5** | −10.1 % |
+| b2 | 64 | 28.0 | 27.6 | **24.3** | −12.0 % |
+| b1 | 32 | 21.65 | 21.2 | **17.9** | −15.6 % |
+
+(FINAL's absolute values include the five additional e2e levers of `tp8final` — c1 21.4 →
+17.9 ms — so "FINAL vs E" is not the 7-graph alone; the 7-graph signal is the b7−b8 gap.)
+
+**What the b7 number means:** `[1..8]` **did** dispatch the exact 7-graph (`8/8` captured;
+b7 49.55 < b8 50.70, and the b7−b8 gap widened from 0.2 ms in legacy A to 1.15 ms in
+FINAL), so adding 7 was correct and is kept. But the hoped-for ~46–48 ms did **not**
+materialize: the step from **b6 43.65 → b7 49.55 (+5.9 ms)** is much larger than b5→b6
+(+2.4 ms), and b7 is only 1.15 ms below b8. That means the remaining penalty is **inside
+the >4-row kernels/path, not in dispatch padding**: with 7 real rows the MoE/GDN (and/or
+HC) paths still round 7 up to 8 (the `8-row padding remains in MoE/GDN at 7 active
+streams` reading in `notes/queue_status.md`), i.e. some kernels still process a padded
+8-row tile or switch to the 8-row geometry at 7 rows. Closing the b6→b7 gap needs
+kernel-level 7-row support in the >4-row MoE/GDN path, not another capture size. `[1..8]`
+remains the correct config (strictly better than `[1,2,3,4,5,6,8]` by ~1 ms at b7, free);
+the `missing 7` question is closed with a measured number.
 
 ### 6.5.4 What the slot closes and what it leaves open
 
@@ -731,8 +797,10 @@ at **~46–48 ms, −11 to −14 % at b7**. Recommended for the final matrix (`[
   graph **coverage** was a genuine serving win on any workload whose RUNNING batch is
   3/5/6/7 (mixed-6, churn, finishing cohorts). The `chunk_step_ms` prefill-step lever has
   no config-level option: piecewise capture is blocked by the FLA host sync (B), and the
-  MoE wide-tile prefill kernel is NO-GO (moerepack, §7). M8 wall remains 95–97 % prefill
-  work: 171.5 s / 5.97 tok/s, with 163.2 s of that the 64 chunk steps.
+  MoE wide-tile prefill kernel is NO-GO (moerepack, §7). On the old binary M8 wall was
+  95–97 % prefill work: 171.5 s / 5.97 tok/s, 163.2 s of it the 64 chunk steps; on the
+  final bundle it is 143.1 s / 7.156 tok/s, still 91.4 % prefill work (130.8 s) with ~4 %
+  scheduler headroom (§6.6).
 * **Not run (no GO; B was the gate):** policy arms C (`lpt1024`) and F (`interval2`) and
   their interactions D/G. Their predictions stand (§3); E is orthogonal to them (E touches
   decode graphs, C/F touch admission cadence). If a policy follow-up slot ever runs, its
@@ -744,6 +812,54 @@ at **~46–48 ms, −11 to −14 % at b7**. Recommended for the final matrix (`[
   Prefill work decomposition (`notes/33`): expert chain 601 ms = 24.5 % of the 2455 ms
   step at 45–48 % HBM roof, dense ~10 %, ~65 % GDN/PLE/HC/QSA/collectives — the 65 % is
   where any future prefill-step reduction has to come from.
+
+## 6.6 Final bundle outcome (`tp8final`) — where the scheduler line sits after the 04:12 matrix
+
+The final matrix ran at 03:26–04:12 on the coherent build (`_C.abi3.so ff25938d…`,
+csrc revert `d8c175c0f0` + Python `95bee55420`, HEAD `551bce3909`, KV 589,491, capture
+`2/2 + 8/8`). Config = **14 env flags** (the former two-flag base + five e2e levers:
+`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, `VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1`,
+`VLLM_GFX906_QSA_PREFILL_NARROW=1`, `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`,
+`VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8`) + **split grid `[1..8]`**. Source:
+`logs/tp8final/tables.txt` (reval2), churn records in
+`results/mixed/tp8final-churn/20261214T193552Z/results.json`; `iso-revert` is the
+two-flag control.
+
+| row | c1 ms | c8 ms | agg t/s | prefill@4096 t/s | TTFT@512 ms | TTFT@4096 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| final `tp8final` | **17.867** | **52.195** | **153.271** | **2004.677** | **462.017** | **2043.222** |
+| two-flag control `iso-revert` | 21.484 | 56.642 | 141.238 | 1668.265 | 491.314 | 2455.246 |
+| delta | −16.8 % | −7.9 % | +8.5 % | **+20.2 %** | −6.0 % | −412 ms |
+
+Concurrency cells (wall / pure): **M2 3.402 tok/s, pure step 26.4 ms → 75.8 tok/s;
+M4 3.416, 33.4 ms → 119.6 tok/s; M8 7.156, 56.0 ms → 142.9 tok/s**. Single stream:
+S1 TTFT 464.5 ms / 56.07 tok/s; S2 2039 ms / prefill 2008.8; S3 16 798 ms / 1950.7;
+S4 70 666 ms / 1854.8; P1 70 887 ms / 1849.0.
+
+**What this does to the scheduler line's conclusions:**
+* **M8 wall 7.156 tok/s (143.1 s)** — prefill work 262 144 / 2004.7 = **130.8 s (91.4 %)**,
+  tail ≈ 6.5 s; floor ≈ 137.3 s → **scheduler headroom ~4.2 %**. M4 299.8 s, prefill
+  282.7 s (94.3 %), floor 291.3 → ~2.9 %. M2 150.5 s, prefill 141.3 s (93.9 %), floor
+  148.1 → ~1.6 %. The prefill-work-bound conclusion is unchanged; only the prefill rate
+  moved (1668 → 2005 t/s, which is what cut 32.4 s off the chunk steps).
+* **The decode-side levers moved the tail, not the wall:** c8 56.6 → 52.2 ms and c1 21.5
+  → 17.9 ms are worth ~1.5 s of M8's 28.4 s wall reduction; the rest is prefill.
+* **E's decode-padding finding is visible in the final `churn`** (table in §6.5.3): with
+  `[1..8]`, b8 50.7 / b7 49.55 / b6 43.65 / b5 41.25 / b4 31.0 / b3 27.5 / b2 24.3 / b1
+  17.9 — the exact-size steps b3/b5/b6 are 3–6 ms below the >4-row plateau, b7 is only
+  1.15 ms below b8 (residual 7→8 padding inside MoE/GDN, §6.5.3), and the old legacy
+  `[1,2,4,8]` would still be ~55.5 ms at b8/b7/b6/b5 (≈ +5 ms at b5/b6 vs FINAL's levers
+  not withstanding). **`[1..8]` is the right final grid; the remaining b6→b7 gap is a
+  kernel-geometry item, not a capture item.**
+* **Not run, still:** policy arms C/F/D/G (admission cadence). Their targets are
+  `chunk_step_ms` and the TTFT ladder; on the final bundle the chunk step is ~2.04 s
+  (130.8 s / 64), so the expected p99-ITL relief from `lpt=1024` scales down proportionally
+  (≈1.1 s instead of 1.36 s) and the prefill-rate cost stays ~5–6 %. Nothing in the final
+  matrix changes the §3 predictions qualitatively; a future policy slot should use the
+  `tp8final` config as baseline and keep `chunk_step_ms` as the unchanged control.
+* **The batch-8 corruption incident** (`f81b1bc04b`, 00:27–03:11; fixed `d8c175c0f0` +
+  `95bee55420`) invalidated c8 *outputs* on build#2 — my A/E timings remain valid (§6.5.1
+  caveat) and the coherent final matrix is the reference for everything c8-class.
 
 ## 7. The prefill-kernel axis: `moerepack` wide-tile NO-GO and the 65 % non-GEMM remainder
 
@@ -814,10 +930,17 @@ Coordination with `moerepack` (23:25; its probe verdict 23:46 is NO-GO, see abov
 
 ## 8. Open questions / risks
 
-* Does breakable PW capture succeed for this model on gfx906 (QSA indexer + MoE grouped
-  GEMM + PLE host gather)? FULL capture works today, so every op in the forward is
-  capturable at fixed shapes; variable-size prefill capture is the new risk. Capture-grid
-  memory/time at 4096 tokens is the main boot risk (coarse explicit grid is the fallback).
+* ~~Does breakable PW capture succeed?~~ **Answered: NO** — dies in `prepare_chunk_indices`
+  (`fla/ops/index.py:29`) host sync inside GDN chunked prefill; needs a code change
+  (hoist/static chunk indices or a GDN break point) before B can be evaluated (§6.5.2).
+* **7→8 row padding inside the >4-row path** is now the open decode item: `[1..8]` dispatch
+  is fixed, b7 49.55 vs b8 50.70 (`−1.15 ms`), b6 43.65 → b7 49.55 (`+5.9 ms`). A kernel
+  that handles 7 rows without rounding to 8 (MoE/GDN/HC) would recover ~3–5 ms at b7 and
+  is the only remaining b7 lever (§6.5.3).
+* **Batch-8 numerics gate** is mandatory on every boot (quick_probe `--gate auto`;
+  `scratch/numerics_gate.py`); c8-class timings require `gate=GREEN`. Build#2
+  (`f81b1bc04b`, 00:27–03:11) was timing-valid but c8-output-invalid; do not compare c8
+  outputs across that boundary.
 * `chunk_step_ms` from ITL stalls is a robust prefill-step witness only when the stalls
   are clean (M8/M4 traces show 2.45–2.63 s, CV ~3 %); S3 TTFT/8 is the independent check.
 * The matrix deliberately runs `--no-enable-prefix-caching` with identical prompts; the
@@ -827,6 +950,8 @@ Coordination with `moerepack` (23:25; its probe verdict 23:46 is NO-GO, see abov
   follow-up code change later (e.g. ignore the waiting backlog when decoding streams are
   present), gated by an env var and default OFF per project practice. Not in this slot:
   the five arms are config-only.
-* GPU discipline: this agent is queue #3 (`notes/34_gpu_queue.md`); boot only after
-  `lead` says "board is yours", `docker ps` clean, and release with `docker rm -f` +
-  `rocm-smi` 0 % + message to `lead` and the next in queue.
+* GPU discipline / boot contract: lease first (`infra/gpu_alloc.sh acquire 8 <label>`),
+  `docker ps` clean, 3 boot-provenance lines, batch-8 numerics gate first, warm cache
+  (clean shutdown does `fadvise(DONTNEED)` on the 175 GB checkpoint → pre-warm before each
+  boot), T+15 min kill rule, release lease + rocm 0 % after the slot
+  (`notes/34_gpu_queue.md`, `notes/38_cheap_validation.md`).
