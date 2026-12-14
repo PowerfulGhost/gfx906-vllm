@@ -136,7 +136,8 @@ for lab, b, s_ in (('c1', total, 1), ('c4', b4, 4), ('c8-ideal', b8_ideal, 8),
           f"-> {s_/(ms(b)+COL_TRACE[s_])*1e3:6.1f} tok/s | +floor {COL_FLOOR[s_]:4.2f} = "
           f"{ms(b)+COL_FLOOR[s_]:5.2f} ms -> {s_/(ms(b)+COL_FLOOR[s_])*1e3:6.1f} tok/s")
 
-print("\nif the push-8 one-shot custom AR lands (potential; env-ON boot pending):")
+print("\npush-8 did NOT land (not viable as-is, no A/B row): potential ceilings only, AR line stays")
+print("trace-based (6.07/7.23/11.51 ms; floor 3.53/4.63/7.57):")
 print("  transport-only saving ~2.2 ms c1 / ~5.3 ms c8 -> c1 %.0f t/s, c8 %.0f t/s"
       % (1/(3.60+(6.07-2.2))*1e3, 8/(7.24+(11.51-5.3))*1e3))
 print("  optimistic (also shortens early-node flag propagation ~3.1 / 6.5-7.7 ms) -> "
@@ -194,16 +195,27 @@ for k, (m_, sh) in PREFILL.items():
 print("  QSA sparse splitk 295.8 ms = 12.1 %; 19.34 GFLOP/rank/layer useful (25.8 all-pairs)")
 print("    = 0.78 TF useful / 1.08 TF padded per GPU = 3-4 % of 26.4 TF fp16 (prefill-attn)")
 print("  QSA launch-config L1: 11.92 ms/layer @1.62 TF/557 GB/s vs 23.9 base = 1.99x (-47.8 %)")
-print("    1.99x launch-config ceiling; ~1.99x achieved on the kernel (L1), e2e pending")
-print("    e2e -141..-149 ms = 5.8-6.1 % -> alone 1666 -> ~1765-1775 t/s")
+print("    1.99x launch-config ceiling; ~1.99x achieved on the kernel (L1)")
+print("    QSA-alone e2e not separately booted; combined-boot prefill -427 ms, additive attribution")
+print("    QSA share -141..-149 ms = 5.8-6.1 % (HC -124 A/B + QSA -141..-149 + FLA -125 = -390..-398;")
+print("    measured -427 = 29-37 ms better -> no masking)")
 print("  HC call-form: P4/L1 ceiling -147 ms; moerepack A/B measured -124 ms")
-hc, qsa_lo, qsa_hi = 124, 141, 149
-comb = 2455 - hc - (qsa_lo + qsa_hi) / 2
-print(f"  combined prefill boot (HC+QSA[+MMQ]): {comb:.0f} ms -> {4096/(comb/1e3):.0f} t/s "
-      "(range 1830-1880); c1 unchanged, c8 = MMQ arm only")
-proj = 2455 - hc - 145 - 190 - 88
-print(f"  + GDN chunked -190 + dense repack +88 -> {proj} ms = {4096/(proj/1e3):.0f} t/s "
-      "(~0.98x llama.cpp 2190); MoE bandwidth <=+14 % on top")
+# measured hc-mmq combined row (prefill-attn 02:29; sha 77f688818c, env_sha 0f74af27)
+ctrl = {'c1': 21.433, 'c8': 55.580, 'agg': 143.94, 'prefill': 1666.53, 'ttft4096': 2457.80, 'ttft512': 492.57}
+comb = {'c1': 23.213, 'c8': 55.847, 'agg': 143.25, 'prefill': 2017.10, 'ttft4096': 2030.64, 'ttft512': 528.90}
+print("  combined prefill row hc-mmq MEASURED: c1 23.213 (+1.78) c8 55.847 (+0.27) agg 143.25 (-0.69)")
+print(f"    prefill_4096 {comb['prefill']:.1f} t/s (+{comb['prefill']-ctrl['prefill']:.1f}, "
+      f"+{100*(comb['prefill']/ctrl['prefill']-1):.1f} %), TTFT@4096 {comb['ttft4096']:.1f} ms "
+      f"(-{ctrl['ttft4096']-comb['ttft4096']:.1f} ms), TTFT@512 {comb['ttft512']:.1f} (+{comb['ttft512']-ctrl['ttft512']:.1f})")
+print("    decode caveat NOT QSA: QSA flag inert for base_programs <= 512; regression attributed by")
+print("    exclusion to non-QSA flags (HC layout / FLA chunk_h / MMQ arm / E grid); isolation pending")
+anchor = comb['ttft4096']; parity = 4096 / 2190 * 1e3
+print(f"  parity with llama.cpp 2190 t/s = {parity:.0f} ms -> need -{anchor-parity:.0f} ms from the anchor: "
+      f"repack -88 + ~38 % GDN, or ~84 % GDN alone")
+print(f"    +dense repack -88 -> {anchor-88:.0f} ms ({4096/((anchor-88)/1e3):.0f} t/s); "
+      f"+GDN -190 +repack -88 -> {anchor-278:.0f} ms ({4096/((anchor-278)/1e3):.0f} t/s, 1.07x)")
+print("  push-8: NOT viable as-is (flag slows host load ~6x even warm; no A/B row) - AR line stays")
+print("    trace-based; potential ceilings only")
 print("  GDN out_proj L1 (gdn-outproj 02:25): rocBLAS 3.571 -> _hc_gemv 1-warp 0.325 ms c1; "
       "3.573 -> 0.565 ms c8")
 print("    model -3.45 c1 / -3.40 c8 -> c1 17.98 ms (%.1f t/s), c8 52.18 ms (%.1f t/s); e2e pending"
