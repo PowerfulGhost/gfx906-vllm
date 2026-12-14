@@ -407,17 +407,21 @@ agree within 0.2 %.) `sha` of the row is `77f688818c` (HEAD at boot; the QSA com
 * **Combined prefill**: measured **−427.2 ms**; additive prediction HC (−124, A/B)
   + QSA (−141…−149, L1) + FLA (−125, A/B) = **−390…−398 ms** → measured is
   29–37 ms better than the sum, so there is no masking in this boot (the sum is a
-  lower bound on the combined win, or the MMQ arm contributes a little prefill).
-  Prefill_4096 **2017.1 t/s ≥ 1800** → the mission acceptance is met by the combined
-  arm; QSA alone would be ~1765–1775 t/s.
+  lower bound on the combined win; the MMQ arm was measured **no-gain** — c8 +0.27
+  ms, notes/35 §10 — so the extra 29–37 ms is HC/FLA/QSA being slightly conservative
+  or interacting, not the MMQ arm). Prefill_4096 **2017.1 t/s ≥ 1800** → the mission
+  acceptance is met by the combined arm; QSA alone would be ~1765–1775 t/s.
+  **The combined arm is not adopted as the shipped base** (decode c1 regression);
+  the shipped base stays `kfusion-gdn` pending isolation.
 * **Decode is not QSA**: the combined boot's c1 **+1.78 ms**, c8 **+0.27 ms**,
   TTFT@512 **+36.3 ms** cannot come from the QSA flag (`base_programs ≤ 512` → the
   helper returns `None`; c1/c8/T=512 execute the same launch config and the same
   kernel as before). They belong to the other combined flags / E grid
   (`HC_PREFILL_LAYOUT`, `FLA_CHUNK_H_TILE`, `MMQ_MIN_TOKENS=64`,
   `decode_cudagraph_capture_request_sizes=[1..8]`) and are being isolated by
-  QM/lead; QSA-alone expects c1/c8/TTFT@512 identical to control. *(If the
-  isolation boot changes the row, update this table with the isolated row.)*
+  QM/lead (the MMQ arm cannot affect c1: 1 < 64; it measured no-gain at c8, notes/35
+  §10); QSA-alone expects c1/c8/TTFT@512 identical to control. *(If the isolation
+  boot changes the row, update this table with the isolated row.)*
 * **Isolation caveat**: QSA was folded into the combined boot (one boot instead of
   two); the −427 ms prefill delta is the combined HC+QSA+FLA(+MMQ) number. QSA's
   −141…−149 ms share rests on the L1 + dispatch check + the additive sum being a
@@ -493,6 +497,10 @@ limit**, not a dispatch limit:
   (+ workspace `notes/49`). `git diff a154805d8d..HEAD -- csrc` empty → no rebuild.
   Default OFF (`VLLM_GFX906_QSA_PREFILL_NARROW=1` enables). Follow-up docs-only
   commit adds the §5 dispatch check + §6.1 e2e (`docs/gfx906-notes/49` only).
-* **Correction broadcast**: `roofline-model` (notes/37 rev 5.3), `moerepack`
-  (notes/33 §9.2/§9.3), lead; notes/37's "QSA headroom up to 2×" now reads
-  "1.99× launch-config ceiling, ~1.99× achieved on the kernel".
+* **Correction broadcast**: `roofline-model` (notes/37 rev 5.3 → 5.6/5.7 with the
+  measured combined row), `moerepack` (notes/33 §9.2/§9.3), `profile-decode`
+  (notes/35 §10), lead; notes/37's "QSA headroom up to 2×" now reads "1.99×
+  launch-config ceiling, ~1.99× achieved on the kernel; QSA-alone e2e not separately
+  booted; combined-boot prefill −427 ms with additive attribution".
+* **Commits**: `9cad80af02` (code+test+gitignore+note, parent `319ea3b612`) and
+  `bb56248d27` (docs-only: note 49 §5 dispatch check + §6.1 e2e) on `gfx906-opt`.
