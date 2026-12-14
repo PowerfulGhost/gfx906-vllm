@@ -7,9 +7,10 @@ commit docs-only. Lever: **④ of [`37_roofline_ledger.md`](37_roofline_ledger.m
 reduction), re-framed by lead 23:47 and by [`43_wide_gemv.md`](43_wide_gemv.md) §9: price candidates
 by **waves added / GB/s recovered**, not by `launches × 5.9 µs`.
 
-Status: L1 complete; decision tables complete; **implementation designed, default-OFF, not yet
-built/attached** — the shared tree was frozen for the engine chain (`quick-probe` calibration →
-`shard-strategy` A/B) and every engine change needs a build window. Artifacts:
+Status: L1 complete; decision tables complete; **implementation committed default-OFF on branch
+`gfx906-kfusion` @ `cd6e175e06`** (not yet built/attached — it needs its own build window, see §7).
+The shared tree stayed clean at `9aa65360bf` while the engine chain (`quick-probe` calibration →
+`shard-strategy` A/B) ran. Artifacts:
 `results/kernel/kfusion-occ/occ.log` (waves/occupancy/plans), `results/kernel/kfusion-2345/l1_m1.{csv,log}`
 (M=1 shipped-kernel map).
 
@@ -187,7 +188,7 @@ launch-count fusion.
 | **2** | **tiny-N multivec guard** (`row >= 128` before the multivec arm at vecs 5..8): b/a use generic 24-block grid | 0 | 6→24 blocks at M=8 | **−0.42 ms c8** (72 × 5.84 µs); subsumed by #1 | land if #1 is not funded (2 csrc lines) |
 | 3 | MoE 144→96 (fuse silu_quant into w13 or w2) | 48 | **none** — w13 = 960 blocks (1920/2400 wavefronts) at c1, w2 = 12800 blocks; c8 ×8 routes | ≤0.06–0.18 ms | **drop** (no wave gain; de-dup already dropped) |
 | 4 | "Other dense shards" vertical fusion | — | — | **none exists**: QSA qkv 2048 and shexp gate_up 1280 are already one launch; out/o/down are singletons; no second Q8 matrix shares their activation | drop (not possible) |
-| 5 | **QSA native decode at c8** (`num_tokens <= 4` gate → generic indexer path at 8 rows, 12 layers) | unknown | unknown | **not priced here** — lead-requested L1 probe: `run_qsa_decode` at 8 rows vs the fallback; could exceed −1.9 ms | **next probe gap**; flag to `profile-decode` |
+| 5 | **QSA native decode at c8** (`num_tokens <= 4` gate → generic indexer path at 8 rows, 12 layers) | unknown | unknown | **not priced here** — lead-requested probe: `run_qsa_decode` at 8 rows vs the fallback. Existing eager trace bound (`notes/31` §9.5): `attn_done` = 3.66 ms at c4 (≤4 rows, native path) vs 6.47 ms at c8 (fallback) for 12 layers → the c8 fallback premium is **≤2.8 ms/step**; could exceed −1.9 ms | **next probe gap**; flag to `profile-decode` |
 | — | HC 294/582, AR 96 | — | — | `hc-opt` / `ar-fuse` own them; not touched | do not duplicate |
 
 Predicted e2e if #1 lands: `step_c1` 22.0 → **≈21.5 ms**; `step_c8` 57.1 → **≈55.2 ms**
@@ -195,9 +196,21 @@ Predicted e2e if #1 lands: `step_c1` 22.0 → **≈21.5 ms**; `step_c8` 57.1 →
 
 ---
 
-## 5. Implementation — default-OFF (designed; not yet in the tree)
+## 5. Implementation — default-OFF (committed on `gfx906-kfusion` @ `cd6e175e06`)
 
-Both pieces are new code behind a new env flag **`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`**
+**Status: committed on branch `gfx906-kfusion` in worktree `scratch/wt-kf`** (base `9aa65360bf`,
+3 files, +186/−11; the shared tree stays clean at `9aa65360bf`). **L0 gates passed:**
+`py_compile` on both Python files; `clang++ -x hip -fsyntax-only` on the hipified `gguf_kernel.hip`
+with my edits (`scratch/kfusion_syncheck.sh` → `SYNTAX_OK`, the same gate as `43` §8.1).
+**Not yet built or attached — this change needs its own build window** (`_C.abi3.so` rebuild,
+~4–6 min) unless lead folds it into the next combined build: it is **not** part of the current
+`hc-opt` dp4a + `ar-fuse` window by default (`quartermaster` caveat, 00:10). File scope for
+serialisation: `csrc/quantization/gguf/gguf_kernel.cu` + the two Python files below — **no
+`csrc/rocm/`, no `ops.h`, no `torch_bindings.cpp`**, so it does not collide with `hc-opt`'s
+`skinny_gemms_llmm1.cu`/`ops.h`/`torch_bindings.cpp` edits; only `gguf_kernel.cu` needs its own
+compile slot after `hc-opt`'s bindings edits (they touch `ops.h`/`torch_bindings.cpp`, not this TU).
+
+Both pieces are behind a new env flag **`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`**
 (unset/0 = shipped behaviour), so a default boot is bit-identical to today.
 
 ### 5.1 Python gate (no csrc needed for M≤4; enables the group for all M)
@@ -289,9 +302,17 @@ as a separate 2-line fallback for any other small-N layer at M=5..8.
 
 No `--attach` row was taken: the shared tree was frozen for `quick-probe` calibration + `shard-strategy`
 A/B and every engine change (Python or csrc) needs a rebuild and a boot, so the e2e delta is
-**predicted only** (−0.5 ms c1, −1.9 ms c8). The patch is prepared behind the default-OFF flag; the
-request to lead is one engine-free build window (~6 min) + one live-server attach where the flag can be
-toggled, or fold both flags into the `hc-opt`/`ar-fuse` window to share the boot.
+**predicted only** (−0.5 ms c1, −1.9 ms c8). The patch is committed on `gfx906-kfusion` @
+`cd6e175e06` behind the default-OFF flag. **Ask (to lead / QM):** (1) fold `gguf_kernel.cu` + the two
+Python files into the next combined build window, or give it a dedicated ~5 min window; (2) one
+live-engine `--attach` pair (env-OFF row on the live server, env-ON row after the restart that the
+HC/AR arms already need, or a dedicated env-ON boot) ~40 s each; (3) after the build, run the
+`kfusion_bench`-style output check (grouped 4 outputs vs the 4 separate calls at M=1 and M=8,
+`maxrel ≤ 2e-3`).
+**Also queued for the next probe gap (lead request):** price the c8 QSA fused-path fallback — run the
+QSA module at 8 rows with the `num_tokens <= 4` gate relaxed vs the current fallback; the existing
+eager trace (`notes/31` §9.5) bounds it at ≤2.8 ms/step. This needs either a module-level harness
+with the real QSA weights (L2) or a graph segment trace, not the Q8 L1 harness.
 
 Artifacts:
 * `results/kernel/kfusion-occ/occ.log` — occupancy + per-shape in-graph/eager cost + plan runs
