@@ -25,7 +25,11 @@ in the referenced note. Where we failed, it says so and says why.
 > (1.29×), 128k 50.3 vs 35.3 (1.42×) — decode cells from the `tp8final` matrix; prefill pp512 1143
 > vs 857 (1.33×; `tp8final` 1102–1108 = 1.29×), **pp4096 2093 vs 2190 (0.955×, within 4.5 %; `tp8final` 0.92×)**, **pp131072 1924
 > vs 1728 (1.11×; `tp8final` 1.07×)**; aggregate 2/4/8 streams 75.8/119.5/141.5 t/s (`tp8final`
-> matrix).** The "Not delivered" section below is the **phase-1 state (2026-12-14 ~06:30, §13)** and
+> matrix).** The remaining **~55 ms** prefill gap has **no remaining config/tile lever in the
+> measured set**: QSA multi-row closed negative at **1.02×** (`notes/49` §7.1), the other pinned
+> FLA kernels retracted (**−3.3 ms**), and the GDN-chunked ~−60 ms config ceiling withdrawn
+> (`notes/37` rev 5.21) — parity **0.955×** stands unless a kernel redesign lands (§18.3/§20).
+> The "Not delivered" section below is the **phase-1 state (2026-12-14 ~06:30, §13)** and
 > is kept only as history — every item in it was subsequently resolved or superseded (§14–§18); see
 > §17 for the final results and §19 for closed leads. **§15 is superseded by §17 for every
 > batch-5–8/concurrency number** (`kfusion-gdn`/build#2-era c8 rows are c8-void, §19.3).
@@ -1328,17 +1332,34 @@ llama.cpp was ~586 ms (2453 vs 2190 t/s); the measured bundle delivered −427 m
 `tp8final` 1102–1108 = 1.29×). At long context the repack lifts pp131072 **1855 → 1924 t/s =
 1.11×** the yardstick (was 1.07×).
 The bundle split: HC down+inject −124 ms (A/B; ceiling was ~−147), QSA narrow −141…−149 ms (L1;
-ceiling ~−148), FLA `chunk_h` −125 ms (A/B). **What remains for the last ~55 ms:** **QSA
-multi-row kernel** — the round-3 B candidate, **−65…−105 ms bound on the 143 ms QSA prefill
-family** (not landed at report cut; a masked BLOCK_M=16/32 kernel sharing one K/V tile; §11 /
-`notes/49` §7); **FLA pinned kernels** (`chunk_o` 17.5, `kkt` 4.6, `solve_tril` 5.2 ms → **~27 ms
-at stake**); **GDN chunked prefill** — realistic remaining **~−60 ms**: `notes/37`'s old −190 ms
-ceiling was on the 213 ms GDN prefill base that included the 149 ms `chunk_h` the FLA pin already
-fixed (the GDN-prefill wedge is still not landed — §11); and **MoE bandwidth recovery** (≤ +14 %,
-not attempted). The old arithmetic "2453 − (147+148+190+88) = 1880 ms → ~2180 t/s" is
-**superseded**: repack is adopted and the GDN ceiling is re-stated at ~−60 ms; the honest
-statement is now **2092 t/s = 0.955×, ~55 ms from parity**, coverable by QSA multi-row alone (its
-bound exceeds 55 ms) or by GDN chunked + FLA pins; none of the unlanded levers is measured yet.
+ceiling ~−148), FLA `chunk_h` −125 ms (A/B). **What remains for the last ~55 ms — both measured prefill leads closed negative tonight:**
+(i) **QSA multi-row masked prefill kernel — measured negative, closed** (`notes/49` §7.1,
+`182dde67dd`): 30+ kernel shapes at the exact TP8 shape (`q=[4096,3,256]`, 1 KV head, 3 GB K/V
+pool); best **BM=10, BN=32, w=4, ilp = 11.16 ms attn / 11.67 ms total vs narrow 11.93 ms → 1.02×**
+(it needed ≤9.54 ms for 1.25×); next 10,32,4 1.01×; 5,64,4 / 5,16,4 0.96×; 21,16,4 0.94×;
+4-warp rows 2/4/8 0.5–0.8×; 8-warp 0.37–0.69×; `num_stages` 2/3 0.55–0.92×. Mechanism
+(measured): the dense kernel does 2.2× fewer instructions per M-token but runs at **17 % issue
+efficiency vs narrow's 36 %** (4-warp FMA-dot programs hold 235–256 VGPR → 1 program/CU, no phase
+diversity; 7 `s_barrier` + 14 `s_waitcnt lgkmcnt(0)` per tile) → CU-cycles per M-token 46.5 vs
+48.8 = identical; DIAG experiments rule out memory, mask word, block-table load and gather
+(12.07/12.08 vs 12.18 ms); numerics fine (BN=16 bit-identical to narrow; BN=32 ≤1.22e-4 vs old).
+**The +100–190 ms bound does not materialize; not adopted; closed** — a hand-written HIP/asm
+kernel that avoids the cross-warp barriers (or a different algorithm) would be needed.
+(ii) **"Other pinned FLA kernels ~27 ms" — retracted** (`notes/33` §15, `eced184dd7`; `notes/37`
+rev 5.20, `e84c321c9d`): `chunk_o` best alt `BK=64,BV=64,w=4,ns=2` = **−3.3 ms/prefill**
+(bitwise identical; 1.23× on the kernel; below e2e row noise); `kkt` all alternatives slower;
+`merge64`/`solve16` already optimal; `chunk_h` reversion +125–137 ms. Not adopted, no boot spent.
+(iii) **GDN chunked prefill — the ~−60 ms config ceiling is withdrawn** (`notes/37` rev 5.21,
+`477f201187`): remaining GDN chunked ≈ **86 ms** (chunk_h 22.2 + recompute_w_u 28.2 + chunk_fwd_o
+17.5 + merge64 5.2 + kkt 4.6 + scalar_sigmoid_mul 6.3 + cumsum 0.3 + ~2 misc); config tuning
+recovers only **−3.3 ms**; the ~80 ms left is **recompute_w_u 28.2 ms @ 0.69 TF, chunk_o ~14 ms @
+≈2.9 TF, chunk_h ~22 ms @ 2.4–2.8 TF = 1–3 TF kernel-redesign territory**, not a pinned-config /
+×36 arithmetic lever. (iv) **MoE bandwidth recovery** (two-phase loader, ≤ +14 %) — **not
+attempted**; the only untested item. **So the honest final statement: 2092.0 t/s = 0.955×,
+~55 ms from parity; the ~55 ms gap has no remaining config/tile lever in the measured set** —
+parity stands unless a kernel redesign lands (GDN chunked redesign or a hand-written QSA kernel).
+The old arithmetic "2453 − (147+148+190+88) = 1880 ms → ~2180 t/s" is **superseded** (repack
+adopted; GDN ~−60 withdrawn; FLA ~27 ms retracted; QSA multi-row closed at 1.02×).
 The 0.955× is vs llama.cpp's 2190 t/s on the same box and weights; before the night's prefill
 work the same cell was 1667 t/s = 0.76×.
 
@@ -1372,13 +1393,18 @@ work the same cell was 1667 t/s = 0.76×.
   the `tp8final` matrix cell is **2008.8 t/s / 2039.0 ms** (S2; attach 2004.7 / 2043.2 ms); the
   **round-3 dense repack** then gives **S2 2092.0 t/s / 1957.9 ms**, attach **2090.7 t/s /
   1959.2 ms**, **P1 1923.6 t/s / 68.14 s** (§17.2 row 8, §17.5) → **0.955× the 2190 yardstick,
-  ~55 ms from parity**; pp512 **1143 vs 857 = 1.33×**; pp131072 **1924 vs 1728 = 1.11×**. **The trade:** the repack's two-plane weight copy
+  ~55 ms from parity**; pp512 **1143 vs 857 = 1.33×**; pp131072 **1924 vs 1728 = 1.11×**.
+  **No pinned-config/tile lever remains in the measured set:** QSA multi-row closed at **1.02×**
+  (best BM=10,BN=32,w=4,ilp = 11.16 ms attn / 11.67 total vs 11.93 narrow; 17 % vs 36 % issue
+  efficiency; 30+ shapes; not adopted), the other pinned FLA kernels were retracted (`chunk_o`
+  −3.3 ms bitwise only; kkt/merge64/solve16 optimal; chunk_h reversion +125–137 ms), and the
+  GDN-chunked ~−60 ms config ceiling was withdrawn (≈86 ms remains; ~80 ms is 1–3 TF
+  kernel-redesign territory: recompute_w_u 28.2 @ 0.69 TF, chunk_o ~14, chunk_h ~22). Only MoE
+  bandwidth (≤ +14 %, not attempted) is untested. **Parity 0.955× (~55 ms) stands unless a kernel
+  redesign lands** (GDN chunked or a hand-written QSA kernel); §20 lists it. **The trade:** the repack's two-plane weight copy
   lives in VRAM beside the canonical layout — **KV 589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at
   262k), +0.64 GiB/rank**; accepted because two full-262k streams still fit and the flag is
-  reversible. The remaining margin to ~2190 t/s is the **QSA multi-row kernel (−65…−105 ms on the
-  143 ms family; round-3 B)**, the other pinned FLA kernels (**~27 ms**), the **GDN chunked wedge
-  (~−60 ms realistic**; the old −190 ms was on a base including the 149 ms `chunk_h` the FLA pin
-  already fixed), and **MoE bandwidth (≤ +14 %)**; §20 lists them. The prefill family table in
+  reversible. The prefill family table in
   §18.2 is the **base-step** map (the P4 trace was not re-taken on the bundle or repack): MoE
   25.8 %, rocBLAS fp16 25.0 % (HC 20.4 %), QSA 12.8 %, Q8 dense 12.8 %, AR 9.1 %, GDN 8.7 %; the
   bundle's −427 ms came from the HC, QSA and FLA rows and repack's −84 ms from the Q8-dense row,
@@ -1443,6 +1469,10 @@ c3 (−58.3 %) are now measured (the old "c2–c4 unmeasured" is closed); (d) th
 restated against the coherent `tp8final` baseline (+33.6 % / +43.5 %, not +43.4 % / +77.6 %
 against the stale build#2 controls); (e) a depth-1 arm would still verify 16 rows at c8 and is
 not justified. Owner record: `notes/41` §5.4/§6/§7 (`1045bf319b`), `notes/29` §5.2/§5.3/§Q.
+
+| 18 | **QSA multi-row masked prefill kernel** (round-3 B; expected +100–190 ms) | 30+ shapes at the exact TP8 shape; best BM=10,BN=32,w=4,ilp = **11.16 ms attn / 11.67 ms total vs narrow 11.93 → 1.02×** (needed ≤9.54 for 1.25×); next 10,32,4 1.01×; 5,64,4 / 5,16,4 0.96×; 21,16,4 0.94×; 4-warp rows 2/4/8 0.5–0.8×; 8-warp 0.37–0.69×; num_stages 2/3 0.55–0.92× | **closed negative — the +100–190 ms bound does not materialize**: 2.2× fewer instr/M-token cancelled by **17 % vs 36 % issue efficiency** (4-warp FMA-dot holds 235–256 VGPR → 1 program/CU; 7 `s_barrier` + 14 `s_waitcnt lgkmcnt(0)`/tile) → same CU-cycles/M-token; DIAG rules out memory/mask/gather; numerics fine (BN=16 bit-identical; BN=32 ≤1.22e-4 vs old) | not adopted; no flag, no e2e boot; closed for Triton/gfx906 — a **hand-written HIP/asm kernel** (warp-private LDS, no cross-warp barriers) or different algorithm would be needed; do not re-try tile/warp sweeps | `notes/49` §7.1 (`182dde67dd`), §20 row 3 |
+| 19 | **"Other pinned FLA kernels ~27 ms"** (`chunk_o`/`kkt`/`merge64`/`solve16`) | pinned-FLA sweep at TP8 prefill shape: `chunk_o` best alt `BK=64,BV=64,w=4,ns=2` = −0.089…−0.095 ms/layer → **−3.3 ms/prefill** (1.23× on kernel; bitwise identical); `kkt` all alternatives slower; `merge64`/`solve16` no win; `chunk_h` reversion +125–137 ms | **retracted** — the ~27 ms estimate does not materialize; only −3.3 ms, below e2e row noise | not adopted, no boot spent; `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4` safe to fold into a boot that runs anyway; pinned-FLA line closed with 3.3 ms recovered + the 125 ms `chunk_h` win already banked | `notes/33` §15 (`eced184dd7`), `notes/37` rev 5.20 (`e84c321c9d`), §18.3 |
+| 20 | **GDN chunked prefill "~−60 ms config ceiling"** | remaining ≈86 ms = chunk_h 22.2 + recompute_w_u 28.2 + chunk_fwd_o 17.5 + merge64 5.2 + kkt 4.6 + scalar_sigmoid_mul 6.3 + cumsum 0.3 + ~2 misc; config tuning recovers only −3.3 ms; ~80 ms is **1–3 TF kernel-redesign territory** (recompute_w_u 28.2 @ 0.69 TF, chunk_o ~14 @ ≈2.9 TF, chunk_h ~22 @ 2.4–2.8 TF) | **withdrawn as a config claim** — not a pinned-config / ×36 arithmetic lever; no remaining config/tile lever for the ~55 ms gap | kernel redesign only (GDN chunked); no boot until an L1 kernel win ≥ 3 %; parity 0.955× stands unless it lands | `notes/37` rev 5.21 (`477f201187`), `notes/33` §15, §20 row 3 |
 
 ### 19.2 Numbers that were corrected or withdrawn this round
 
@@ -1547,7 +1577,10 @@ Ranked by measured headroom on the round-3 canonical config (`tp8repack`). The r
 (GDN `out_proj`, the M-gated prefill bundle) and the **round-3 dense repack** are in §17; this list
 is what remains **after** them. **Prefill parity now: S2 2092.0 t/s vs llama.cpp 2190 = 0.955×
 (~55 ms from the 1902 ms yardstick); pp512 1143 vs 857 = 1.33×; pp131072 1924 vs 1728 = 1.11×;
-decode is unchanged by repack (`tp8final` values stand).**
+decode is unchanged by repack (`tp8final` values stand).** **No remaining config/tile lever in the
+measured set:** QSA multi-row closed negative at 1.02×, the other pinned FLA kernels retracted
+(−3.3 ms), the GDN-chunked ~−60 ms config ceiling withdrawn — parity 0.955× stands unless a kernel
+redesign lands.
 "Headroom" is the arithmetic bound from the owning note, not a promise; every item needs its own
 pre-registered A/B before adoption, and a boot costs 3–5 min warm / 5–6 min cold. Nothing on this
 list is a >3 ms single-stream decode win: the large weight-sharing and fusion levers were closed
@@ -1557,10 +1590,10 @@ in §19.
 |---|---|---|---|---|
 | 1 | **AR transport + skew** | coherent trace AR **5.93 ms c1 / 11.22 ms c8** (was 6.07 / 11.51 on build#2); 96-AR chain L1 floor 3.53 / 7.57 ms → **skew 2.40 / 3.65 ms** is the removable part, plus transport itself (3.53/7.57 = what a faster collective can remove); optimistically **~3.1 / ~6.5–7.7 ms** if a one-shot push also shortens early-node flag propagation; c8 ideal-byte ceiling **433** → 595 t/s (or 650–725 optimistic) | (a) push-8/one-shot custom path — E2E **not measured** (2 boots; AR default-OFF; the host load-slowdown mechanism is open, `notes/45` §8); (b) a stream-ordering / early-node schedule to cut the skew; (c) the 96-AR chain floor is structural at TP8 (2/layer × 48) — no fusion candidate survived (#6, #14) | `notes/45` §2/§7/§8, `notes/37` §5.3, §18.1 |
 | 2 | **Kernel-efficiency block (②)** | **c1 (coherent trace):** kernel block **5.95 ms** (465 GB/s) after the adopted GDN `out_proj` fix (c1 17.87 attach; was 9.17 on build#2); remaining c1 terms: **norm_elem 3.39 ms over 811 latency-floor calls (4.2–4.5 µs each)**, **hc 3.17 ms (1.9× its byte roof)**, gemm_dense 2.71, collective 5.93 (31 %). **c8 (coherent trace, post-matrix):** kernel block **26.24 ms (270 GB/s)** — **hc 11.48 (22.1 %, the largest family; incl. `_hc_gemv_wide` 2.69)**, **gemm_dense 9.24 (17.8 %)**, **norm_elem 5.75 (11.1 %)**, **moe_expert 5.28 (10.2 %)**, **gdn 4.23 (8.2 %)**, attention 2.67 (5.2 %), collective 11.22 (21.6 %); 3003 kernels/step; c1→c8 growth: hc +8.31 (25 %), gemm_dense +6.54 (20 %), collective +5.29 (16 %), moe +4.01 (12 %), gdn +3.54 (11 %), norm +2.36 (7 %), attention +1.79 (5 %) | (a) fuse the norm/elementwise/quantize glue (811 c1 / 1279 c8 calls, no weight traffic — the clearest count target); (b) kernel geometry for **hc** (11.48 ms c8, 22 %) and gemm_dense/moe; c8 totals: 26.24 kernel + 11.22 AR + 9.22 HBM + 3.78 nodes = 50.47 ms (trace control); arithmetic: halving gemm_dense + norm_elem at c1 = **−3.05 ms → 14.9 ms (67 t/s)**; 25 % off the c1 kernel block (5.95) = −1.5 ms → 16.5 ms (61 t/s); at c8 halving gemm_dense (9.24) + norm_elem (5.75) = **−7.5 ms → 43.0 ms (186 t/s)**, still ~2.2× off the ~350–360 arithmetic bound | `notes/37` §7②, `notes/35` §5.1, `notes/46`, §18.1 |
-| 3 | **QSA / GDN multi-row kernels** | **Prefill parity gap ~55 ms (2092 vs 2190 = 0.955×).** **QSA multi-row** (round-3 B candidate, `notes/49` §7): **−65…−105 ms bound on the 143 ms QSA prefill family** (a masked BLOCK_M=16/32 kernel sharing one K/V tile across 16–32 rows × 3 heads; ~4–8 TF → 3.2–6.5 ms/layer vs 11.9 now); **GDN chunked prefill**: realistic remaining **~−60 ms** (`notes/37`'s old −190 ms ceiling was on the 213 ms GDN base that included the 149 ms `chunk_h` the FLA pin already fixed; 213 ms at ~0.4 TF ≈ 1 % peak); **FLA pinned kernels**: `chunk_o` 17.5 + `kkt` 4.6 + `solve_tril` 5.2 → **~27 ms**; GDN decode core 4.26 ms @c8 (unchanged by repack) | (a) QSA multi-row masked gfx906 fp16 flash-attention-style kernel (unchanged sparse numerics; round-3 B); (b) sweep the other pinned FLA kernels (`gdn_pin_sweep_probe.py`) and extend the override map; (c) GDN chunked wedge (§11) | `notes/49` §7, `notes/33` §10.4/§11, `notes/37` §7④ |
+| 3 | **Kernel redesign only** (QSA multi-row / GDN chunked / other pinned FLA — **all config/tile levers now closed**) | **Prefill parity gap ~55 ms (2092 vs 2190 = 0.955×); no remaining config/tile lever in the measured set.** **QSA multi-row — closed negative at 1.02×** (`notes/49` §7.1): best BM=10,BN=32,w=4,ilp = 11.16 ms attn / 11.67 total vs narrow 11.93 (needed ≤9.54 for 1.25×); 30+ shapes; 4-warp rows 2/4/8 0.5–0.8×, 8-warp 0.37–0.69×; mechanism = 2.2× fewer instr/M-token cancelled by **17 % vs 36 % issue efficiency** (235–256 VGPR → 1 program/CU; 7 `s_barrier` + 14 `s_waitcnt` per tile), same CU-cycles/M-token; not memory/mask/gather; numerics fine. **Other pinned FLA kernels — retracted:** `chunk_o` best alt BK=64,BV=64,w=4,ns=2 = −3.3 ms/prefill (bitwise; below e2e noise); kkt/merge64/solve16 optimal; chunk_h reversion +125–137 ms. **GDN chunked — ~−60 ms config ceiling withdrawn:** remaining ≈86 ms (chunk_h 22.2 + recompute_w_u 28.2 + chunk_fwd_o 17.5 + merge64 5.2 + kkt 4.6 + scalar 6.3 + cumsum 0.3 + ~2); config tuning −3.3 ms only; ~80 ms = **1–3 TF kernel-redesign territory** (recompute_w_u 28.2 @ 0.69 TF, chunk_o ~14 @ ≈2.9 TF, chunk_h ~22 @ 2.4–2.8 TF). **MoE ≤ +14 %** (two-phase loader, not attempted); GDN decode core 4.26 ms @c8 unchanged | (a) **GDN chunked kernel redesign** (`recompute_w_u`/`chunk_o`/`chunk_h` → 1–3 TF); (b) **hand-written HIP/asm QSA multi-row kernel** that streams q/K/V through warp-private LDS (no cross-warp barriers); (c) MoE two-phase loader (≤ +14 %). **Not a config/tile task** — no boot until an L1 kernel win ≥ 3 %; a Triton tile/warp sweep will not do it | `notes/49` §7.1 (`182dde67dd`), `notes/33` §15 (`eced184dd7`), `notes/37` rev 5.20/5.21 (`e84c321c9d`, `477f201187`) |
 | 4 | **Dense two-plane repack — ADOPTED (round 3)** | **Measured `tp8final` → `tp8repack`:** prefill@4096 **2004.7 → 2090.7 t/s (+4.3 %, −84.1 ms)**; S2 2039.0 → 1957.9 ms (2092.0 t/s); P1 70 887 → 68 138 ms (+4.0 %, 1923.6 t/s); TTFT@512 462.0 → 447.9 ms; **c1 +0.09 ms / c8 +0.19 ms / agg −0.4 % = decode unchanged** (bit-exact weight permutation); **KV 589,491 → 539,812 (−8.4 %; 2.25× → 2.06× at 262k), model +0.64 GiB/rank**; gate GREEN | **No further work** — adopted at 05:09 (`VLLM_GFX906_Q8_REPACK_MMQ=1` in the canonical env). **Trade = −8.4 % KV headroom → 2.06× at 262k (still >2×) for +4.3 % prefill; flag reversible.** L1 kernel +34…+55 % on dense GEMMs, bitwise identical. **Corrects the old "no VRAM cost" claim (§19.2)** | `notes/13` (corrected), `notes/37` §7④, `notes/29` §Q, `tp8repack` row, `logs/tp8repack/` |
 | 5 | **MoE bandwidth recovery (two-phase loader)** | MoE w1/w2 525.5 ms at **45–48 %** of the 769 GB/s byte roof; ceiling **≤ +14 % prefill (~+350 ms)**; the wide-token-tile route is closed (§19.1 #1), so this is the only remaining MoE-prefill lever | PR #21698's two-phase `load_tiles_q8_0` (VRAM→reg→LDS) targets the loader the repacked path already uses, but the single-phase loader is still used by the canonical dense MMQ and the MoE prefill kernels: L1 probe of the two-phase pattern on w1/w2; one boot only if L1 ≥ 3 % | `notes/33` §5/§6, `notes/37` §7④ lever 4 |
-| 6 | **Prefill minor families** | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | fuse/narrow the HC elementwise chain (next contained target after the GEMM layout fix); not worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
+| 6 | **Prefill minor families** (not a parity lever) | HC elementwise **94 ms** (3.8 %; combine_norm 66.8 at ~480 GB/s = 62 % roof); GDN `out_proj` fp16 40.8 ms; router 46.3 ms; prefill AR 222 ms (structural, 99 × 21 MB) | all remaining prefill headroom is in the kernel-redesign row 3; these small families were not targeted and none is worth a dedicated boot alone | `notes/33` §9.2, `docs/gfx906-notes/42_hc_opt.md` §11.5 |
 | 7 | **Scheduler policy arms (not run)** | admission-cadence policy (C `lpt1024`, F `interval2` + interactions D/G) was not run: B was the gate and failed on the FLA host sync. Predictions stand in `notes/36` §3; E (graph coverage) is orthogonal to C/F. This is a *scheduler policy* lever on mixed bursts, **not** a hardware or single-stream lever | if a policy slot ever runs: baseline = final canonical config, headline = mixed-2 short p99/p90 + ladder, `chunk_step_ms` as unchanged control; needs the `fla/ops/index.py:29` host-sync hoist first if piecewise graphs are wanted | `notes/36` §6.5.4 |
 | 8 | **QSA native fused decode** | not a c8 fallback (retracted, §19.1 #11); a real native-fused arm is a separate phase: `QSA_FUSED_PREPARE=1` at TP8 (unproven; the `=0` workaround was a TP4 shape assert), guard `<=8`, capture-safety or eager-only, numeric gate | only after numeric/PPL validation at TP8; not a quick launch-count win | `notes/46` §0.7 |
 | 9 | **MTP as a serving mode** (c1/c2 only; measured on the coherent final config) | **c1 S1 74.93 t/s (+33.6 %) / S2 78.23 (+43.5 %) / c2 90.3 pure agg (+9.7 %)** vs non-MTP `tp8final` (56.07 / 54.53 / 82.3); **c3–c8 lose −47…−58 %** (c3 45.5 = −58.3 % — 9-row verify = first past the 8-row multivec band; c8 79.5 = −47.3 %, step 221.3 ms = 4.18×); **p2 collapse VOID** (p2 .34–.47, p1 .65–.72, L 1.99–2.19 at every concurrency — the old p2 .10–.17 at batch ≥5 was the build#2 rows-5–8 bug); KV **−20.8 %** (466,957 vs 589,491; max conc 1.78×); `mtp-final` 04:33–04:50, same `.so ff25938d`/env as `tp8final` + `--speculative-config n2` + fused MTP GGUF, tree `995c084e1d`, zero PIECEWISE; gate RED on D only (late 69s; A/B/C/E/G GREEN; lead-waived; no scoreboard row) | if a c1/c2-dominated latency-sensitive workload ever justifies a separate pool: **admission-gate MTP to ≤2 concurrent** (no engine flag — needs policy), re-verify with l3 S1/S2 + per-position acceptance, and add an **MTP-aware gate D** (fail only on <3 / compare vs non-MTP reference). Not a throughput lever; not adopted; depth-1 not justified (c8 would still verify 16 rows) | `notes/41` §5.4/§6/§7 (`1045bf319b`), `notes/29` §Q, §19.1 #10 |
