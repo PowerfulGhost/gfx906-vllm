@@ -174,22 +174,25 @@ match:
    The MTP arm must carry the same two-flag env, or the c1 delta is measured against a stale base.
    The on-binary control is the `kfusion-gdn` row; `probe-mv` (00:04) ran on the **old** `.so`
    `7d9d98fe…` with the one-flag env and is a **cross-check only**.
-2. **The resolved capture grid is `[1,2,3,4,5,6,8,12,24]`, not `[1,2,3,4,6,8,12,24]`.** The draft's
-   one-token graphs use the platform request grid `decode_cudagraph_capture_grid(8)` =
+2. **The resolved capture grid is `[1,2,3,4,5,6,8,9,12,15,18,24]`** (the first draft had
+   `[1,2,3,4,6,8,12,24]`; the E lever's request grid `[1,2,3,4,5,6,8]` superseded it — point 4).
+   The draft's one-token graphs use the platform request grid `decode_cudagraph_capture_grid(8)` =
    **`[1,2,3,4,5,6,8]`** ("every count up to 6, then step 2 from 8"), not powers of two, so the MTP
-   arm captures **7** draft decode graphs and **4** verify graphs (3/6/12/24 tokens). The
-   speculator's prefill manager captures the target's verify request grid `[1,2,4,8]` as
-   `Capturing prefill CUDA graphs (FULL): 4/4`. Expected bars are in §3.2.
+   arm captures **7** draft decode graphs and **7** verify graphs (3/6/9/12/15/18/24 tokens). The
+   speculator's prefill manager captures the target's verify request grid `[1,2,3,4,5,6,8]` as
+   `Capturing prefill CUDA graphs (FULL): 7/7`. Expected bars are in §3.2.
 3. **The boot is executed by sibling agent `mtp-boot`** (QM's ENGINE #5, label `mtp-retry`, port
    8100) with `scratch/mtp_retry_boot.sh` (v3, 01:55) + `scratch/mtp_retry_summary.py`; this note's
    §5–§7 are filled from that run's JSONs (`scratch/mtp_retry_assert.json`,
    `scratch/mtp_retry_score.json`, `results/quick_probe/mtp_retry_scoreboard.csv`, the l3 metrics,
    the server log) and independently cross-checked by `mtp-retry` with
    `scratch/mtp_retry_crosscheck.py` (raw-artifact recomputation). **Do not boot with
-   `quick_probe.py` in boot mode for this arm**: `boot_server()` always appends the legacy
+   `quick_probe.py` in boot mode for this arm**: at boot time `boot_server()` appended the legacy
    `-cc.cudagraph_capture_sizes=[1,2,4,8]`, which mixed with the split knob raises `ValueError`
-   (`vllm/config/vllm.py:3046-3062`). Manual `server_restart.sh` boot + `quick_probe --attach` is
-   the correct path (that is what the v3 script does).
+   (`vllm/config/vllm.py:3046-3062`); since the 02:05 tool update its default boot flags are the
+   split grid `[1,2,3,4,5,6,7,8]` + no speculator, so it still cannot boot the MTP arm as-is.
+   Manual `server_restart.sh` boot + `quick_probe --attach` is the tested path (that is what the
+   v3 script did).
 4. **The canonical config gained a 4th lever while this note was being written** (sched arm E,
    adopted 01:43): the **split decode request grid `[1,2,3,4,5,6,8]`** (7 graphs; it fixes the
    concurrency 5–7 cliff: churn b6 −17 %, b5 −20 %, b3 −9.7 %, while **c1, c8, prefill and
@@ -249,7 +252,7 @@ the narrower `[1,2,4,8]` of the first draft. It gives the q=3 verify batch graph
 |---|---|
 | `'mode': <CompilationMode.NONE: 0>` | compile-free, as shipped (a `VLLM_COMPILE` here means the harness/config regressed to arm A) |
 | `'cudagraph_mode': <CUDAGraphMode.FULL_DECODE_ONLY: (2, 0)>` | **the downgrade did not fire** — §2.1 says it cannot, this asserts it |
-| `'decode_cudagraph_capture_request_sizes': [1, 2, 4, 8]` (and the q=3 token grid) | the verify batch is inside the capture set |
+| `'decode_cudagraph_capture_request_sizes': [1, 2, 3, 4, 5, 6, 8]` (and the q=3 token grid) | the verify batch is inside the capture set |
 | `Capturing CUDA graphs (FULL)` | FULL pass ran (expect a main-model pass and the speculator's) |
 | `Capturing autoregressive speculator...` | MTP draft decode graphs captured |
 | `GPU KV cache size:` | pool cost of the lookahead slots |
@@ -288,7 +291,7 @@ the correction above; treat a mismatch as a *finding*, not a boot failure):
 1. **Canonical probe** (the delivered scoreboard unit):
    `MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --attach --port 8100 --label mtp-retry --server-log logs/ab/server-mtp-retry-8100.log --scoreboard results/quick_probe/mtp_retry_scoreboard.csv --note "MTP n2, shipped CG + q=3 decode grid"`
    (strict provenance is on: `quick_probe.parse_capture()` now recognises the split knobs and records
-   `split:dec[1,2,4,8]/…`, so the MTP arm's capture spelling is provenance-clean; a mixed
+   `split:dec[1,2,3,4,5,6,8]/pre?`, so the MTP arm's capture spelling is provenance-clean; a mixed
    legacy+split spelling is reported `INVALID` and must not occur. A separate scoreboard file keeps
    the canonical one clean — the canonical rows stay shipped-config-only.)
 2. **Directly comparable cells** (same tool as every baseline number in `notes/29`):
