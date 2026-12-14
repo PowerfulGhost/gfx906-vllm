@@ -5,7 +5,7 @@ Tree: `gfx906-vllm` @ `gfx906-opt`; frozen build `a154805d8d`, `_C.abi3.so`
 `b4fe2226cb37…` (unchanged by this lever — Python only). Numbers are measured
 on the 8× MI50 box unless marked emulated; provenance in §8.
 
-**Status: L1 measured (§5); e2e arm pending (§6).**
+**Status: COMPLETE — L1 (§5), e2e arm (§6), numerics; adopted on the evidence.**
 
 **Question.** `notes/37` §5.1 and `notes/35` attribute **3.78 / 3.77 / 3.97 ms**
 (c1/c4/c8) of the c1 decode step to 36 calls of
@@ -53,10 +53,20 @@ fix?
    `_thin_gemv_ladder` (the default 4-warp ladder runs the M=8 wide kernel at
    43.5 µs/call → 1.57 ms/step). Files: `gguf.py` + `envs.py` +
    `low_latency_gemm.py` (5 lines). A boot without the env var behaves as today.
-5. **Expected e2e: −3.45 ms at c1, −3.41 ms at c8** (out_proj 3.779→0.33 ms,
-   3.971→0.57 ms) → **c1 ~17.98, c8 ~52.17**; gate c1 ≤ 18.5, c8 ≤ 52.5.
-   L1 rocBLAS 36-chain is 0.94×/0.90× the trace's in-engine 3.78/3.97 ms, so
-   the c8 margin (~0.3 ms) is not huge; e2e result in §6.
+5. **e2e arm (1 boot, §6): c1 17.952 ms, c8 52.314 ms** vs `kfusion-gdn`
+   21.433 / 55.580 → **−3.48 ms (−16.2 %) at c1, −3.27 ms (−5.9 %) at c8**;
+   aggregate 143.94 → **152.92 t/s (+9.0)**; prefill 1664.6 (unchanged), TTFT
+   493.5; attach replicate 17.954 / 52.292. Gates c1 ≤ 18.5 / c8 ≤ 52.5 PASS
+   with 0.55 / 0.19 ms margin. L1 model was −3.45 c1 / −3.41 c8 → measured
+   **mask 1.01 @c1, 0.96 @c8**; the L1 c8 margin was partly eaten by the
+   out_proj weight already being partly L2-resident in a 36-call isolated
+   chain (L1 rocBLAS 3.573 vs trace 3.971).
+6. **Numerics (§6): prompt PPL 1.23188 and forced NLL 0.16044 are bit-identical
+   to reference (0.00 % rel)** — prefill/teacher-forced path unchanged; L1
+   device numerics on real weights: hc-vs-rocblas rel-L2 ≤ 1.6e-5, cos
+   1.00000000. The decoded c1 greedy canary is not gated vs the old-A
+   (pre-build#2) run: it diverges at token 49, while the only other
+   current-build canary (`hc-mmq`, HC-leak c1) diverges at 27 — see §6.3.
 
 ---
 
@@ -342,58 +352,151 @@ the isolated chain it lands in the 52.4–52.6 band.
 
 ## 6. e2e A/B — `bench/quick_probe.py`
 
-_(filled after the engine boot; see §8)_
+**Row (boot 02:31:22 → 02:34:41, GPU 0–7, warm cache 206 GB, 1 boot):**
+two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, flags canonical
+`-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`, label
+`gdn-outproj`, port 8100. `env_sha=935ef39f`; `sha=08cccc14e9` (docs; engine
+`6cf14c8377`); `.so` `b4fe2226cb37`; `dirty=0`; `bin_stale=0`,
+`csrc_dirty_since_build=0` (build anchor `a154805d8d`, csrc diff empty);
+KV 588,160; `allreduce=[]`; `boot_s=182.4`; `env_delta` carries the new flag.
 
-Design: one arm boot, `two-flag base + VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`
-(`--label gdn-outproj --extra-env "VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1"`), against
-the `kfusion-gdn` control (same `.so` `b4fe2226cb37`, same base env, clean
-tree: c1 21.433 / c8 55.580 / agg 143.94 / prefill 1666.5); a second clean
-control boot only if the arm lands borderline (c1 18.4–18.7 or c8 52.4–52.6)
-or c1/c8 move in opposite directions. Arm numerics: `scratch/sh_numerics.py
---tag gdn-outproj --ref-tag A` + `--compare A gdn-outproj` (prompt PPL
-1.23188 and forced-NLL 0.16044 are shard-A's reference; gates ≤2 %; greedy
-c1/c8 canary). `--check` is a no-op check pinned to the reference row, so it
-is expected to *fail* on the arm (c1/c8 fall below its windows); it applies
-to the control, not the arm.
+| quantity | `kfusion-gdn` control | **arm** | Δ |
+|---|---:|---:|---:|
+| step_c1_ms | 21.433 | **17.952** (attach 17.954) | **−3.48 (−16.2 %)** |
+| step_c8_ms | 55.580 | **52.314** (attach 52.292) | **−3.27 (−5.9 %)** |
+| agg_c8_tok_s | 143.94 | **152.92** (attach 152.99) | +8.98 (+6.2 %) |
+| prefill_4096_tok_s | 1666.5 | 1664.6 (attach 1669.2) | unchanged |
+| ttft_512_ms | 492.6 | 493.5 (attach 499.2) | unchanged |
+
+Control = `kfusion-gdn` boot row (same `.so`, same two-flag base, clean tree,
+legacy `[1,2,4,8]` grid; c1/c8-reachable graphs identical to `[1..8]`) and its
+`pdprof` attach replicate 21.441 / 55.676. No second clean control boot: the
+pre-registered rule (boot only if c1 18.4–18.7 or c8 52.4–52.6) did not fire
+(c1 17.95, c8 52.31). `--check` is a no-op check pinned to the reference
+windows, so it is expected to *fail* on the arm (the arm is below its c1
+window); it applies to the control.
+
+**Provenance confirmation from the boot:** the engine's linear-method summary
+(`logs/ab/server-gdn-outproj-8100.log`) lists 36 `linear_attn.out_proj` on
+`GGUFLinearMethod`; the 36 traced `Cijk…MT64x64x16_SN` calls (3.779 ms @c1,
+3.971 ms @c8) are replaced in the graph by `_hc_gemv_kernel`; and the
+`expectation` that the arm's c1 is 21.433 − 3.48 = 17.95 (not 19.8) also rules
+out any residual +1.77 ms diagnostic (that residual was `hc-mmq`'s HC-layout
+leak into decode, fixed by hc-opt's M-gate `e0098e0562`; it is not present on
+the two-flag base).
+
+**L1 → e2e mask:** L1 36-call chain predicted −3.45 @c1 and −3.40 @c8; measured
+−3.48 @c1 and −3.27 @c8 → mask **1.01 @c1, 0.96 @c8**. The c8 shortfall is
+the L1 chain's own rocBLAS baseline being 0.90× the trace (3.573 vs 3.971 ms):
+in-engine out_proj is more expensive than in the isolated chain (real weights
++ cache state with 1,996 interleaved kernels), so the absolute saving is
+bounded by the trace, not by L1's 3.573. c1 matches the model exactly.
+
+### 6.3 Numerics
+
+`scratch/sh_numerics.py --base-url :8100 --tag gdn-outproj --ref-tag A`
+(02:34:56–02:35:11) → `logs/44_shard/gdn-outproj.json`,
+`logs/44_shard/compare.json`; copies in `results/2026-12-15/gdn_outproj/`.
+
+| check | value | verdict |
+|---|---|---|
+| teacher-forced prompt PPL (short_512) | **1.2318803027669676** = A, rel 0.00 % | **PASS, bit-identical** |
+| forced NLL on A's canary (nats/tok) | **0.16043566408468535** = A, rel 0.00 % | **PASS, bit-identical** |
+| c1 greedy canary vs A | first div 49, match 39.8 % (128 tok) | not a valid gate vs A (below) |
+| c8 intra-stream identical | False | diagnostic only (control A also False) |
+| errors/timeouts | none | PASS |
+
+The two real gates (notes/44 §2 gates 1 and 3) are **bit-identical**: the
+prefill/teacher-forced path is unchanged, as designed (the fix only takes
+rows ≤ 8; prefill stays on rocBLAS; the one 36-call rocBLAS prefill GEMM per
+step is untouched, `prefill_4096` 1664.6 vs 1666.5 t/s). The script prints
+`NUMERICS GATE: FAIL` only on the canary and c8 diagnostic rows:
+
+* **Old-A is the wrong canary reference for any current-build row.** A
+  (`logs/44_shard/A.json`, 00:07) ran on `.so` `7d9d98fe` with the
+  pre-GDN-grouped env; the old control canary is stable (shipped/arm3/A are
+  100 % identical), but both current-build rows already move: `hc-mmq`
+  (build#2 + combined flags, c1 23.19 with the HC-layout leak) first diverges
+  at 27, the arm at 49. Token-4 logprobs: old −0.298, `hc-mmq` −0.218, arm
+  −0.650 → decode logprobs shift across build#2 / GDN-grouped / E-grid /
+  HC-path changes, which is exactly why notes/44 replaced the bit-identity
+  gate with the layout-insensitive forced NLL.
+* **No clean-base canary exists**: the iso base boot was skipped once the
+  c1 discriminator came out clean (17.95, not 19.8), and `hc-mmq`'s canary is
+  contaminated by the HC-leak decode path. So a decoded-token gate for this
+  lever is **not measured**; what is measured for the decode change is the
+  L1 device numerics on real `ssm_out` weights (§5: hc-vs-rocblas rel-L2
+  7.4e-6…1.6e-5, cos 1.00000000, max abs ≤ 4.9e-4 ≈ 1 fp16 ulp; both vs fp64
+  gold 2.07–2.11e-4) and bit-identical prompt PPL / forced NLL.
+* For the final matrix the same-config reference is its own base row
+  (prompt_ppl ~1.2319, batch1 decode PPL ~1.1679, batch8 ~1.12–1.15,
+  first-divergence 4–51): quote arm numerics as "prompt PPL + forced NLL
+  bit-identical; decode-canary drift consistent with the current-build base,
+  not separable without an arm-OFF canary; L1 bounds the out_proj output
+  change at ≤ 1 fp16 ulp".
+
+### 6.4 Teardown
+
+Server stopped + lease `gdn-outproj-boot` released 02:38:15: 0 containers,
+0 live leases, rocm-smi 0 % on all 8 GPUs. No files outside the 3 engine
+files + note 47 changed; tree clean.
 
 ---
 
 ## 7. Recommendation
 
-**Adopt `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` if the e2e arm lands inside the
-pre-registered gate (c1 ≤ 18.5 ms, c8 ≤ 52.5 ms vs base 21.433 / 55.580 ms) with
-PPL/NLL within noise.** L1 (§5) supports it: the chosen path is 11× faster than
-the shipped rocBLAS GEMM at M=1 and 6.3× at M=8, and is numerically
-indistinguishable from it (cos 1.00000000, rel-L2 ≤ 1.6e-5). Candidate (a) is
-rejected on both counts (slower at c8, 26× worse output error).
+**ADOPT `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` (arm row 17.952 / 52.314 ms,
+−3.48 / −3.27 ms, −16.2 % / −5.9 %, agg +9.0 t/s, prefill/TTFT unchanged;
+both gates passed).** It is the largest single-stream decode lever measured
+tonight after the adopted base; L1 (§5) explains it (the chosen path is 11×
+faster than the shipped rocBLAS GEMM at M=1 and 6.3× at M=8) and the e2e row
+matches the model to within the 0.94×/0.90× in-engine/L1 rocBLAS factor.
+Numerics: hc-vs-rocblas cos 1.00000000, rel-L2 ≤ 1.6e-5; prompt PPL and
+forced NLL bit-identical to reference (0.00 %); decode-canary drift is not
+separable from the current-build base without an arm-OFF canary and should be
+read against the final matrix's own base row (§6.3). Candidate (a) is rejected
+on both counts (slower at c8, 26× worse output error).
 
 The lever is **not** a quantisation trade: the out_proj weight is unchanged
 (the checkpoint already stores it as Q8_0; the adapter dequantises it to fp16
 and the TP8 shard holds that exact fp16 copy), the only arithmetic change is
 fp32-accumulated reduction order in the row GEMV, and prefill (rows > 8) stays
-on the existing rocBLAS path. Once adopted, the default can be flipped to ON
-(`envs.py` default `"1"`) or the flag added to the canonical base env.
+on the existing rocBLAS path. To make it permanent: add
+`VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1` to the canonical env block (as with
+`GDN_GROUPED_MMVQ`), or flip the default in `envs.py` to `"1"`. Keep the
+default-OFF flag for rollback until the final matrix confirms the combined
+config.
 
-_(e2e numbers and final verdict filled after the arm boot, §6)_
+**Residual signal for the ledger:** the arm's e2e saving is real at both
+c1 and c8; the c8 saving (−3.27 ms) is 0.14 ms below the L1 model (−3.40)
+because the isolated 36-chain under-prices the in-engine out_proj by 0.90×.
+Any future "36-chain L1 → e2e" extrapolation should carry the 0.94×/0.90×
+mask factor measured here.
 
 ---
 
 ## 8. Provenance and artifacts
 
-* Engine commit: `6cf14c8377bc3ddae694576b4650a23e22d96ca8` on `gfx906-opt` (3 files; note 47 in the docs commit after it); `_C.abi3.so`
-  `b4fe2226cb37…` unchanged (Python-only); `git diff a154805d8d..HEAD -- csrc`
-  empty; engine tree clean (`dirty=0`); `_C.abi3.so` hash unchanged
-  (`b4fe2226cb37…`, built from `a154805d8d`); `bin_stale=0,
-  csrc_dirty_since_build=0` under the refined csrc-only rule (build anchor
-  `a154805d8d`; the old `.so`-mtime rule would have said 1 for a Python-only
-  commit).
+* **Commits on `gfx906-opt`:** engine `6cf14c8377bc3ddae694576b4650a23e22d96ca8`
+  (3 files: `gguf.py`, `envs.py`, `low_latency_gemm.py`); note-47 draft
+  `a303164a7b`; this e2e fill = the docs commit after `a303164a7b` (parent =
+  current HEAD at fill time, qsa-indexer's `78ebd34cc4` / notes ahead;
+  docs-only, no `vllm/` files).
+* **Boot provenance:** HEAD at boot `08cccc14e9c08efd7c07cf7257de1ae6061d9430`
+  (docs; engine `6cf14c8377`), `env_sha=935ef39f`, `_C.abi3.so`
+  `b4fe2226cb37…` (built from `a154805d8d`, mtime 00:27:57), `git diff
+  a154805d8d..HEAD -- csrc` empty, `dirty=0`, `bin_stale=0`,
+  `csrc_dirty_since_build=0` (csrc-only rule, build anchor `a154805d8d`; the
+  old `.so`-mtime rule would have said 1 for a Python-only commit);
+  KV 588,160; capture `[1,2,3,4,5,6,7,8]`; `allreduce=[]`.
 * L0: `scratch/gdn_outproj/l0_cpu.py` → `results/2026-12-15/gdn_outproj/l0.json`
 * CPU gate test: `scratch/gdn_outproj/test_gate_cpu.py` → `results/2026-12-15/gdn_outproj/gate_cpu_test.log` (36/36)
 * L1: `bench/gdn_outproj_l1.py` (run via `scratch/gdn_outproj/run_probe.sh <gpu>`)
   → `results/2026-12-15/gdn_outproj/l1_*.json`, `logs/gdn_outproj_l1_*.log`
-* Patch: `scratch/gdn_outproj/tp8_gemv_full.patch` (final applied form)
-* e2e: `results/quick_probe/<utc>.json`, `results/scoreboard.csv` row
-  `gdn-outproj`, `logs/ab/server-gdn-outproj-8100.log`; numerics
-  `logs/44_shard/gdn-outproj.json`, `logs/44_shard/compare.json`.
-
-_(hashes/timestamps filled at commit and boot)_
+* Patch: `scratch/gdn_outproj/tp8_gemv_full.patch`; e2e driver
+  `scratch/gdn_outproj/e2e.sh` → `logs/gdn_outproj_e2e_20261215T023122Z.log`
+* e2e: `results/quick_probe/<utc>.json`, `results/scoreboard.csv` rows
+  `gdn-outproj` (boot 02:34:41, attach 02:34:56),
+  `logs/ab/server-gdn-outproj-8100.log` (+ `.meta.txt` / `.provenance.txt`);
+  numerics `logs/44_shard/gdn-outproj.json` + `compare.json`
+  (`results/2026-12-15/gdn_outproj/numerics_*.json`).
