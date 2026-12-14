@@ -356,3 +356,54 @@ One window, serialised against the GPU queue, for:
 
 No GPU was touched in this phase; all numbers above are recomputed from the ledger's byte counts
 and the existing L1 measurements.
+
+---
+
+## 8. Implementation status (updated when the build window lands)
+
+### 8.1 Code (committed default-OFF)
+
+Commit **`d45376ad02`** on `gfx906-opt` (tree `gfx906-vllm`), 3 files, no behaviour change without
+the knob:
+
+| file | change |
+|---|---|
+| `csrc/quantization/gguf/mmvq.cuh` | `+94`: `mul_mat_vec_q8_0_q8_1_wide<ROWS,NVEC>` + launcher (the §3.1 geometry) |
+| `csrc/quantization/gguf/gguf_kernel.cu` | `+25/-1`: `q8_0_multivec_wide()` env reader; one dispatch arm inside `case 8: {}` before the existing multivec arm; `vecs 1..4` untouched |
+| this note | design + expected-performance table |
+
+Knob: `VLLM_GFX906_Q8_MULTIVEC_WIDE` — **unset/0 = shipped behaviour**, `1` = 4 rows/wave,
+`2` = 2 rows/wave (register-pressure A/B). The `C_MULTIVEC8` knob (`VLLM_GFX906_Q8_MULTIVEC`)
+stays as the fallback arm for the A/B.
+
+Compile gate (G2): `clang++ -x hip -fsyntax-only` with the exact flags from the tree's
+`build/temp.linux-x86_64-cpython-312/compile_commands.json`, run on the hipified
+`gguf_kernel.hip` (contains this TU's dispatch and `mmvq_hip.cuh`'s new kernel) → **exit 0**.
+The L1 harness (`kernels/gfx906_q8/bench`, which includes the live `mmvq.cuh`) also builds.
+
+### 8.2 L1 arm (go/no-go, ≥400 GB/s)
+
+The stand-alone harness has a **`C_WIDE8`** arm (`cand_q8.cuh` `cand::wide_q8_0<4,8>` — a port of
+the committed kernel that emits fp32 for the scalar-reference check) and **`C_WIDE8R2`**
+(`<2,8>`). One shape class per run:
+
+```bash
+DEV=2 OUTDIR=results/kernel/wide8 \
+  ./kernels/gfx906_q8/bench/run_l1.sh --dense \
+  --shapes lm_head,attn_qkv,attn_gate,ssm_out,shexp_up,shexp_down --m 8
+# arms per shape: T_MMVQ | T_RT4/T_RT2 | F_GEMV | C_MULTIVEC8/R2 | C_WIDE8/R2
+```
+
+Reference for the numerical gate is the harness's scalar `ref_gemv_q8_0` (same as every other Q8
+arm; the L1 family bound is `maxrel ≤ 2e-3`, multivec measured 2.3e-4), and the **T_MMVQ** arm at
+M=8 for the byte/time A/B. L1 is _not_ run with any hc-opt env flag; hc-opt's code is not in this
+harness.
+
+### 8.3 e2e (only if L1 ≥ 400 GB/s)
+
+`build_ext` of the combined tree (quartermaster's single build) → one engine boot → two
+`bench/quick_probe.py --attach` rows on the same live server (shipped env, then
+`VLLM_GFX906_Q8_MULTIVEC_WIDE=1`; the probe's `env_sha`/`env_delta` columns label the arms), with
+hc-opt's env flags forced OFF (`VLLM_QWEN4EXP_HC_Q8=0`, `VLLM_QWEN4EXP_HC_MIX_ROWS8=0`,
+`VLLM_QWEN4EXP_HC_FINAL_NATIVE=0`) so the two changes stay independent. Success = the cut rule in
+§6.5.
