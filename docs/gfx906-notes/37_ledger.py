@@ -74,7 +74,18 @@ print("REV 5.15/5.16: coherent tp8prof trace (128-prompt): c1 17.99 = 5.93 AR + 
 print("  c8 50.47 = 11.22 + 9.22 + 3.78 + 26.24; final AR line 5.93 / 7.23 / 11.22 (c4 unchanged);")
 print("  AR 31.1 % / 21.6 % of busy (33/22 % of step) -> largest family at c1, 2nd at c8; matrix")
 print("  headline stays 17.867 / 52.195; ceilings re-based on AR 11.22: 433 / 391 / ~355-363;")
-print("  note 49 final 5914530fad; fixed-control prefill additive -390..-398 vs -412.0 (no masking).\n")
+print("  note 49 final 5914530fad; fixed-control prefill additive -390..-398 vs -412.0 (no masking).")
+print("ROUND 3 (rev 5.19): dense two-plane repack ADOPTED -- tp8repack = FINAL_ENV + Q8_REPACK_MMQ=1")
+print("  (gate GREEN; env_sha fc6b76ea; tree 84dc14db80; witness two-plane repacked layout + 64x128 dp4a tile):")
+print("  prefill_4096 2090.69 t/s / 1959.16 ms (attach); S2 4096/256 1957.0/1958.8 ms (2093 t/s); TTFT@512 447.91")
+print("  c1 17.956 / c8 52.382 / agg 152.7 vs tp8final 17.867 / 52.195 / 153.27 = +0.09/+0.19 ms (noise)")
+print("  vs tp8final: prefill +4.3 % / -84.1 ms (attach), S2 -81 ms, TTFT@512 -14.1 ms; decode unchanged")
+print("  vs iso-revert: c1 -3.53 / c8 -4.26 ms, prefill +25.3 % / -496 ms; parity 2093/2190 = 0.955x (was 0.92x)")
+print("  gap to 1902 ms yardstick: ~55 ms (S2 1957) / ~57 ms (attach 1959.2); old 2453-(147+148+190+88) superseded")
+print("  remaining: QSA multi-row OPEN (-65..-105 ms on 143 ms; parity crossed if lands); FLA chunk_o/kkt/solve_tril")
+print("  ~27 ms; GDN chunked re-stated ~86 ms current -> realistic ceiling ~-60 ms (old -190 on 213 ms base incl.")
+print("  149 ms chunk_h now fixed); MoE <=+14 %. c8 side unchanged (52.195/52.382, AR 11.22, kernel 26.24,")
+print("  ceilings 433/391/~355-363); B open; P1 pending.\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -179,7 +190,7 @@ for pen in (3.6, 4.1):
           % (pen, ms(b8_ideal)+pen+11.51, 8/(ms(b8_ideal)+pen+11.51)*1e3))
 print("  full weight sharing (not physical):        8/%.2f ms = %.0f tok/s" % (ms(b8_ub), 8/ms(b8_ub)*1e3))
 
-print("\nmeasured vs roofline (final bundle tp8final attach; final-trace AR/nodes; c4 = reval2):")
+print("\nmeasured vs roofline (decode basis tp8final attach; repack decode +0.09/+0.19 = noise; final-trace AR/nodes):")
 for lab, s_ in (('c1', 1), ('c4', 4), ('c8', 8)):
     m, b = MEAS[lab], BYTES[lab]
     resid = m - FT['ar'][s_] - ms(b)
