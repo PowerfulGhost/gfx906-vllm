@@ -11,14 +11,17 @@ Status: **complete and adopted.** L1 decision tables measured; implementation (G
 grouped + `row>=128` multivec guard) built into `_C.abi3.so` `b4fe2226cb37…` (engine `a154805d8d`),
 correctness-gated PASS 9/9, e2e A/B measured, and **adopted by lead into the shipped config**
 (`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`; reference row `kfusion-gdn` 21.433 / 55.580 ms / 143.94 t/s).
-**STATUS UPDATE 03:12 (build#3, fixed base).** A batch-8 decode corruption was found on build#2 and
-traced to a csrc dispatch arm from this note (shared grouped/sharded MMVQ dispatch, matrix-major output
-into vec-major callers, rows 5–8, env-independent). The Python split fix alone did not cure it;
-`d8c175c0f0` reverts the csrc arm (+the `row>=128` guard), rebuilt `_C.abi3.so` `ff25938d2c7d…`
-(`scratch/build_manifest_d8c175c0f0.txt`, `logs/kfusion_rebuild_d8c175c0f0.log`). **c8 grouped path and
-the build#2 c8 timing rows are VOID; c1 (21.43, grouped at M=1) is retained; c8 must be re-measured on
-the fixed base.** See §7 (timing, as timing only) and §8 (root cause + fix + gate). The QSA candidate
-stays retracted (§0 item 7). Artifacts:
+**STATUS — FINAL (04:30, build#3 `ff25938d2c7d…`, engine `d8c175c0f0` + Python `95bee55420`).** The
+build#2 batch-8 corruption was traced to this note's csrc dispatch arm (shared grouped/sharded MMVQ
+dispatch, matrix-major output into vec-major callers, rows 5–8, env-independent; §8); the Python split
+fix alone did not cure it, so **`d8c175c0f0` reverts the csrc arm and the `row>=128` guard**, rebuilt
+`_C.abi3.so` `ff25938d2c7d2b38…` (`scratch/build_manifest_d8c175c0f0.txt`,
+`logs/kfusion_rebuild_d8c175c0f0.log`). Fixed-base outcome (§9): **c1 win retained — 21.97 → 21.48 ms
+(−0.49) on the two-flag control `iso-revert`; c8 grouped/guard gains withdrawn (c8 56.74–56.87 →
+56.64–56.66 ≈ 0)**. FINAL bundle `tp8final` (fixed base + 11-flag FINAL_ENV): **c1 17.867 / c8 52.195 /
+agg 153.27 / prefill 2004.7 / TTFT 462.0, batch-8 numerics gate GREEN** — ④ contributes the c1
+−0.49 ms only; the other c8 gains are HC/out_proj/small-M/MoE/AR levers. The build#2 c8 rows in §7 are
+**VOID**; the QSA candidate stays retracted (§0 item 7). Artifacts:
 `results/kernel/kfusion-occ/occ.log` (waves/occupancy/plans), `results/kernel/kfusion-2345/l1_m1.{csv,log}`
 (M=1 shipped-kernel map).
 
@@ -62,9 +65,15 @@ stays retracted (§0 item 7). Artifacts:
    ≈ −0.55 ms on the 21.99 ms c1 step (≈ 5 % of the 11.85 ms c1 residual) and ≈ −1.2 ms at c8;
    **HC ② (5–6 ms) + AR ③ (6.5 ms) remain the larger terms** — this note must not be read as
    "④ closes the c1 gap". It does **not** deliver `step_c1 22.0→20` or `step_c8 57→<52` alone.
-   **Built + adopted:** GDN in-proj 4→1 grouped + `row >= 128` guard landed in the combined build
-   (`f81b1bc04b`, `_C.abi3.so` `b4fe2226cb37…`), correctness gate PASS 9/9, cut rule c8 ≤ −0.4 ms
-   PASS; lead adopted `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` into shipped config; MoE 144→96 dropped.
+   **Final outcome (04:30, §8–§9):** the **c1 win is retained** — on the fixed base two-flag control
+   `iso-revert` c1 = **21.484 ms** vs build#1 21.972–22.020 (**−0.49 ms**, matches L1 −0.51; grouped
+   GDN in-proj at M=1 via the pre-existing generic grouped kernel). The **c8 grouped gain and the
+   `row>=128` guard are withdrawn**: the csrc arm that carried them corrupted batch-8 decode
+   (env-independent; §8) and was reverted in `d8c175c0f0`; fixed-base c8 = 56.64–56.66 ≈ build#1
+   (56.74–56.87). FINAL bundle `tp8final` (fixed base, 11-flag FINAL_ENV): **17.867 / 52.195 /
+   153.27 t/s / prefill 2004.7 / TTFT 462.0**, batch-8 gate GREEN; ④'s share of the final bundle is
+   **c1 −0.49 ms, c8 0** (the remaining −4 ms c8 is HC/out_proj/small-M/MoE/AR). MoE 144→96 dropped;
+   the QSA candidate stays retracted (§0 item 7).
 7. **The QSA c8 "fused-path fallback" candidate is RETRACTED as framed** (correction from
    `profile-decode`, 00:15; verified against the tree). The native `run_qsa_decode` path is **not
    taken in the shipped config at any batch size**: (i) `qsa.py:769-770` requires
@@ -320,6 +329,12 @@ as a separate 2-line fallback for any other small-N layer at M=5..8.
 
 ## 7. e2e result (measured), validation, and adoption
 
+> **VOID NOTICE (04:30).** The **build#2 c8 rows in this section are VOID**: that binary's batch-8
+> decode was corrupt (§8), which also means the c8 timings in the B/A comparison are not usable.
+> The **c1 rows remain valid** (batch-1/prompt numerics clean in every boot) and are confirmed on the
+> fixed base in §9 (`iso-revert` 21.484 / 56.642; `tp8final` 17.867 / 52.195). Read §8–§9 for the
+> corrected outcome and ④'s final attribution.
+
 **Built and measured.** Build `b4fe2226cb37…` (`_C.abi3.so`, mtime 00:27:57, manifest
 `scratch/build_manifest_a154805d8d.txt`), engine sources `a154805d8d`; HEAD at the GDN boot
 `41b5b24f87` = `a154805d8d` + 3 docs-only commits (`git diff a154805d8d..41b5b24f87 -- csrc/ vllm/`
@@ -435,11 +450,14 @@ sufficient**: the iso-fix boot (fix active, GDN grouped off at rows>4) stayed co
   build = `d8c175c0f0` (shared HEAD `dc2ee21166` = docs-only ahead); `git diff a154805d8d..HEAD --
   csrc` = this revert only.
 
-**Result after the fixed base.** Every grouped/sharded caller is back to build#1 behaviour, so the
-batch-8 corruption path is gone. Retained win: **c1 ≈21.4 ms** (grouped GDN in-proj at M=1, which uses
-the pre-existing generic grouped kernel). Not retained: the guarded/grouped **c8** gains (both my csrc
-hunks reverted); c8 on the fixed base should read build#1 level (≈56.7–56.9 ms) and must be
-re-measured; the `quick_probe --check` c8 band must be re-based for the fixed base.
+**Result after the fixed base (measured, §9).** Every grouped/sharded caller is back to build#1
+behaviour and the batch-8 corruption is gone: `iso-revert` gate **GREEN** (`logs/reval2/
+numerics_gate-iso-revert.json`, b8 PPL 1.109–1.268, b1 1.168, first divergence 4–49, all coherent) and
+`tp8final` gate **GREEN** (`logs/tp8final/numerics_gate-final.json` 03:31:27, b8 PPL 1.072–1.251, b1
+1.1195, first divergence 4–61, all coherent). Retained win: **c1 21.484 ms** on the fixed-base
+two-flag control vs 21.972–22.020 on build#1 (**−0.49 ms**); NOT retained: the guarded/grouped c8
+gains (c8 56.64–56.66 vs build#1 56.74–56.87 ≈ 0). The `tp8final` bundle's c8 52.195 comes from the
+other levers, not from ④.
 
 **Mandatory gate from now on (added to the plan).** Any kernel/fusion that changes a shared dispatch
 helper must, in the same boot: (1) hit **every Python-visible caller** of that helper in a numerics
@@ -453,3 +471,45 @@ next PROBE gap.
 grouped claim is withdrawn (VOID) pending the fixed-base numerics + re-measure. The c1 grouped win
 (M=1, generic kernel) stands. Credit: `profile-decode`/`reval2` isolated the symptom, `gdn-outproj`/QM
 ran the bisect boots, `lead` halted the report; root cause + fix authored by `kernel-fusion`.
+
+---
+
+## 9. Fixed-base measurements (final) and ④'s final attribution
+
+Fixed binary: `_C.abi3.so` `ff25938d2c7d2b38…` (engine `d8c175c0f0` + Python `95bee55420`; manifest
+`scratch/build_manifest_d8c175c0f0.txt`, log `logs/kfusion_rebuild_d8c175c0f0.log`). All rows below are
+on that binary; FINAL bundle = 11-flag FINAL_ENV + split grid `[1..8]` (notes 29 §Q / 38).
+
+| row | env | step_c1 ms | step_c8 ms | agg t/s | prefill 4k | TTFT@512 | batch-8 gate |
+|---|---|---:|---:|---:|---:|---:|---|
+| build#1 old binary (shipped) | old env | 21.972–22.020 | 56.736–56.866 | 140.7–141.0 | 1663–1671 | 492.5–495.6 | n/a (pre-gate; coherent) |
+| build#2 two-flag adopted (`kfusion-gdn`, `pdprof`) | old + MULTIVEC + GDN | 21.433 / 21.441 | **VOID** (55.580 / 55.676 corrupt) | — | — | — | **corrupt** (b8 PPL 1.7–92; retro-RED) |
+| **fixed base, two-flag control (`iso-revert`)** | old + MULTIVEC + GDN (grouped c8 off, guard gone) | **21.478** boot / **21.484** attach | **56.660** / **56.642** | **141.2** | 1665.0 / 1668.3 | — | **GREEN** 03:18 (`logs/reval2/numerics_gate-iso-revert.json`; b8 PPL 1.109–1.268, b1 1.168, first div 4–49) |
+| **FINAL bundle (`tp8final`)** | 11-flag FINAL_ENV + split grid `[1..8]` | **17.867** | **52.195** | **153.27** | **2004.7** | **462.0** | **GREEN** 03:31:27 (`logs/tp8final/numerics_gate-final.json`; b8 PPL 1.072–1.251, b1 1.1195, first div 4–61, all coherent) |
+| coherent trace re-take (`tp8prof`, note 35 §11) | FINAL; profiler | 17.99 / 19.05 | 50.47 / 51.83 | — | — | — | same binary; c8 50.47 = AR 11.22 + HBM 9.22 + nodes 3.78 + kernel 26.24, 3003 kernels/step |
+
+**④'s final attribution.**
+* **c1:** build#1 21.972–22.020 → `iso-revert` 21.484 = **−0.49 ms** (L1 predicted −0.51). That is the
+  grouped GDN in-proj 4→1 launch at M=1 (pre-existing generic grouped kernel, row-major, plain split;
+  bit-identical to the separate launches). c1 keeps it in both the two-flag control and the FINAL
+  bundle. `row>=128` guard has zero c1 effect by construction.
+* **c8:** build#1 56.736–56.866 → `iso-revert` 56.642–56.660 = **≈0**. The grouped-multivec c8 path and
+  the `row>=128` guard were reverted with `d8c175c0f0`; their build#2 timings (55.580 / 55.676, −1.06…
+  −1.29 vs build#1) are **VOID** because that binary's batch-8 decode was corrupt. The FINAL bundle's
+  c8 52.195 (vs 56.64 two-flag control, −4.45) and c1 17.867 (vs 21.48, −3.62) come from the other
+  adopted levers (hc/out_proj/small-M/MoE/AR; notes 35, 99), not from ④.
+* **FINAL vs build#1:** c1 −4.11…−4.15 ms (−18.7 %), c8 −4.54…−4.67 ms (−8.0…−8.2 %), prefill
+  +20.2 % (1668 → 2004.7), TTFT −6.2…−6.8 % (492.5–495.6 → 462.0); of the c1 delta ④ contributes
+  −0.49 ms (~12 %), and 0 of the c8 delta. (FINAL vs the fixed two-flag control: c1 −16.8 %, c8
+  −7.9 %, the numbers quoted in notes 37/99.)
+* **If the rows>4 grouped path is ever revived:** the kernel must write the shared vec-major
+  `dst[v * dst_stride + row]` contract, the arm must be scoped to a dedicated entry point (not the
+  shared grouped/sharded dispatch), and the batch-8 numerics gate (§8) must run in the same boot as
+  the timing row. `scratch/kfusion/check_fixed_base.py` (1-GPU, prepared) covers the grouped and
+  sharded callers directly; the automatic `--gate auto` on `tp8final` already cleared the end-to-end
+  batch-8 gate for the shipped config.
+* **Status of ④:** closed. Shipped contribution = **c1 −0.49 ms** (grouped GDN in-proj at M=1);
+  c8 contribution = 0; the c8 half of the original −0.5/−1.9 ms plan is withdrawn and documented as
+  VOID. Credit: `profile-decode`/`reval2` isolated the corruption, `gdn-outproj`/QM ran the bisect
+  boots and rebuild coordination, `lead` halted/re-issued the report; root cause, fix and note 46
+  authored by `kernel-fusion`.
