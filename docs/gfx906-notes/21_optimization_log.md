@@ -268,3 +268,28 @@ Two findings:
 The MTP negative is a real result: on this stack speculative decoding costs more than it gains because it
 conflicts with decode graphs. Worth recording so nobody retries it without disabling cudagraph for the
 verify step first.
+
+### 13:20 — the "batch-8 cliff" is a **>4-row model-path switch**, not the graph
+Fine-grained curve (S1 512-in/256-out, shipped config, KV 584,612):
+
+| streams | 1 | 2 | 3 | 4 | **5** | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| pure step ms | 22.0 | 27.8 | 33.9 | 34.4 | **128.8** | 128.6 | 127.9 | 128.2 |
+| aggregate t/s | 45.6 | 71.9 | 88.5 | **116.3** | 38.8 | 46.7 | 54.8 | 62.4 |
+
+**Controls:** with `cudagraph_capture_sizes=[1,2,4]` the 5+ rows run eager and the cliff is unchanged
+(c5 = 120.1 ms, c8 = 134.6 ms vs graph c4 = 34.4 ms) ⇒ **not a graph artefact**. Steady 8-way decode is
+device-bound (GPUs 99-100 % @1725 MHz, host flat 24.8-25.4/32 cores at batch 1/2/4/5 alike).
+
+**Two >4-row thresholds found and priced:**
+1. **FIXED — `qwen4exp_hc_mix` is templated for 1..4 token rows**; above that every one of the ~97
+   two-stage HC mixes per step fell into a 5-kernel Triton chain. Every kernel is token-parallel, so
+   4-row chunking + concatenation gives **8-stream step 128.4 → 110.0 ms, aggregate 62.4 → 72.7 t/s
+   (+16.6 %)**, bit-exact vs the per-row path, no change at ≤4 streams. Landed `7931337d1d` and made
+   **default-on** (`2e7b28514f`, `VLLM_QWEN4EXP_HC_MIX_MAX_ROWS=4` restores the old cut-off).
+2. MoE MMVQ→MMQ crossover at `num_tokens >= 5` (`VLLM_GGUF_MOE_MMQ_MIN_TOKENS`): only 3.4 ms.
+   Ship the env; not the cliff.
+
+**~73 ms remains open** at 5+ streams, device-bound and fixed-per-step (eager 5→8 rows costs only
++4.8 ms/row, while *crossing* the 4-row line costs 86-94 ms). `batch8` is enumerating the remaining
+row-count-keyed switches in the AMD path.
