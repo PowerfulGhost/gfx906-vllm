@@ -27,7 +27,12 @@ e2e were not obtained tonight** (§7/§8: invalid harness; two env-ON boots, nei
 reached a forward pass). No AR kernel was launched in-engine; the change must not be
 read as validated *or* as refuted — but the e2e is **not viable as-is**: enabling the
 flag slows the host weight-load phase ~6× even on a warm page cache (§8), and that
-interaction is unexplained.
+interaction is unexplained. On the **final config** (`tp8final`, `.so ff25938d2c7d`,
+`profile-decode`'s coherent re-take, notes/35 §11) the AR line was re-measured on the
+same 99 nodes: **5.93 ms @c1 (31.1 % of busy) / 11.22 ms @c8 (21.6 %)** — the AR cost
+barely moved while the kernel block fell; AR is now the largest family at c1 and
+second at c8. The push-8 e2e was never tested on that binary (the load regression was
+seen on the two-flag build `b4fe2226cb37`).
 
 ---
 
@@ -67,7 +72,12 @@ interaction is unexplained.
    **103 tok/s**; c8 **427 tok/s** aggregate on the ideal byte set (386 on the shipped
    MULTIVEC dense set). The collective line splits into transport (2.2 ms @c1 / 5.3
    @c8; what a faster kernel can remove) and peer-arrival/skew (2.5 / 3.9 ms; a
-   separate lever — stream ordering / replay alignment — not transport).
+   separate lever — stream ordering / replay alignment — not transport). **Final
+   config re-take** (04:18–04:23, `tp8prof`, `.so ff25938d2c7d`, notes/35 §11):
+   unprofiled step 17.99 / 50.47 (matrix c8 52.195); **AR = 5.93 / 11.22 ms on the same
+   99 nodes**; final kernel block 5.95 / 26.24 ms → **AR is 31.1 % of busy at c1 and
+   21.6 % at c8** (≈33 % / 22 % of the unprofiled step) — the AR cost barely moved
+   (6.07→5.93, 11.51→11.22); the share rose because everything else got faster.
 4. **NCCL env-only is a dead end**: `NCCL_ALGO=Tree` is neutral at 5 KB (83.5 vs
    83.8 µs eager) and worse ≥10 KB; `NCCL_PROTO=Simple` is 137 µs at 5 KB; Tree+Simple
    120 µs. Matches `profile-decode`'s sweep.
@@ -77,8 +87,9 @@ interaction is unexplained.
    off at TP8 only because `custom_all_reduce.py` disables `CustomAllreduce` on >2
    non-fully-connected (PCIe) ranks and the push kernel is hardcoded to 2 ranks. This
    note extends it to **4/6/8 PCIe ranks** behind `VLLM_GFX906_CUSTOM_AR_PUSH=1`
-   (default OFF, read at boot; commit `87b5262313`, built into `_C.abi3.so`
-   `b4fe2226cb37…`): same all-to-all SYSTEM-scope barrier, every rank pushes into every
+   (default OFF, read at boot; commit `87b5262313`; present in the final `.so`
+   `ff25938d2c7d` as well as the two-flag build `b4fe2226cb37`): same all-to-all
+   SYSTEM-scope barrier, every rank pushes into every
    rank's tmp slot, rank-order fp32-accumulate + one fp16 rounding, no peer data reads,
    no graph-buffer IPC. **§5 is the design; §6 the numeric bound.**
 6. **Outcome of the measurement attempts: neither the push-8 per-call timing nor the
@@ -318,6 +329,22 @@ So the two measurements answer different questions:
 `notes/37` §5/§8 should take the trace AR line (I flagged this to `roofline-model` and
 `profile-decode`; the 3.53/4.63/7.57 table above stays as the transfer floor).
 
+**Final-config re-take (notes/35 §11, 04:18–04:23, boot `tp8prof`; `.so ff25938d2c7d`;
+final env/flags; 128-token prompts):** on the same 99 nodes the AR line is **5.93 ms
+@c1 (31.1 % of busy_adj 19.05 ms) / 11.22 ms @c8 (21.6 % of 51.83 ms)** — the AR cost
+barely moved (6.07→5.93, 11.51→11.22) while the kernel block fell 9.17→**5.95** (c1)
+and 32.05→**26.24** (c8) through the adopted levers. With unprofiled step 17.99 /
+50.47 (matrix c8 52.195; 50.47 is the homogeneous-routing MoE map), the AR share is
+**33 % @c1 / 22 % @c8** of the unprofiled step; AR is now the **largest single family
+at c1** (collective 5.93 vs norm_elem 3.39, hc 3.17, gemm_dense 2.71) and second at c8
+(hc 11.48 > collective 11.22 > gemm_dense 9.24). The
+transfer floor (3.53/7.57) and transport-only savings (2.2/5.3) are unchanged; the
+skew component on the final trace is ~2.4 ms @c1 / ~3.65 ms @c8 (5.93−3.53, 11.22−7.57,
+minus the 2 extra collectives). **The push-8 e2e was tested only on the two-flag build
+`b4fe2226cb37`, never on the final binary** `ff25938d2c7d`; whether the host-load
+regression reproduces there is unknown — any future retry must be on the final config
+(and on the `tp8final` baseline, not `kfusion-gdn`).
+
 **NCCL env sweep is closed** (my run + `profile-decode`, standalone 8 ranks):
 `NCCL_ALGO=Tree` 83.5 µs @5 KB (neutral) but 121.1 @10 KB and 1380 @10 MB (worse);
 `NCCL_PROTO=Simple` 137.2 µs @5 KB (much worse), 84.2 @10 KB;
@@ -518,6 +545,9 @@ Setup (verified in the boot witness + log):
 * env = the two-flag shipped base (`VLLM_GFX906_Q8_MULTIVEC=1;`
   `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`) + `VLLM_GFX906_CUSTOM_AR_PUSH=1`; label
   `arfuse-push`, :8100, TP8; lease `20261215-021606-…-a6c19ab3` (released by QM at cut);
+  this was the **two-flag build `b4fe2226cb37`**, not the final `ff25938d2c7d`
+  (03:11 rebuild: kernel-fusion grouped-multivec csrc reverted, skinny GEMV changes;
+  the AR push csrc is still in the tree and in the final `.so`);
 * custom path **engaged at init**: `push-based one-shot on 8 PCIe ranks` 02:17:02 and
   `Using ['CUSTOM'] all-reduce backends … 'tp:0'` 02:17:03 — before load starts at
   02:17:06.
@@ -617,8 +647,9 @@ adoption gate: c1 ≤ 20.0 / c8 ≤ 52.0 (two-flag base; `kfusion-gdn` 21.433 / 
   changing the model maths.
 * **The AR baseline: transfer floor 36.8 µs @5 KB / 78.9 µs @40 KB (chain L1);
   real-step collective 6.07 ms @c1 / 7.23 @c4 / 11.51 ms @c8 across 99 nccl nodes
-  (trace, §4); budget residual after AR+HBM: 11.76 / 22.02 / 34.85 on the shipped
-  MULTIVEC byte set.** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
+  (two-flag trace, §4) and 5.93 / 11.22 ms @c1/c8 on the final config (notes/35 §11);
+  budget residual after AR+HBM: 11.76 / 22.02 / 34.85 on the two-flag base (final
+  base: kernel block 5.95 / 26.24 ms, AR 31.1 % / 21.6 % of busy).** The collective line splits into **transport ~2.2 ms @c1 / ~5.3 ms
   @c8** (what a faster kernel can remove) and **peer-arrival/skew ~2.5 ms @c1 / ~3.9 ms
   @c8** (what it cannot). The skew is a separate lever (stream ordering / replay
   alignment; early-node inflation after the 17–19 ms graph-launch skew; prefill tail
@@ -626,12 +657,16 @@ adoption gate: c1 ≤ 20.0 / c8 ≤ 52.0 (two-flag base; `kfusion-gdn` 21.433 / 
   ~2.2/5.3 ms split above, or ~3.1/6.5–7.7 ms if a one-shot push also shortens the
   early-node flag propagation (`profile-decode`'s optimistic ceiling).
 * **Push-8 is built, default-OFF, and unmeasured in-engine**: L1 timing invalid (§7),
-  e2e not reached in two env-ON boots (§8). Correctness is good at the operator level
-  (order-exact, 8-rank identical, ≤1 ULP from RCCL). It has **not** been shown to be
-  faster or slower in the engine. **The blocker is the host load slowdown**: with the
-  flag ON the first weight-load phase is ~6× slower even on a warm page cache
-  (178–185 s vs 30–31 s; the flag-OFF `hc-mmq` control loaded in 54–78 s); the
-  mechanism is unidentified and is the thing to fix before another slot is spent.
+  e2e not reached in two env-ON boots (§8), both on the two-flag build; the code is
+  still in the final `.so` `ff25938d2c7d` (never booted with the flag ON). Correctness
+  is good at the operator level (order-exact, 8-rank identical, ≤1 ULP from RCCL). It
+  has **not** been shown to be faster or slower in the engine. **The blocker is the
+  host load slowdown**: with the flag ON the first weight-load phase is ~6× slower even
+  on a warm page cache (178–185 s vs 30–31 s; the flag-OFF `hc-mmq` control loaded in
+  54–78 s); the mechanism is unidentified and is the thing to fix before another slot
+  is spent. On the final config the AR line is **5.93 / 11.22 ms** (31.1 % / 21.6 % of
+  busy; largest family at c1), so a faster collective would be worth relatively more
+  than the two-flag budget implied if the load issue can be fixed.
 * **c8 is where a faster collective would pay most**: 40 KB RCCL is 78.9 µs vs 36.8 µs
   at 5 KB, while a push kernel's link time is 8 × 40 KB ≈ 10 µs at 27 GB/s — so the c8
   delta should exceed the c1 delta and land on the aggregate-throughput line. Unproven.
@@ -703,6 +738,9 @@ Artefacts:
 * `results/2026-12-14/decode_profile/ar_fuse_l1.json` — the valid in-graph RCCL L1
   (23:55); `ar_push_l1b.json` / `ar_push_l1.log` — the poisoned push run (timings
   invalid, correctness rows valid);
+* `logs/tp8final/trace/` + `notes/35` §11 — the coherent final-binary re-take
+  (`tp8prof`, `.so ff25938d2c7d`): AR **5.93 / 11.22 ms** @c1/c8 on the same 99 nodes;
+  `notes/37` rev 5.14/5.15 for the final budget;
 * `logs/ab/server-arfuse-push-8100.log` — the 00:53 attempt, **overwritten by the
   02:16 warm retry** (both aborted in load; custom engaged at 02:17:02–03, PLE
   deferral 02:20:04–11, no `Model loading took`); `logs/ab/server-kfusion-gdn-8100.log`,
