@@ -1389,7 +1389,10 @@ static void ggml_mul_mat_vec_q8_dispatch(
       // [gfx906-q8ops] vecs 5..8: one weight read for all activation columns.
       // The generic path splits nvecs>4 across grid.y (gguf_mmvq_grid_vecs),
       // which re-streams the weight row once per token.
-      if (vecs >= 5 && vecs <= 8 && q8_0_multivec_rows() > 0) {
+      // [gfx906-kfusion] a 6-row shard (GDN in_proj_b/a) launches only 6 blocks
+      // here; the generic 8x-grid (24 blocks) hides the per-block latency better
+      // (measured 3.66 vs 9.50 us at M=8).  Keep tiny rows on the generic path.
+      if (vecs >= 5 && vecs <= 8 && q8_0_multivec_rows() > 0 && row >= 128) {
         if (q8_0_multivec_rows() == 1) {
           mul_mat_vec_q8_0_q8_1_multivec_cuda<scalar_t, 1, 8>(
               W, quant_X, dst, col, row, vecs, stream, dst_stride);
@@ -2368,6 +2371,106 @@ static void mul_mat_vec_q_grouped_same_type_col2560_cuda(
   }
 }
 
+// [gfx906-kfusion] Q8_0 grouped multivec: one launch over several same-type weight
+// matrices that share one activation row.  One weight row per 64-lane block, all
+// nvecs (5..8) activation columns in registers (the multivec<1,8> geometry, which
+// also folds the tiny 6-row b/a projections into full waves).  Output is written as
+// contiguous matrix-major segments [m0: nvecs*n0][m1: nvecs*n1]... so each output is
+// a strided-free tensor without extra copies at M>1.
+template <typename scalar_t>
+static __global__ __launch_bounds__(64) void mul_mat_vec_q8_0_grouped_multivec(
+    const void* __restrict__ vx0, const void* __restrict__ vx1,
+    const void* __restrict__ vx2, const void* __restrict__ vx3,
+    const void* __restrict__ vx4, const void* __restrict__ vx5,
+    const void* __restrict__ vx6, const void* __restrict__ vx7,
+    const void* __restrict__ vy, scalar_t* __restrict__ dst, const int ncols,
+    const int total_rows, const int nvecs, const int n0, const int n1,
+    const int n2, const int n3, const int n4, const int n5, const int n6,
+    const int n7) {
+  const int row = blockIdx.x;
+  if (row >= total_rows) {
+    return;
+  }
+  const void* ptrs[8] = {vx0, vx1, vx2, vx3, vx4, vx5, vx6, vx7};
+  const int ns[8] = {n0, n1, n2, n3, n4, n5, n6, n7};
+  int local_row = row;
+  int nmat = n0;
+  int base = 0;
+  const void* vx = vx0;
+  int cum = n0;
+#pragma unroll
+  for (int m = 1; m < 8; ++m) {
+    const int nm = ns[m];
+    if (row >= cum && row < cum + nm) {
+      vx = ptrs[m];
+      local_row = row - cum;
+      nmat = nm;
+      base = cum;
+    }
+    cum += nm;
+  }
+
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int nb = ncols / QK8_0;
+  const int q8_blocks_per_vec = ((ncols + 512 - 1) / 512 * 512) / QK8_1;
+  const block_q8_0* w =
+      static_cast<const block_q8_0*>(vx) + (size_t)local_row * nb;
+  const block_q8_1* x = static_cast<const block_q8_1*>(vy);
+  float tmp[8];
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    tmp[v] = 0.0f;
+  }
+  for (int b = lane; b < nb; b += WARP_SIZE) {
+    const block_q8_0* wb = w + b;
+    const uint16_t d_bits = __half_as_ushort(wb->d);
+    const float dw = __half2float(__ushort_as_half(d_bits));
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      if (v >= nvecs) {
+        break;
+      }
+      const block_q8_1* xb = x + (size_t)v * q8_blocks_per_vec + b;
+      const float dx = __low2float(xb->ds);
+      int dot = 0;
+#pragma unroll
+      for (int i = 0; i < QK8_0 / 4; ++i) {
+        dot = __dp4a(get_int_from_int8(wb->qs, i),
+                     get_int_from_int8_aligned(xb->qs, i), dot);
+      }
+      tmp[v] += dw * dx * static_cast<float>(dot);
+    }
+  }
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    if (v >= nvecs) {
+      break;
+    }
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+      tmp[v] += VLLM_SHFL_XOR_SYNC(tmp[v], mask);
+    }
+    if (lane == 0) {
+      dst[(size_t)base * nvecs + (size_t)v * nmat + local_row] =
+          static_cast<scalar_t>(tmp[v]);
+    }
+  }
+}
+
+template <typename scalar_t>
+static void mul_mat_vec_q8_0_grouped_multivec_cuda(
+    const void* vx0, const void* vx1, const void* vx2, const void* vx3,
+    const void* vx4, const void* vx5, const void* vx6, const void* vx7,
+    const void* vy, scalar_t* dst, const int ncols, const int total_rows,
+    const int nvecs, cudaStream_t stream, const int* rows) {
+  const dim3 block_nums(total_rows, 1, 1);
+  mul_mat_vec_q8_0_grouped_multivec<scalar_t>
+      <<<block_nums, WARP_SIZE, 0, stream>>>(
+          vx0, vx1, vx2, vx3, vx4, vx5, vx6, vx7, vy, dst, ncols, total_rows,
+          nvecs, rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6],
+          rows[7]);
+}
+
 template <typename scalar_t>
 static void ggml_mul_mat_vec_q8_grouped_dispatch(
     const void* vx0, const void* vx1, const void* vx2, const void* vx3,
@@ -2399,6 +2502,16 @@ static void ggml_mul_mat_vec_q8_grouped_dispatch(
       }
       return;
     }
+  }
+  // [gfx906-kfusion] Q8_0 with 5..8 rows: the generic grouped geometry would put
+  // nvecs on grid.y and re-stream every weight row once per token; the grouped
+  // multivec geometry reads each row once and writes matrix-major contiguous
+  // output segments (see the kernel above).
+  if (type == 8 && vecs >= 5 && vecs <= 8 && col % QK8_0 == 0) {
+    mul_mat_vec_q8_0_grouped_multivec_cuda<scalar_t>(
+        vx0, vx1, vx2, vx3, vx4, vx5, vx6, vx7, quant_X, dst, col, total_rows,
+        vecs, stream, rows);
+    return;
   }
   switch (type) {
     case 2:

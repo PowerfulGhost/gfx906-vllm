@@ -76,6 +76,15 @@ ENABLE_QWEN35_EMPTY_CORE_ATTN_OUT = os.getenv(
 ).lower() in {"1", "true", "yes", "on"}
 
 
+def _gdn_grouped_mmvq_enabled() -> bool:
+    return os.getenv("VLLM_QWEN4EXP_GDN_GROUPED_MMVQ", "0").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def _gdn_runtime_debug_enabled() -> bool:
     return bool(os.environ.get("VLLM_QWEN35_RUNTIME_DEBUG_FILE"))
 
@@ -359,6 +368,15 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj_a",
             )
+        # Optional 4->1 grouped launch of the split Qwen4Exp in-projections
+        # (in_proj_qkv/z/b/a share the same activation and K=2560).
+        self.use_grouped_gdn_mmvq = (
+            _gdn_grouped_mmvq_enabled()
+            and hasattr(self, "in_proj_qkv")
+            and hasattr(self, "in_proj_b")
+            and hasattr(self, "in_proj_a")
+            and not hasattr(self, "in_proj_ba")
+        )
 
         query_key_settings = (self.key_dim, 0, False)
         value_settings = (self.value_dim, 0, False)
@@ -612,17 +630,44 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
     ):
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
-            mixed_qkv, _ = self.in_proj_qkv(hidden_states)
-            z, _ = self.in_proj_z(hidden_states)
-            if hasattr(self, "in_proj_ba"):
-                ba, _ = self.in_proj_ba(hidden_states)
-            else:
-                # Split projection construction: b and a come from their
-                # own linears (same [b; a] layout the merged ba projection
-                # produces).
-                b, _ = self.in_proj_b(hidden_states)
-                a, _ = self.in_proj_a(hidden_states)
+            # M=1 and M=5..8 take the grouped 4->1 launch (contiguous outputs);
+            # M=2..4 keeps the separate calls because the grouped op returns
+            # row-major views there and the packed decode op needs contiguous
+            # per-projection inputs.
+            grouped = None
+            if (
+                self.use_grouped_gdn_mmvq
+                and (num_tokens == 1 or num_tokens > 4)
+                and not torch.compiler.is_compiling()
+            ):
+                from vllm.model_executor.layers.quantization.gguf import (
+                    try_grouped_gguf_linear_mmvq,
+                )
+
+                grouped = try_grouped_gguf_linear_mmvq(
+                    hidden_states,
+                    [
+                        self.in_proj_qkv,
+                        self.in_proj_z,
+                        self.in_proj_b,
+                        self.in_proj_a,
+                    ],
+                )
+            if grouped is not None and len(grouped) == 4:
+                mixed_qkv, z, b, a = grouped
                 ba = None
+            else:
+                mixed_qkv, _ = self.in_proj_qkv(hidden_states)
+                z, _ = self.in_proj_z(hidden_states)
+                if hasattr(self, "in_proj_ba"):
+                    ba, _ = self.in_proj_ba(hidden_states)
+                else:
+                    # Split projection construction: b and a come from their
+                    # own linears (same [b; a] layout the merged ba projection
+                    # produces).
+                    b, _ = self.in_proj_b(hidden_states)
+                    a, _ = self.in_proj_a(hidden_states)
+                    ba = None
             if self.gqa_interleaved_layout:
                 if ba is None:
                     ba = torch.cat([b, a], dim=-1)
