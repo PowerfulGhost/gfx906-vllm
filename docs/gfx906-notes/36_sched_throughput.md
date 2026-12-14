@@ -230,18 +230,23 @@ Reading of the table (this is the experiment's hypothesis):
   becomes `[1,2,4,8]`. Piecewise graphs would then exist only for ≤8-token batches and
   all 4096-token prefill chunks would still run eager.
 * Mixing the legacy flag with the new split flags raises `ValueError` (`:3059-3070`).
-* **Arm E (sizes-only)** = shipped `mode=none` + `FULL_DECODE_ONLY` + only
-  `-cc.max_decode_cudagraph_capture_requests=8`. The decode request grid becomes
-  `[1,2,3,4,5,6,8]` (`decode_cudagraph_capture_grid`, `vllm/config/compilation.py`), so
-  batches of 3, 5, 6 and 7 requests get FULL graphs where the legacy `[1,2,4,8]` list
-  leaves them **eager today**. Code-free; this is the arm that must be priced *before*
-  attributing anything to piecewise.
-* **Arm B** = arm E plus `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and
-  `-cc.cudagraph_mode=FULL_AND_PIECEWISE` and
-  `-cc.max_prefill_cudagraph_capture_tokens=4096` (fields
-  `vllm/config/compilation.py:814,822`; platform grids
-  `vllm/platforms/interface.py:1580-1610`). It must not pass the legacy capture-sizes
-  flag.
+* **Arm E (sizes-only)** = shipped `mode=none` + `FULL_DECODE_ONLY` + the split decode
+  list `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]`. That is the
+  `decode_cudagraph_capture_grid(8)` grid, so batches of 3, 5, 6 and 7 requests get FULL
+  graphs where the legacy `[1,2,4,8]` list leaves them **eager today**. Code-free; this
+  is the arm that must be priced *before* attributing anything to piecewise.
+* **Arm B** = arm E plus `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
+  `-cc.cudagraph_mode=FULL_AND_PIECEWISE`, and an **explicit coarse prefill token grid**
+  `-cc.prefill_cudagraph_capture_token_sizes=[1,2,4,8,16,32,64,128,256,512,1024,2048,4096]`
+  (fields `vllm/config/compilation.py:814,827`; grids
+  `vllm/platforms/interface.py:1580-1610`). Why coarse and not the default
+  `max_prefill_cudagraph_capture_tokens=4096` grid: the default expands to ~40 token
+  sizes ("54 sizes at 8192"), each captured breakable graph costs boot time and
+  shared-pool memory that is taken from the KV cache, while under the shipped scheduler
+  **every prefill-bearing step is exactly 4096 total tokens** (8 decoder tokens + the
+  remaining 4088 chunk budget) — a 4096 bucket plus a few small buckets is all that can
+  ever be dispatched. It must not pass the legacy capture-sizes flag (ValueError, §4
+  above).
 
 Expected effect: piecewise targets the prefill/mixed step (92 % of M8 wall), whose 2.5 s
 is compute-dominated, so expect single-digit %, not the 3–9 % decode figure quoted for
@@ -293,6 +298,21 @@ window accounting, chunk-step and mixed-window start (PASS, no GPU).
 
 All arms use the shipped model/config except the stated delta. Boot with
 `bench/server_restart.sh` on port 8100 (writes startup log + KV/all-reduce witness).
+
+**Everything below is wrapped in two scripts so the GPU window is pure execution:**
+
+```bash
+./bench/m36_arm.sh boot   A          # restart :8100 with arm A; prints boot witnesses
+./bench/m36_arm.sh measure A         # the fixed protocol below (~7 min), logs -> logs/m36/A/
+./bench/m36_arm.sh stop              # after the last arm
+python bench/m36_report.py           # comparison table across arms (headline columns)
+```
+`bench/m36_arm.sh list` prints the arm table, `print <arm>` prints the exact docker
+command without booting (validated offline), `witness <arm>` re-greps boot witnesses.
+Boot witness failures (PIECEWISE stripped for B/D, no KV line, RCCL fallback) abort the
+arm; results land in `results/mixed/m36-<arm>/` and `logs/m36/<arm>/`. The raw commands
+are kept below for the log/record; prefer the wrapper.
+
 Base env from `logs/ab/server-final-8100.log.meta.txt`:
 
 ```bash
@@ -301,6 +321,8 @@ BASE_FLAGS='--tensor-parallel-size 8 -cc.mode=none'
 LEGACY='-cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]'
 LPT='--long-prefill-token-threshold 1024 --long-prefill-token-threshold-adaptive'
 SPLIT='-cc.max_prefill_cudagraph_capture_tokens=4096 -cc.max_decode_cudagraph_capture_requests=8'
+PREFILL_GRID='-cc.prefill_cudagraph_capture_token_sizes=[1,2,4,8,16,32,64,128,256,512,1024,2048,4096]'
+DECODE_GRID='-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,8]'
 ```
 
 ### Arm order (fixed; earlier arms are more informative if the slot is short)
@@ -322,11 +344,11 @@ SPLIT='-cc.max_prefill_cudagraph_capture_tokens=4096 -cc.max_decode_cudagraph_ca
 # 2
 ./bench/server_restart.sh restart --label m36-E-sizes --port 8100 \
   --env "$BASE_ENV" \
-  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.max_decode_cudagraph_capture_requests=8"
+  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_DECODE_ONLY $DECODE_GRID"
 # 3
 ./bench/server_restart.sh restart --label m36-B-breakable --port 8100 \
   --env "$BASE_ENV;VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
-  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_AND_PIECEWISE $SPLIT"
+  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_AND_PIECEWISE $PREFILL_GRID $DECODE_GRID"
 # 4
 ./bench/server_restart.sh restart --label m36-C-lpt --port 8100 \
   --env "$BASE_ENV" --flags "$BASE_FLAGS $LEGACY $LPT"
@@ -336,7 +358,7 @@ SPLIT='-cc.max_prefill_cudagraph_capture_tokens=4096 -cc.max_decode_cudagraph_ca
 # 6
 ./bench/server_restart.sh restart --label m36-D-both --port 8100 \
   --env "$BASE_ENV;VLLM_USE_BREAKABLE_CUDAGRAPH=1" \
-  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_AND_PIECEWISE $SPLIT $LPT"
+  --flags "$BASE_FLAGS -cc.cudagraph_mode=FULL_AND_PIECEWISE $PREFILL_GRID $DECODE_GRID $LPT"
 # 7
 ./bench/server_restart.sh restart --label m36-G-capint --port 8100 \
   --env "$BASE_ENV" --flags "$BASE_FLAGS $LEGACY $LPT --prefill-schedule-interval 2"
