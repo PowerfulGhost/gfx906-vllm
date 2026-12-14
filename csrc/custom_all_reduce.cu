@@ -86,11 +86,18 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
 #if defined(USE_ROCM)
     // Push reads its source locally. Require packed-load alignment and
     // disjoint buffers before bypassing staging for decode-size messages.
-    constexpr size_t max_direct_push_bytes = 8 * 1024;
+    // Multi-rank push (VLLM_GFX906_CUSTOM_AR_PUSH=1) is PCIe-only, so gate it
+    // on !fully_connected_ and allow the 40 KiB c8 payload in one shot.
+    const size_t max_direct_push_bytes =
+        fa->world_size_ == 2 ? 8 * 1024 : 64 * 1024;
+    const bool push_capable =
+        fa->pushmode_ == 1 &&
+        (fa->world_size_ == 2 ||
+         (fa->world_size_ <= 8 && !fa->fully_connected_));
     auto src = reinterpret_cast<std::uintptr_t>(inp.data_ptr());
     auto dst = reinterpret_cast<std::uintptr_t>(out.data_ptr());
     auto distance = src < dst ? dst - src : src - dst;
-    direct_push = fa->world_size_ == 2 && fa->pushmode_ == 1 &&
+    direct_push = push_capable &&
                   std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO") == nullptr &&
                   input_size > 0 && input_size <= max_direct_push_bytes &&
                   src % 16 == 0 && distance >= input_size;

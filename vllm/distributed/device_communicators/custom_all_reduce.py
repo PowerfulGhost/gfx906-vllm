@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -34,6 +35,13 @@ except ImportError:
     torch_symm_mem = None
 
 logger = init_logger(__name__)
+
+# gfx906 PCIe groups of 4/6/8 ranks: run the push-based one-shot kernel (each
+# rank pushes its payload into every rank's meta tmp region, then sums its own
+# slots in absolute rank order). Read at import/boot time; default OFF.
+_CAR_PUSH_MULTI_RANK = os.environ.get(
+    "VLLM_GFX906_CUSTOM_AR_PUSH", "0"
+).lower() in ("1", "true", "yes", "on")
 
 _ReduceScatterBackend = Literal["legacy", "mnnvl_lamport", "mnnvl_multimem"]
 _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES = (2, 4, 8)
@@ -166,6 +174,7 @@ class CustomAllreduce:
         self._capture_registered = register_graph_buffers
         self._ptr = 0
         self.disabled = True
+        self._push_multi_rank = False
         self.mnnvl_buffer = None
         self.mnnvl_handle = None
         self.mnnvl_peer_buffers: list[torch.Tensor] | None = None
@@ -277,12 +286,20 @@ class CustomAllreduce:
             assert current_platform.is_cuda_alike()
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
         if same_node and world_size > 2 and not fully_connected:
-            logger.warning(
-                "Custom allreduce is disabled because it's not supported on"
-                " more than two PCIe-only GPUs. To silence this warning, "
-                "specify disable_custom_all_reduce=True explicitly."
-            )
-            return
+            if _CAR_PUSH_MULTI_RANK and current_platform.is_rocm():
+                logger.info_once(
+                    "Custom allreduce: push-based one-shot on %d PCIe ranks "
+                    "(VLLM_GFX906_CUSTOM_AR_PUSH=1).",
+                    world_size,
+                    scope="global",
+                )
+            else:
+                logger.warning(
+                    "Custom allreduce is disabled because it's not supported on"
+                    " more than two PCIe-only GPUs. To silence this warning, "
+                    "specify disable_custom_all_reduce=True explicitly."
+                )
+                return
         # test P2P capability, this checks software/cudaruntime support
         # this is expensive to compute at the first time
         # then we cache the result
@@ -343,6 +360,12 @@ class CustomAllreduce:
         self.rank = rank
         self.world_size = world_size
         self.fully_connected = fully_connected
+        self._push_multi_rank = bool(
+            _CAR_PUSH_MULTI_RANK
+            and current_platform.is_rocm()
+            and world_size > 2
+            and not fully_connected
+        )
         self._ptr = ops.init_custom_ar(
             self.meta_ptrs, self.rank_data, rank, self.fully_connected
         )
@@ -523,6 +546,10 @@ class CustomAllreduce:
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
             return self.batch_invariant or inp_size < self.max_size
+        # Push one-shot (gfx906 PCIe, VLLM_GFX906_CUSTOM_AR_PUSH=1): one payload
+        # slot per rank must fit in each rank's 8 MiB meta tmp region.
+        if self._push_multi_rank:
+            return inp_size * self.world_size <= self.max_size
         return False
 
     def all_reduce(

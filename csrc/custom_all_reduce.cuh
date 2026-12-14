@@ -28,18 +28,32 @@ DINLINE P* get_tmp_buf(Signal* sg) {
 }
 
 #if defined(USE_ROCM)
-// Push-based one-shot allreduce for 2 GPUs on PCIe peer links (gfx906 and
-// similar). On links without hardware cache coherence the reader GPU's L2
-// caches the peer window and never sees the owner's later writes: normal,
-// volatile and even SYSTEM-scope atomic loads all return data frozen at an
-// old call. Writes INTO a peer stay coherent with the peer's caches (the
-// barrier flags rely on exactly that). So instead of every rank reading the
-// peer's registered buffer (the pull-based kernels below), each rank WRITES
-// its data into the peer's meta tmp region and then reduces locally. With
-// two operands the fp16 sum commutes, so both ranks stay bitwise identical.
-// The pull-based kernels remain for VLLM_CAR_PUSH=0 debugging and for the
-// forced-stage env paths; on coherent fabrics (XGMI/NVLink) the pull one-shot
-// is cheaper (no data round trip before the final barrier).
+// Push-based one-shot allreduce for PCIe peer links (gfx906 and similar). On
+// links without hardware cache coherence the reader GPU's L2 caches the peer
+// window and never sees the owner's later writes: normal, volatile and even
+// SYSTEM-scope atomic loads all return data frozen at an old call. Writes INTO
+// a peer stay coherent with the peer's caches (the barrier flags rely on
+// exactly that). So instead of every rank reading the peer's registered
+// buffer (the pull-based kernels below), each rank WRITES its data into the
+// peer's meta tmp region and then reduces locally.
+//
+// ngpus == 2: each rank pushes into the single peer's tmp region and sums
+// `mine + peer_copy`. Two-operand fp16 addition is commutative, so the ranks
+// agree and one payload slot suffices.
+//
+// ngpus > 2 (VLLM_GFX906_CUSTOM_AR_PUSH=1, non-fully-connected PCIe groups of
+// 4/6/8 ranks): each rank pushes its payload into EVERY rank's tmp region at
+// slot `rank`, then reads only its own local tmp region and sums slots
+// 0..ngpus-1 in absolute rank order. fp16 addition is commutative but not
+// associative: the common order is what keeps the ranks bitwise identical to
+// each other; the sum is not bitwise identical to RCCL's ring order (a few ULP,
+// as with any reordered fp16 reduction). No peer data is read, so no graph
+// buffer IPC registration is needed. The tmp region must hold ngpus payload
+// slots; the Python gate limits the payload to max_size / ngpus bytes (<= 1 MiB
+// at 8 ranks; decode is 5-40 KiB). The pull-based kernels remain for
+// VLLM_CAR_PUSH=0 debugging and the forced-stage env paths; on coherent fabrics
+// (XGMI/NVLink) the pull one-shot is cheaper (no data round trip before the
+// final barrier).
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage_push(RankData* _dp, RankSignals sg,
@@ -50,21 +64,53 @@ __global__ void __launch_bounds__(512, 1)
   using A = typename packed_t<T>::A;
   const P* mine = local_input ? reinterpret_cast<const P*>(local_input)
                               : static_cast<const P*>(_dp->ptrs[rank]);
-  P* peer_tmp = get_tmp_buf<P>(sg.signals[rank ^ 1]);
-  P* my_tmp = get_tmp_buf<P>(self_sg);
-  barrier_at_start<ngpus>(sg, self_sg, rank);
-  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
-       idx += gridDim.x * blockDim.x) {
-    peer_tmp[idx] = mine[idx];
-  }
-  // non-final end barrier: release/acquire guarantees the peer's push into
-  // MY tmp is visible before the local reduce below.
-  barrier_at_end<ngpus>(sg, self_sg, rank);
-  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
-       idx += gridDim.x * blockDim.x) {
-    A acc = upcast(mine[idx]);
-    packed_assign_add(acc, upcast(my_tmp[idx]));
-    ((P*)result)[idx] = downcast<P>(acc);
+  if constexpr (ngpus == 2) {
+    P* peer_tmp = get_tmp_buf<P>(sg.signals[rank ^ 1]);
+    P* my_tmp = get_tmp_buf<P>(self_sg);
+    barrier_at_start<ngpus>(sg, self_sg, rank);
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
+         idx += gridDim.x * blockDim.x) {
+      peer_tmp[idx] = mine[idx];
+    }
+    // non-final end barrier: release/acquire guarantees the peer's push into
+    // MY tmp is visible before the local reduce below.
+    barrier_at_end<ngpus>(sg, self_sg, rank);
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
+         idx += gridDim.x * blockDim.x) {
+      A acc = upcast(mine[idx]);
+      packed_assign_add(acc, upcast(my_tmp[idx]));
+      ((P*)result)[idx] = downcast<P>(acc);
+    }
+  } else {
+    P* dst_tmp[ngpus];
+#pragma unroll
+    for (int dst = 0; dst < ngpus; dst++) {
+      dst_tmp[dst] = get_tmp_buf<P>(sg.signals[dst]) + rank * size;
+    }
+    // my_tmp[slot * size + idx] holds slot's payload after the end barrier.
+    const P* my_tmp = get_tmp_buf<P>(self_sg);
+    barrier_at_start<ngpus>(sg, self_sg, rank);
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
+         idx += gridDim.x * blockDim.x) {
+      P v = mine[idx];
+#pragma unroll
+      for (int dst = 0; dst < ngpus; dst++) {
+        dst_tmp[dst][idx] = v;
+      }
+    }
+    // non-final end barrier: release/acquire guarantees every peer's push into
+    // MY tmp is visible before the local reduce below (same guarantee the TP2
+    // kernel relies on, now for all ngpus-1 peers).
+    barrier_at_end<ngpus>(sg, self_sg, rank);
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
+         idx += gridDim.x * blockDim.x) {
+      A acc = upcast(my_tmp[idx]);
+#pragma unroll
+      for (int src = 1; src < ngpus; src++) {
+        packed_assign_add(acc, upcast(my_tmp[src * size + idx]));
+      }
+      ((P*)result)[idx] = downcast<P>(acc);
+    }
   }
 }
 #endif
@@ -250,6 +296,7 @@ class CustomAllreduce {
       const std::vector<std::string>& handles,
       const std::vector<std::vector<int64_t>>& offsets) {
     auto num_buffers = graph_unreg_buffers_.size();
+    if (num_buffers == 0) return;  // push path registers no peer-read buffers
     check_rank_data_capacity(num_buffers);
     std::vector<RankData> rank_data(num_buffers);
     for (int i = 0; i < num_buffers; i++) {
@@ -302,6 +349,29 @@ class CustomAllreduce {
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
 #if defined(USE_ROCM)
+    // PCIe-only groups of 4/6/8 ranks (VLLM_GFX906_CUSTOM_AR_PUSH=1): the push
+    // one-shot reads only the local input and writes into peers' pre-registered
+    // signal tmp regions, so it needs neither the peer Data pointers nor graph
+    // buffer IPC registration (nothing peer-reads a captured buffer).
+    if (world_size_ > 2 && !fully_connected_ && pushmode_ == 1) {
+      switch (world_size_) {
+        case 4:
+          cross_device_reduce_1stage_push<T, 4><<<blocks, threads, 0, stream>>>(
+              nullptr, sg_, self_sg_, output, rank_, size, input);
+          return;
+        case 6:
+          cross_device_reduce_1stage_push<T, 6><<<blocks, threads, 0, stream>>>(
+              nullptr, sg_, self_sg_, output, rank_, size, input);
+          return;
+        case 8:
+          cross_device_reduce_1stage_push<T, 8><<<blocks, threads, 0, stream>>>(
+              nullptr, sg_, self_sg_, output, rank_, size, input);
+          return;
+        default:
+          throw std::runtime_error(
+              "push allreduce only supports world size in (4,6,8)");
+      }
+    }
     if (direct_push) {
       cross_device_reduce_1stage_push<T, 2><<<blocks, threads, 0, stream>>>(
           nullptr, sg_, self_sg_, output, rank_, size, input);
