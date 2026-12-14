@@ -1,0 +1,302 @@
+# 46 — KERNEL-FUSION: launch count, waves per launch, and what grouping small Q8_0 shards is worth
+
+Owner: `kernel-fusion` (delegated by `lead`). Phase: **L1 measured on one leased MI50** (PROBE lane,
+`kernel-fusion-occ`, GPU1, 23:56–23:58) + static launch inventory from the current tree; **no engine
+boot was taken** (the engine chain was queued; see §7). Tree: `gfx906-vllm` @ `gfx906-opt`; notes
+commit docs-only. Lever: **④ of [`37_roofline_ledger.md`](37_roofline_ledger.md) §7** (kernel-count
+reduction), re-framed by lead 23:47 and by [`43_wide_gemv.md`](43_wide_gemv.md) §9: price candidates
+by **waves added / GB/s recovered**, not by `launches × 5.9 µs`.
+
+Status: L1 complete; decision tables complete; **implementation designed, default-OFF, not yet
+built/attached** — the shared tree was frozen for the engine chain (`quick-probe` calibration →
+`shard-strategy` A/B) and every engine change needs a build window. Artifacts:
+`results/kernel/kfusion-occ/occ.log` (waves/occupancy/plans), `results/kernel/kfusion-2345/l1_m1.{csv,log}`
+(M=1 shipped-kernel map).
+
+---
+
+## 0. TL;DR — what the decision is
+
+1. **Only one same-activation dense Q8 group exists in the current decode graph: the four GDN
+   in-projections** (`in_proj_qkv` 1280×2560, `in_proj_z` 768×2560, `in_proj_b` 6×2560,
+   `in_proj_a` 6×2560; all read the same `block_input`, all K=2560). Everything else is already one
+   launch per layer (`qkv_proj` 2048 rows is one merged qweight; shared-expert `gate_up` 1280 rows is
+   one merged qweight; `out_proj`/`o_proj`/`down_proj` are singletons).
+2. **Measured (HIP-graph marginal cost, 5.6 MB HBM-cold working set, 36 layers → per step):**
+   * M=1: 4 separate launches **24.71 µs/layer → 10.48 µs/layer grouped = −0.51 ms/step** (c1).
+   * M=8: 4 separate multivec launches **88.20 µs/layer → 34.52 µs/layer with a grouped-multivec
+     geometry = −1.93 ms/step** (c8). With the *existing* grouped-same-type kernel (which re-streams
+     8× at M=8, 62.92 µs/layer) it is still **−0.91 ms/step**.
+   * Waves: M=1 `640/384/3/3` blocks (0.67/0.40/0/0 waves of 960) → one `1030`-block launch (1.07 w);
+     M=8 `1280/768/6/6` blocks (0.76/0.46/0/0 of 1680) → one `2060`-block launch (1.23 w). Effective
+     bandwidth 403→449 GB/s (M=1) and 122→151 GB/s (M=8), **plus** removal of two launch-floor
+     kernels whose measured in-graph cost is 3.74 µs (M=1) / 9.50 µs (M=8) for 16 KB of weights.
+3. **The 6-row `b`/`a` multivec launches are a bug-shaped cost**: at M=5..8 the multivec arm launches
+   `grid=N=6` blocks at 9.50 µs each, where the generic 8×-re-stream arm launches `grid=(3,8)=24`
+   blocks at **3.66 µs**. A `row >= 128` guard on the multivec arm is **−0.42 ms/step at c8** for
+   ~2 csrc lines (subsumed by the GDN group, which folds b/a into the 2060-row launch).
+4. **MoE 144→96 is not worth a build**: waves are already large (w13 `960` blocks = 1920 of 2400
+   wavefronts at c1; w2 `12800` blocks at c1), so consolidation raises no waves and saves only 48
+   graph nodes ≈ 0.06–0.18 ms. **Drop** (expert de-dup stays dropped per `wide-gemv`'s 0.41 ms).
+5. **The "~2000 launches × 5.9 µs" ledger line is stale.** The current-tree static inventory is
+   **≈1.2–1.5 k launches at c1 / ≈1.5–1.8 k at c8** (§1), and the smallest real GEMV node measures
+   **3.74 µs in-graph**, not the 1.26 µs `fill_` node floor. So the 11.85 ms c1 residual is mostly
+   *small-kernel execution/latency* (HC 176–359 GB/s, small dense shards 84–158 GB/s at c8), not
+   dispatch. That is consistent with the lead's re-framing: **grouping pays only where it raises
+   waves / removes latency-floor launches — here it is the GDN group and the 6-row bug.**
+6. **Lever ④ is real but bounded: ≈−0.5 ms c1 / ≈−1.9 ms c8 (≈−2.4 ms combined), not −2…4 ms.**
+   That is **≈2.4 ms of the 11.85 ms c1 residual (20 %), and HC ② (5–6 ms) + AR ③ (6.5 ms) remain the
+   larger terms** — this note must not be read as "④ closes the c1 gap". It does **not** deliver
+   `step_c1 22.0→20` or `step_c8 57→<52` alone.
+   **Lead decision (23:5x): build approved** for (a) GDN in-proj 4→1 grouped + (b) the `row >= 128`
+   guard, as the third change in the next combined build window (with `hc-opt`'s dp4a HC kernel and
+   `ar-fuse`'s 8-rank push all-reduce), default-OFF; MoE 144→96 dropped.
+7. **A fourth candidate was requested by lead and is not priced yet: the c8 QSA fused-path
+   fallback.** `Qwen4ExpQSAAttention.forward` only takes the native `run_qsa_decode` path when
+   `num_tokens <= 4` (`qsa.py:888-890`); at c8 (8 padded rows) 12 QSA layers fall back to the generic
+   indexer + prepare + top-k + attention path. That may be worth more than the −1.9 ms above. Next
+   probe: L1 / module comparison of `run_qsa_decode` at 8 rows vs the fallback, then (if material) a
+   c8-only guard relaxation. Flagged to `profile-decode` as well.
+
+---
+
+## 1. Launch inventory and count — current tree, decode step
+
+Counts are from the code paths that execute at **c1** (`[1]` graph) and **c8** (`[8]` graph, all 8
+rows) on TP8. "one qweight" means the layer's shards are packed into a single contiguous `qweight`
+by `_create_padded_weight_param` / `_cache_gguf_shards`, so `_get_full_mmvq_shard_weight` returns
+the whole matrix and **one** MMVQ launch serves all shards (`gguf.py:1419-1447, 3055-3105,
+3415-3460`).
+
+| # | component | launches c1 | launches c8 | basis / note |
+|---|---|---:|---:|---|
+| 1 | **HC mixes** (3 kernels/mix × 96 mixes + final chain 6) | **294** | **582** | `42_hc_opt.md` §1: `96×3+1+5`; c8 chunked 2×4 rows → `2×288+1+5`. Owned by `hc-opt` |
+| 2 | **TP all-reduce** (o_proj/ssm_out + MoE reduce, 2/layer) | **96** | **96** | `notes/30`, `37` §7③. Owned by `ar-fuse` |
+| 3 | GDN in-proj: qkv 1280, z 768, b 6, a 6 (4 Q8 GEMV/layer × 36) | **144** | **144** | 4 separate modules; one qweight each. **the group candidate** |
+| 4 | GDN out_proj 2560×768 (1 Q8 GEMV × 36) | 36 | 36 | single launch/layer |
+| 5 | QSA qkv_proj 2048×2560 (q+gate 1536, k 256, v 256) | 12 | 12 | **already one merged qweight** → 1 launch (was counted as 3 in older notes) |
+| 6 | QSA o_proj sigmoid-gate+quant + mmvq (2560×768) | 24 | 24 | `try_gguf_sigmoid_gated_out_proj_mmvq`: 1 quantize kernel + 1 mmvq |
+| 7 | QSA indexer `index_qk_proj` 640×2560 **BF16** (replicated) | 12 | 12 | one merged qweight (512 q + 128 k), not Q8 |
+| 8 | shared expert `gate_up` 1280×2560 (Q8) | 48 | 48 | **already one merged qweight** → 1 launch |
+| 9 | shared expert `silu_and_mul` quantize + `down` 2560×640 (Q8) | 96 | 96 | fused act+down path: 1 quantize + 1 mmvq |
+| 10 | shared-expert gate F32 1×2560 + router F32 512×2560 | 96 | 96 | 2 F32 GEMVs/layer (router replicated F32, 5.24 MB/layer) |
+| 11 | routed MoE: w13, silu_quant, w2+weighted-reduce (3 × 48) | **144** | **144** | `ggml_moe_a8_vec_silu_q8_weighted_sum_out` chain; waves large → not a wave lever |
+| 12 | lm_head 31040×2560 (Q8, row_tile<4> at c1) | 1 | 1 | 84.4 MB |
+| 13 | PLE (layer 0): kv_proj 12800×2560 Q8 + ~5 PLE ops | ~6 | ~6 | estimate; layer 0 only |
+| 14 | GDN core: combined packed decode (1 op) + RMSNormGated (1) × 36 | 72 | 72 | `causal_conv1d_recurrent_gated_delta_rule_packed_decode` = 1 fused gfx906 op; prefill/other path not used at decode |
+| 15 | QSA attention + indexer decode | 12×(3–8) | 12×(5–12) | c1 native `run_qsa_decode` plan; **c8 falls off it because `num_tokens <= 4` is false at 8 rows** → generic indexer path; not counted exactly (flag for `profile-decode`) |
+| 16 | norms / residual adds / activation quantizes / copies / fills | ~60–120 | ~100–180 | not traced; estimate |
+| | **counted (1–14)** | **1079** | **1367** | |
+| | **including 15–16 (estimate)** | **≈1.2–1.3 k** | **≈1.5–1.8 k** | |
+
+Notes on the count:
+* The c1 vs c8 delta of counted launches is only **+288** (HC chunking 294→582); the extra QSA
+  generic-path launches and the larger `silu_quant`/gather grids are the rest of the c8 growth.
+* The old "~2000 launches" (`notes/21`, `notes/30`) predates this tree (pre-graph, pre-merged-qkv).
+  The launch *table* must not be priced as `n × 5.9 µs`: measured in-graph costs below run from
+  **1.26 µs** (`fill_` node, `profile-decode` graphbench) through **3.74 µs** (smallest real GEMV) to
+  **9.5 µs** (6-row multivec) — i.e. per-launch cost is kernel-dependent, and the measured plans are
+  the only defensible pricing.
+
+---
+
+## 2. L1 waves / occupancy / per-launch cost (measured)
+
+Tool: `kernels/gfx906_q8/bench/kfusion_bench.cu` (standalone hipcc, no torch, no engine; includes the
+live `mmvq.cuh`). Run `DEV=1`, `results/kernel/kfusion-occ/occ.log`, 23:56–23:58, one card, no other
+workload. `graph` = marginal per-launch cost in a HIP graph: `(t(24 copies) − t(4 copies))/20`,
+events around replay, 7 reps, median. This is the decode step's real per-node cost (~1.26–1.41 µs
+`fill_`/`add_` node dispatch + kernel execution). `eager` = the harness's back-to-back event time
+(host-limited floor ≈ 4.5 µs; not used for pricing). `occ` = `hipOccupancyMaxActiveBlocksPerMultiprocessor`
+on the live kernel; `waves = blocks / (60 × occ)`.
+
+**Occupancy (measured):** generic `mul_mat_vec_q<Q8_0>` (128 thr) **16 blocks/CU → 960 blocks fill**;
+`row_tile<4>` (64 thr) **16 → 960**; `multivec<1,8>` (64 thr) **28 → 1680**.
+
+### 2.1 M=1 — engine uses the generic two-rows-per-block kernel for every N < 2048 (row_tile only N≥2048)
+
+| shape | N×K | blocks | waves / fill 960 | graph µs | GB/s (graph) | eager µs |
+|---|---|---:|---:|---:|---:|---:|
+| GDN `in_proj_qkv` | 1280×2560 | 640 | 0.67 | 8.64 | 403 | 9.83 |
+| GDN `in_proj_z` | 768×2560 | 384 | 0.40 | 6.15 | 340 | 6.97 |
+| GDN `in_proj_b` (or `a`) | 6×2560 | 3 | 0.00 | **3.74** | 4 (floor) | 4.42 |
+| **GDN group** (qkv+z+b+a) | 2060×2560 | 1030 | 1.07 | 12.47 | 449 | 14.42 |
+| QSA `qkv_proj` | 2048×2560 | 1024 | 1.07 | 10.92 | 510 | 12.38 |
+| GDN `out_proj` / QSA `o_proj` | 2560×768 | 1280 | 1.33 | 5.80 | 360 | 7.32 |
+| shared-expert `down` | 2560×640 | 1280 | 1.33 | 6.26 | 278 | 7.23 |
+
+`row_tile<4>` on the same shapes is **not** better at this size (2060: 515 blocks, 0.54 w,
+14.46 µs; 2048: 12.12 µs; out_proj 7.88; down 8.62) — it halves blocks and loses the wave.
+
+### 2.2 M=8 — adopted `VLLM_GFX906_Q8_MULTIVEC=1` → `multivec<1,8>` (1 row/block, 64 thr, 28 blocks/CU)
+
+| shape | blocks | waves / fill 1680 | graph µs | GB/s (graph) | eager µs | generic 8×-re-stream graph µs |
+|---|---:|---:|---:|---:|---:|---:|
+| GDN `in_proj_qkv` 1280×2560 | 1280 | 0.76 | 28.66 | 122 | 30.42 | 41.51 |
+| GDN `in_proj_z` 768×2560 | 768 | 0.46 | 15.74 | 133 | 17.48 | 23.51 |
+| GDN `in_proj_b` (or `a`) 6×2560 | 6 | 0.00 | **9.50** | 2 (floor) | 10.03 | **3.66** |
+| **GDN group** 2060×2560 | 2060 | 1.23 | 37.18 | 151 | 38.52 | 64.30 |
+| QSA `qkv_proj` 2048×2560 | 2048 | 1.22 | 35.23 | 158 | 38.28 | 63.78 |
+| GDN `out_proj` 2560×768 | 2560 | 1.52 | 21.15 | 99 | 22.21 | 28.19 |
+| shared-expert `down` 2560×640 | 2560 | 1.52 | 20.73 | 84 | 21.94 | 27.92 |
+
+Reading: at M=8 the small shards are **latency-bound, not wave-bound**: 1280 blocks at 28 blocks/CU is
+76 % of one fill, yet only 122 GB/s; the multivec block's 8-vector reduction chain dominates and
+`grid=N` has no more parallelism to offer. More blocks would not help; the 6-row case shows the
+opposite failure — **too few blocks** to hide the per-block latency (9.50 vs 3.66 µs for the generic
+24-block grid). Note the **L2 caveat**: arms that repeat one ≤3.5 MB matrix stay resident in the
+4 MB L2; the plan numbers below use the 5.6 MB GDN in-proj working set and are HBM-cold like the real
+step. The 8×-re-stream generic column is also shown because the *existing* grouped-same-type kernel
+has exactly that geometry at M=5..8 (`gguf_mmvq_grid_vecs` returns `nvecs`; combine only for 2..4).
+
+---
+
+## 3. Grouped plan — the decision numbers
+
+Plan = the four GDN in-projections, all K=2560, one activation (`block_input`): 1280+768+6+6 = 2060
+rows, 5.59 MB of weights. "grouped" = one launch over the 2060-row set (the geometry the in-tree
+`mul_mat_vec_q_grouped_same_type` / a grouped-multivec kernel would use). Same harness, same graph.
+
+| plan | M=1 | M=8 |
+|---|---:|---:|
+| 4 separate launches (shipped: generic at M=1, multivec at M=8) | 24.71 µs/layer (eager 34.53) | 88.20 µs/layer (eager 92.20) |
+| 1 grouped launch | **10.48 µs** (eager 12.34) | **34.52 µs** (eager 38.32) |
+| saving / layer | **14.23 µs** | **53.68 µs** |
+| × 36 GDN layers | **−0.51 ms/step** (c1) | **−1.93 ms/step** (c8) |
+| grouped effective GB/s | 535 | 162 |
+| alternative: existing grouped-same-type geometry at M=8 (8× re-stream, 62.92 µs/layer) | — | −0.91 ms/step |
+
+Why c8 is larger than c1: the two 6-row launches alone cost 2×9.5 µs of the 88.2 µs (21 %), and the
+grouped launch also packs the tail waves (0.76 + 0.46 w → 1.23 w). Why c1 is only 0.5 ms: the generic
+shards are already at 340–403 GB/s; the saving is mostly two 3.74 µs launch-floor kernels plus 0.67 w
++ 0.40 w → 1.07 w.
+
+`wide-gemv`'s dense shard mix is slightly off in one place: `out_proj`/`o_proj` are **N=2560, K=768**
+(not 768×2560); at M=8 they measure **99 GB/s** (21.15 µs) and `down` 84 GB/s — i.e. the K≤768
+shapes are the slowest dense launches, not the N≤1536 ones. That is a kernel-geometry gap
+(`WIDE8V4` measured 14.0 µs vs 22.1 µs on `down` in `43` §9.1), owned by the wide-GEMV line, not a
+launch-count fusion.
+
+---
+
+## 4. Ranked candidates (waves-first pricing)
+
+| rank | candidate | launches saved | waves change | measured/predicted step saving | verdict |
+|---|---|---:|---|---|---|
+| **1** | **GDN in-proj 4→1 grouped** (`in_proj_qkv+z+b+a`): existing grouped kernel at M≤4, **grouped-multivec** at M=5..8 | 3/layer × 36 = **108** (both c1/c8) | M=1: 4 launches (0.67+0.40+0+0 w) → 1 launch (1.07 w); M=8: (0.76+0.46+0+0) → 1.23 w; + removes b/a latency floors | **−0.51 ms c1**, **−1.93 ms c8** (L1); −0.91 ms c8 with existing kernel only | **fund build**; only candidate clearing ~1 ms (c8) |
+| **2** | **tiny-N multivec guard** (`row >= 128` before the multivec arm at vecs 5..8): b/a use generic 24-block grid | 0 | 6→24 blocks at M=8 | **−0.42 ms c8** (72 × 5.84 µs); subsumed by #1 | land if #1 is not funded (2 csrc lines) |
+| 3 | MoE 144→96 (fuse silu_quant into w13 or w2) | 48 | **none** — w13 = 960 blocks (1920/2400 wavefronts) at c1, w2 = 12800 blocks; c8 ×8 routes | ≤0.06–0.18 ms | **drop** (no wave gain; de-dup already dropped) |
+| 4 | "Other dense shards" vertical fusion | — | — | **none exists**: QSA qkv 2048 and shexp gate_up 1280 are already one launch; out/o/down are singletons; no second Q8 matrix shares their activation | drop (not possible) |
+| 5 | **QSA native decode at c8** (`num_tokens <= 4` gate → generic indexer path at 8 rows, 12 layers) | unknown | unknown | **not priced here** — lead-requested L1 probe: `run_qsa_decode` at 8 rows vs the fallback; could exceed −1.9 ms | **next probe gap**; flag to `profile-decode` |
+| — | HC 294/582, AR 96 | — | — | `hc-opt` / `ar-fuse` own them; not touched | do not duplicate |
+
+Predicted e2e if #1 lands: `step_c1` 22.0 → **≈21.5 ms**; `step_c8` 57.1 → **≈55.2 ms**
+(140 → ≈145 tok/s aggregate). With #1 via the existing grouped kernel only: c8 ≈56.2 ms.
+
+---
+
+## 5. Implementation — default-OFF (designed; not yet in the tree)
+
+Both pieces are new code behind a new env flag **`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`**
+(unset/0 = shipped behaviour), so a default boot is bit-identical to today.
+
+### 5.1 Python gate (no csrc needed for M≤4; enables the group for all M)
+
+`vllm/model_executor/layers/mamba/gdn_linear_attn.py`, in `GatedDeltaNetAttention`:
+
+* `__init__`: `self._gdn_grouped_mmvq = _env_flag("VLLM_QWEN4EXP_GDN_GROUPED_MMVQ", False) and
+  hasattr(self, "in_proj_qkv") and hasattr(self, "in_proj_b") and not hasattr(self, "in_proj_ba")`
+  (only the split-projection Qwen4Exp path; `create_in_proj_qkvz=False, create_in_proj_ba=False`).
+* `forward`, in the `if hasattr(self, "in_proj_qkv"):` branch, before the four separate calls:
+
+```python
+grouped = None
+if self._gdn_grouped_mmvq and not torch.compiler.is_compiling():
+    from vllm.model_executor.layers.quantization.gguf import (
+        try_grouped_gguf_linear_mmvq,
+    )
+    grouped = try_grouped_gguf_linear_mmvq(
+        hidden_states,
+        [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a],
+    )
+if grouped is not None:
+    mixed_qkv, z, b, a = grouped
+    ba = None
+else:
+    ... existing four calls ...
+```
+
+`try_grouped_gguf_linear_mmvq` already exists (`gguf.py:1794`) and is used by the Qwen3.5 GDN path
+(`qwen3_5.py:571-598`): it caches a plan of the four `qweight`s, quantizes `x` once, and issues one
+`ggml_mul_mat_vec_q8_grouped_same_type` launch returning the four outputs. It refuses by itself when
+`x.shape[0] > mmvq_max_batch` or a layer is not a plain Q8_0 qweight. **At M=1 the split views are
+contiguous** (`torch.is_contiguous()` ignores size-1 dims) so no copy kernel is added; that is why
+the M=1 path is zero-csrc.
+
+### 5.2 csrc: grouped-multivec geometry at M=5..8 (needed for the full −1.93 ms at c8)
+
+**File scope (for `quartermaster`'s build serialisation):** `csrc/quantization/gguf/gguf_kernel.cu`
+(one new Q8_0 kernel + dispatch arming + the `row >= 128` guard) and the two Python files
+`vllm/model_executor/layers/mamba/gdn_linear_attn.py`, `vllm/model_executor/layers/quantization/gguf.py`.
+**No `csrc/rocm/` files, no `csrc/ops.h`, no `csrc/torch_bindings.cpp`** — nothing in `hc-opt`'s or
+`ar-fuse`'s scope; the new kernel is a `static` function in `gguf_kernel.cu` behind the existing
+`ggml_mul_mat_vec_q8_grouped_same_type` op, so there is no binding/TU-list change.
+
+`mul_mat_vec_q_grouped_same_type_cuda` (`gguf_kernel.cu:2147`) always launches the generic
+2-rows/block geometry with `grid.y = vecs` for `vecs > 4`, i.e. it re-streams the weight row 8×. Add
+next to it a Q8_0-only `mul_mat_vec_q8_0_grouped_multivec<scalar_t, 8>` (≈40 lines): the body of
+`mul_mat_vec_q8_0_q8_1_multivec<1,8>` from `mmvq.cuh:306-361` plus the row→matrix pointer selection
+of `mul_mat_vec_q_grouped_same_type` (`row >= cum_n` walk over `n0..n7`); `grid = (total_rows, 1)`,
+64 threads, 1 row/block. Output: to keep the four outputs **contiguous** without copies at M>1,
+write matrix-major segments `[m0: vecs×n0][m1: vecs×n1]…` (base offset `(n0+…+n_{m-1})·vecs`, element
+`base_m + vec*n_m + local_row`). Dispatch: in the `case 8` / top of `ggml_mul_mat_vec_q8_grouped_dispatch`
+when `vecs >= 5 && vecs <= 8 && col % QK8_0 == 0`. In `try_grouped_gguf_linear_mmvq`, when
+`use_same_type_kernel and x.shape[0] > 4`, split the flat output into contiguous `(vecs, n_i)`
+segments instead of `torch.split(out, sizes, dim=-1)` (this also fixes the Qwen3.5 grouped path's
+M=5..8 re-stream, same code). The b/a tiny-row guard (#2) then falls out of the group for GDN; keep it
+as a separate 2-line fallback for any other small-N layer at M=5..8.
+
+### 5.3 Validation ladder (pre-registered)
+
+* L0: `py_compile` the two Python files; `clang++ -x hip -fsyntax-only` on the hipified
+  `gguf_kernel.hip` (same compile gate as `43` §8.1).
+* L1 (reuse `kfusion_bench`): (a) correct output: compare the 4 split outputs of the grouped launch
+  against the 4 separate launches (`maxrel ≤ 2e-3`, family bound; or exact for M=1 since the generic
+  kernel is the same code); (b) the plans above should reproduce −0.5 ms c1 / −1.9 ms c8.
+* L3-cheap: one `bench/quick_probe.py --attach` env-OFF row (baseline) + one env-ON row on the same
+  live server (40 s each), hc-opt/wide-gemv flags forced OFF; expected `step_c1` −0.5 ms, `step_c8`
+  −1.9 ms. Cut rule: **≥ −0.4 ms at c8 after the copies are accounted** else revert to the 2-line
+  guard only.
+
+---
+
+## 6. What is *not* a lever (so it is not re-litigated)
+
+* **QSA qkv_proj / shared-expert gate_up grouping**: already one launch each — the merged qweight
+  path is live (`_get_full_mmvq_shard_weight`). Their M=8 cost (158 / 122 GB/s) is per-kernel
+  geometry, not launch count.
+* **MoE launch consolidation / de-dup**: no wave gain; 0.06–0.18 ms node-only; de-dup 0.41 ms.
+* **`row_tile<4>` for the 768–2060-row shards**: measured *slower* at M=1 (2060: 14.46 vs 12.47 µs,
+  halved blocks) — the expanded-block generic kernel is the right one at this size.
+* **Wide-GEMV (`C_WIDE8*`)**: `43` §9 already priced ≤0.5 ms over multivec; the only remaining dense
+  kernel-geometry gap is K≤768 shapes (`out_proj`/`o_proj`/`down`), where `WIDE8V4` measured 14.0 vs
+  22.1 µs on `down` — a wide-GEMV follow-up (≈0.6 ms c8), not a fusion.
+* **HC / AR**: other owners; the c1 path to 20 ms runs through them, not through ④.
+
+---
+
+## 7. e2e status / next step
+
+No `--attach` row was taken: the shared tree was frozen for `quick-probe` calibration + `shard-strategy`
+A/B and every engine change (Python or csrc) needs a rebuild and a boot, so the e2e delta is
+**predicted only** (−0.5 ms c1, −1.9 ms c8). The patch is prepared behind the default-OFF flag; the
+request to lead is one engine-free build window (~6 min) + one live-server attach where the flag can be
+toggled, or fold both flags into the `hc-opt`/`ar-fuse` window to share the boot.
+
+Artifacts:
+* `results/kernel/kfusion-occ/occ.log` — occupancy + per-shape in-graph/eager cost + plan runs
+  (`kernels/gfx906_q8/bench/kfusion_bench.cu`, `./infra/drun.sh --gpus all -- ./kernels/gfx906_q8/bench/kfusion_bench 1`).
+* `results/kernel/kfusion-2345/l1_m1.{csv,log}` — shipped-kernel M=1 map from the existing
+  `q8_bench` (TP8 shard shapes, `--shapes tp8_gdn_qkv,tp8_768,qk_1536,shexp_up,shexp_down --m 1`).
+* `results/kernel/wide8-2335/l1_q8_0.csv` — `wide-gemv` M=8 arms used for the multivec cross-check.
+* `notes/37_roofline_ledger.md` §2/§7④, `43_wide_gemv.md` §9, `42_hc_opt.md` §1, `38_cheap_validation.md`.
