@@ -434,7 +434,9 @@ budget/AR 11.22/kernel 26.24 and ceilings 433/391/~355–363 unchanged; c4 uncha
 it lands), other pinned FLA `chunk_o`/`kkt`/`solve_tril` **~27 ms at stake** *(rev 5.20:
 **measured away — not a lever**; see below)*, **GDN chunked**
 (re-stated: the old −190 ms ceiling was on the 213 ms base including the 149 ms `chunk_h` that
-the FLA pin already fixed; current GDN chunked ≈86 ms → realistic remaining ceiling **~−60 ms**),
+the FLA pin already fixed; current GDN chunked ≈86 ms *(rev 5.21: **config ceiling ≈ −3.3 ms
+only**; the remaining ~80 ms is kernel-redesign territory, not a ×36 config lever — the "~−60 ms"
+figure is withdrawn)*),
 MoE ≤+14 % (not attempted). The old "2453 − (147+148+190+88) = 1880 → ~2180 t/s" arithmetic and
 the "2039 − (190+88) ≈ 1760 → ~2330 t/s" form are **superseded** by the measured **1957 ms
 anchor − ~55 ms** (report §18.3 wording). **B (QSA multi-row)**: L1 shot running (hard stop
@@ -458,10 +460,37 @@ reverting to pinned `BV=32,w=2` costs **+3.80 ms/layer in chain context → +125
 16x4); the −125 ms `chunk_h` win is the only large pinned-FLA item. *(Caveat: the first baseline
 in a process is 1.91–1.97 ms/layer, CV 4–8 %, vs steady repeat 1.664/1.721 ms, CV 0.1 % — use
 the steady baseline.)* **Consequence for the round-3 parity lane (~55 ms gap):** with the
-pinned-FLA "~27 ms" measured away, the two live levers are **QSA multi-row** (open; −65…−105 ms
-on the current 143 ms → parity crossed if it lands) and **GDN chunked** (re-stated; realistic
-remaining ceiling ~−60 ms → 1957 → ~1897 ms ≈ parity 0.99×); MoE ≤+14 % on top. §0.6④/§7④/§8/
-A.5 updated; the earlier "other pinned FLA ~27 ms" is retracted.
+pinned-FLA "~27 ms" measured away, the only pinned-config-class lever left is **QSA multi-row**
+(open; −65…−105 ms on the current 143 ms → parity crossed if it lands). **GDN chunked is NOT a
+config lever** (rev 5.21): after the `chunk_h` fix it is ≈86 ms, and **config tuning recovers
+only −3.3 ms** (`chunk_o`, not adopted; `recompute_w_u` autotunes 9 configs, BV=64/w=4;
+`kkt`/`merge64`/`solve16` optimal); the remaining ~80 ms sits in `recompute_w_u` 28.2 ms
+(~0.7 TF), `chunk_o` ~14 ms (~2.9 TF) and `chunk_h` ~22 ms (2.4–2.8 TF) = **kernel-redesign
+territory** (like the QSA multi-row rewrite), not a pinned-config/×36 arithmetic lever. MoE
+≤+14 % on top. §0.6④/§7④/§8/A.5 updated; the earlier "other pinned FLA ~27 ms" is retracted;
+the "**~−60 ms** GDN-chunked ceiling" is **withdrawn** as a config claim.
+
+**Rev 5.21 — 2026-12-15 05:55 (GDN-chunked calibration: the "~−60 ms config ceiling" is
+withdrawn; config tuning recovers −3.3 ms only — the other ~80 ms is kernel-redesign
+territory).** `moerepack` (05:50; `notes/33` §15): after the `chunk_h` fix, the remaining GDN
+chunked prefill time is **≈86 ms** = `chunk_h` 16x4 **22.2** + `recompute_w_u` **28.2** +
+`chunk_fwd_o` **17.5** + `merge64` 5.2 + `kkt` 4.6 + `scalar_sigmoid_mul` 6.3 + cumsum 0.3 +
+~2 misc. **Config tuning recovers only −3.3 ms of it**: `chunk_o` best config = −0.095 ms/layer
+→ −3.3 ms total (1.23×, bit-identical, **not adopted** — §15); `kkt`/`merge64`/`solve16` pinned
+already optimal (§15); `chunk_h` is now at BV=16/w=4 (~22 ms of the 86; 0.6 ms/layer at
+~2.4–2.8 TF = 9–10 % of roof); **`recompute_w_u` is NOT pinned** — it autotunes over 9 configs
+and picks BV=64/w=4, so there is no pinned-config lever there. `chunk_o`'s 36-config space was
+swept, so its config headroom is gone too. **Honest framing: GDN-chunked config ceiling ≈ −3.3
+ms; the remaining ~80 ms sits in `recompute_w_u` (28.2 ms, 0.78 ms/layer ≈ 0.69 TF), `chunk_o`
+(~14 ms after best config, ≈2.9 TF) and `chunk_h` (~22 ms, 2.4–2.8 TF) at 1–3 TF — kernel-
+redesign territory, not a pinned-config/×36 arithmetic lever.** If the "~−60 ms to parity"
+arithmetic assumed same-kernels-better-configs, **it does not hold**; it would need new/retuned
+kernels for those three (like the QSA multi-row rewrite). **Consequence for the round-3 parity
+lane (~55 ms gap):** with pinned-FLA measured away and GDN chunked not a config lever, the
+**only pinned-config-class lever is QSA multi-row** (open; −65…−105 ms → parity crossed if it
+lands); a GDN win needs a kernel redesign (up to ~80 ms at stake); MoE ≤+14 % on top. The
+"~−60 ms GDN-chunked ceiling" is **withdrawn**; "GDN chunked ~−60" is replaced by "GDN chunked
+config ceiling ≈ −3.3 ms; ~80 ms kernel-redesign headroom". §0.6④/§7④/§8/A.5 updated.
 
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
@@ -599,12 +628,16 @@ Evidence base:
    if it lands), other pinned FLA kernels **measured away** (`chunk_o` best alternative −3.3 ms
    per prefill, bitwise identical, below e2e noise, not adopted; `kkt`/`merge64`/`solve16`
    already optimal — closed; `chunk_h` reversion costs +125–137 ms, the only large pinned-FLA
-   item), **GDN chunked re-stated** (~86 ms current; realistic remaining ceiling **~−60 ms** →
-   1957 → ~1897 ms ≈ parity — the old −190 ms was on the 213 ms base incl. the 149 ms
-   `chunk_h` that the FLA pin already fixed), MoE ≤+14 % (not attempted). **The two live levers
-   for the ~55 ms are QSA multi-row (open) and GDN chunked (~−60 realistic → ≈parity); either
-   alone reaches/crosses parity.** The old "2453 − (147+148+190+88)" / "2039 − (190+88)"
-   projections are **superseded** by the measured **1957 ms anchor − ~55 ms**. ⑤ fills **closed** (0.8 %). The
+   item), **GDN chunked** ≈86 ms after the `chunk_h` fix (22.2 chunk_h 16x4 + 28.2
+   `recompute_w_u` + 17.5 `chunk_fwd_o` + 5.2 `merge64` + 4.6 `kkt` + 6.3 `scalar_sigmoid_mul`
+   + 0.3 cumsum + ~2) — **config ceiling ≈ −3.3 ms only** (`chunk_o` best config; `recompute_w_u`
+   autotunes 9 configs, BV=64/w=4; `kkt`/`merge64`/`solve16` optimal); the remaining ~80 ms
+   sits in `recompute_w_u` (28.2 ms ≈ 0.7 TF), `chunk_o` (~14 ms ≈ 2.9 TF) and `chunk_h`
+   (~22 ms, 2.4–2.8 TF) = **kernel-redesign territory, not a pinned-config/×36 lever**;
+   MoE ≤+14 % (not attempted). **The only pinned-config-class lever for the ~55 ms is QSA
+   multi-row (open; parity crossed if it lands); GDN needs new/retuned kernels (up to ~80 ms at
+   stake).** The old "2453 − (147+148+190+88)" / "2039 − (190+88)" projections are
+   **superseded** by the measured **1957 ms anchor − ~55 ms**. ⑤ fills **closed** (0.8 %). The
    rev-3 "59–62 tok/s" target is **withdrawn** with ①.
 
 ---
@@ -1238,12 +1271,21 @@ Corrections this table carries:
   identical) are **already optimal — closed**; `chunk_h` reversion confirms **+3.80 ms/layer =
   +125–137 ms** (the −125 ms `chunk_h` win is the only large pinned-FLA item). *(Caveat: first
   baseline in a process 1.91–1.97 ms/layer CV 4–8 % vs steady repeat 1.664/1.721 ms CV 0.1 % —
-  use the steady baseline.)* **GDN chunked** (re-stated: old −190 ms ceiling was on the 213 ms
-  base including the 149 ms `chunk_h` the FLA pin already fixed; current GDN chunked ≈86 ms →
-  realistic remaining ceiling **~−60 ms → 1957 − 60 = 1897 ms ≈ parity 0.99×**), MoE ≤+14 %
-  (not attempted). **With the pinned-FLA "~27 ms" measured away, the two live levers for the
-  ~55 ms are QSA multi-row (open) and GDN chunked (~−60 realistic → ≈parity); either alone
-  reaches/crosses parity.** The old "2453 − (147+148+190+88) = 1880 → ~2180 t/s" arithmetic and
+  use the steady baseline.)* **GDN chunked — NOT a config lever** (rev 5.21 calibration;
+  `moerepack` 05:50): after the `chunk_h` fix it is **≈86 ms** = `chunk_h` 16x4 ~22.2 +
+  `recompute_w_u` 28.2 + `chunk_fwd_o` 17.5 + `merge64` 5.2 + `kkt` 4.6 + `scalar_sigmoid_mul`
+  6.3 + cumsum 0.3 + ~2 misc; **config tuning recovers only −3.3 ms** (`chunk_o` best config
+  −0.095 ms/layer, bit-identical, not adopted; `kkt`/`merge64`/`solve16` pinned-optimal;
+  `chunk_h` already at BV=16/w=4 ~22 ms at 2.4–2.8 TF = 9–10 % of roof; **`recompute_w_u` is
+  not pinned** — it autotunes over 9 configs and picks BV=64/w=4, no pinned-config lever; and
+  `chunk_o`'s 36-config space was swept). The remaining **~80 ms sits at 1–3 TF** in
+  `recompute_w_u` (28.2 ms, 0.78 ms/layer ≈ 0.69 TF), `chunk_o` (~14 ms after best config
+  ≈ 2.9 TF) and `chunk_h` (~22 ms) = **kernel-redesign territory**, not a pinned-config/×36
+  arithmetic lever. **So the "~−60 ms" GDN-chunked ceiling is withdrawn as a config claim**:
+  with pinned-FLA measured away, the only pinned-config-class lever for the ~55 ms is **QSA
+  multi-row** (open; −65…−105 ms → parity crossed if it lands); a GDN win requires
+  new/retuned kernels for `recompute_w_u`/`chunk_o`/`chunk_h` (up to ~80 ms at stake). MoE
+  ≤+14 % (not attempted). The old "2453 − (147+148+190+88) = 1880 → ~2180 t/s" arithmetic and
   the "2039 − (190+88) ≈ 1760 → ~2330 t/s" form are **superseded** by the measured **1957 ms
   anchor − ~55 ms** (report §18.3). **B (QSA multi-row)**: L1 shot running (hard stop 06:45);
   if ≥1.25× → e2e boot ~07:00–07:15; **open with the bound unchanged** in this rev.
@@ -1305,9 +1347,11 @@ attach, S2 −81 ms, TTFT@512 −14.1 ms**; vs fixed-base control (`iso-revert`)
 141.24 / 1668.3 / 2455.2 → **c1 −3.53 / c8 −4.26 ms, prefill +25.3 % / −496 ms**. Gate GREEN;
 batch-8 numerics (prompt 1.23188, b1 repeat True, batch8_med 1.1646, 8/8 coherent).
 **Parity 2093/2190 = 0.955×** (was 0.92×), gap to the 1902 ms yardstick **~55 ms** (S2) / ~57 ms
-(attach); **live levers: QSA multi-row (open, −65…−105 ms) and GDN chunked (realistic −60 ms →
-~1897 ms ≈ parity); pinned-FLA "~27 ms" measured away** (`chunk_o` −3.3 ms bitwise-identical,
-not adopted; `kkt`/`merge64`/`solve16` optimal). **Coherent `tp8prof` trace (128-prompt; §5.2; decode basis `tp8final`/unchanged):** c1 17.99 = 5.93 AR + 3.60 HBM + 2.51
+(attach); **live pinned-config-class lever: QSA multi-row (open, −65…−105 ms → parity crossed if
+it lands); pinned-FLA "~27 ms" measured away** (`chunk_o` −3.3 ms bitwise-identical, not adopted;
+`kkt`/`merge64`/`solve16` optimal); **GDN chunked is not a config lever** — ≈86 ms remaining,
+**config ceiling ≈ −3.3 ms**, the other ~80 ms sits in `recompute_w_u`/`chunk_o`/`chunk_h` at
+1–3 TF = **kernel-redesign territory** (rev 5.21; the "~−60 ms" ceiling is withdrawn). **Coherent `tp8prof` trace (128-prompt; §5.2; decode basis `tp8final`/unchanged):** c1 17.99 = 5.93 AR + 3.60 HBM + 2.51
 nodes + **5.95 kernel (465 GB/s)**; c8 50.47 = 11.22 AR + 9.22 HBM + 3.78 nodes + **26.24
 kernel (270 GB/s)**; build#2 map's c8 kernel block 32.05 (221 GB/s) → 26.24 (270 GB/s, −5.81);
 coherent family map: **hc 11.48, gemm_dense 9.24, norm_elem 5.75, moe 5.28 (routing-dependent),
@@ -1782,7 +1826,7 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | prefill | **prefill_4096 2090.69 t/s / 1959.16 ms** (attach), **S2 4096/256 1957.0 / 1958.8 ms (2093 t/s)**, TTFT@512 447.91 ms — vs `tp8final` 2004.68 / 2043.22 / 2039.0 / 462.02 → **+4.3 % / −84.1 ms (attach), S2 −81 ms, TTFT@512 −14.1 ms**; vs `iso-revert` 1668.27 / 2455.25 → **+25.3 % / −496 ms** | same |
 | decode | c1 **17.956** / c8 **52.382** / agg **152.7** vs `tp8final` 17.867 / 52.195 / 153.27 → **+0.09 / +0.19 ms = noise**; S2 decode 54.8/54.6 vs 54.53 unchanged | same |
 | parity | **pp4096 2093 vs llama.cpp 2190 = 0.955×** (was 0.92×); gap to 1902 ms yardstick **~55 ms** (S2 1957) / ~57 ms (attach 1959.2); old "2453 − (147+148+190+88)" and "2039 − (190+88)" arithmetic **superseded** | same; `notes/99` §18.3 |
-| remaining levers | **QSA multi-row** open (bound −65…−105 ms on the current 12×11.92 = 143 ms; parity crossed if it lands; L1 shot hard stop 06:45, e2e ~07:00–07:15 → rev 5.20); other pinned FLA kernels **measured away — rev 5.20** (`chunk_o` −3.3 ms bitwise, not adopted; `kkt`/`merge64`/`solve16` optimal); **GDN chunked re-stated**: current ≈86 ms → realistic remaining ceiling **~−60 ms** → ≈parity (old −190 ms was on the 213 ms base incl. the 149 ms `chunk_h` the FLA pin already fixed); MoE ≤+14 % (not attempted) | `lead` 05:20; `notes/49` §7; `notes/35` §11; `notes/33` §15 |
+| remaining levers | **QSA multi-row** open (bound −65…−105 ms on the current 12×11.92 = 143 ms; parity crossed if it lands; L1 shot hard stop 06:45, e2e ~07:00–07:15 → rev 5.20); other pinned FLA kernels **measured away — rev 5.20** (`chunk_o` −3.3 ms bitwise, not adopted; `kkt`/`merge64`/`solve16` optimal); **GDN chunked**: ≈86 ms remaining; **config ceiling ≈ −3.3 ms only** (`chunk_o`; `recompute_w_u` autotunes, `kkt`/`merge64`/`solve16` optimal); ~80 ms in `recompute_w_u`/`chunk_o`/`chunk_h` at 1–3 TF = kernel-redesign territory (rev 5.21; "~−60 ms" ceiling withdrawn); MoE ≤+14 % (not attempted) | `lead` 05:20; `notes/49` §7; `notes/35` §11; `notes/33` §15; `moerepack` 05:50 |
 | c8 side | **unchanged** — repack is dense prefill only; decode keeps canonical layout: c8 52.195/52.382, AR 11.22, kernel 26.24, ceilings 433/391/~355–363; c1 unchanged | same; §5.2 |
 | B (QSA multi-row) | **open with bound unchanged** in this rev; L1 shot running; e2e boot if ≥1.25× → row for rev 5.20 | `lead` 05:20 |
 | pending | **P1 row** (reval2 confirm) | `lead` 05:20 |
@@ -1796,4 +1840,14 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | `kkt` / `merge64` / `solve16` | `kkt`: pinned `BK=32,w=2` already best (5 alternatives +0.09…+0.61 ms/layer); `merge64`: w=2 best (w4 +0.27, w8 +0.39; accumulation shift 3.8e-6); `solve16`: w1/w2/w4/w8 identical → **already optimal, closed** | same |
 | `chunk_h` confirmation | reverting to pinned `BV=32,w=2` costs **+3.80 ms/layer in chain context → +125–137 ms**; the −125 ms `chunk_h` win is the only large pinned-FLA item | same |
 | CV caveat | first baseline in a process: 1.91–1.97 ms/layer, CV 4–8 %; steady repeat: 1.664 / 1.721 ms, CV 0.1 % — use the steady baseline | same |
-| consequence | the "other pinned FLA ~27 ms" line is **retracted**; with the round-3 anchor, the two live levers for the ~55 ms gap are **QSA multi-row** (open; −65…−105 ms → parity crossed if it lands) and **GDN chunked** (re-stated; realistic ~−60 ms → 1957 → ~1897 ms ≈ parity 0.99×); MoE ≤+14 % on top | this note §7④/§8 |
+| consequence | the "other pinned FLA ~27 ms" line is **retracted**; with the round-3 anchor, the only pinned-config-class lever for the ~55 ms gap is **QSA multi-row** (open; −65…−105 ms → parity crossed if it lands); **GDN chunked is not a config lever** — ≈86 ms remaining, config ceiling ≈ −3.3 ms, ~80 ms at 1–3 TF = kernel-redesign territory (rev 5.21; "~−60 ms" withdrawn); MoE ≤+14 % on top | this note §7④/§8; `moerepack` 05:50 |
+
+#### Rev 5.21 (2026-12-15 05:55) — GDN-chunked calibration: "~−60 ms config ceiling" withdrawn; config = −3.3 ms, ~80 ms is kernel-redesign
+
+| item | value | source |
+|---|---|---|
+| remaining GDN chunked after `chunk_h` fix | **≈86 ms** = chunk_h 16x4 22.2 + recompute_w_u 28.2 + chunk_fwd_o 17.5 + merge64 5.2 + kkt 4.6 + scalar_sigmoid_mul 6.3 + cumsum 0.3 + ~2 misc | `moerepack` 05:50; `notes/33` §15 |
+| config ceiling | **≈ −3.3 ms only**: `chunk_o` best config −0.095 ms/layer → −3.3 ms total (1.23×, bit-identical, not adopted); `kkt`/`merge64`/`solve16` pinned optimal; `chunk_h` already BV=16/w=4 (~22 ms, 0.6 ms/layer ≈ 2.4–2.8 TF = 9–10 % roof); **`recompute_w_u` not pinned** — autotunes 9 configs, picks BV=64/w=4; `chunk_o`'s 36-config space swept | same |
+| remaining ~80 ms | `recompute_w_u` 28.2 ms (0.78 ms/layer ≈ **0.69 TF**), `chunk_o` ~14 ms after best config (**≈2.9 TF**), `chunk_h` ~22 ms (2.4–2.8 TF) → **1–3 TF kernel-redesign territory**, not a pinned-config/×36 arithmetic lever | same |
+| parity consequence | **"~−60 ms GDN-chunked ceiling" withdrawn as a config claim**: with pinned-FLA measured away, the only pinned-config-class lever for the ~55 ms is **QSA multi-row** (open; −65…−105 → parity crossed if it lands); a GDN win needs new/retuned kernels for `recompute_w_u`/`chunk_o`/`chunk_h` (up to ~80 ms at stake); MoE ≤+14 % on top. A focused `recompute_w_u` L1 config sweep is offered if a slot opens (autotuner already searches 9 configs — low expectation) | `moerepack` 05:50; this note §7④/§8 |
+| edits | rev-5.21 header; rev-5.19 "~−60" flagged; rev-5.20 consequence; §0.6④; §7④; §8; A.5 rev-5.19/5.20 cells + rev-5.21 table; reproducer. No measured number moved; c8/c1 unchanged; B open; P1 pending | — |

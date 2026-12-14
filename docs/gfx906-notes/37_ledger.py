@@ -85,9 +85,14 @@ print("  gap to 1902 ms yardstick: ~55 ms (S2 1957) / ~57 ms (attach 1959.2); ol
 print("  remaining: QSA multi-row OPEN (-65..-105 ms on 143 ms; parity crossed if lands); pinned-FLA")
 print("  '~27 ms' MEASURED AWAY (notes/33 s15 eced184dd7): chunk_o best alt -3.3 ms bitwise identical (not")
 print("  adopted, below noise); kkt/merge64/solve16 already optimal; chunk_h reversion +125-137 ms;")
-print("  GDN chunked re-stated ~86 ms current -> realistic ceiling ~-60 ms -> 1957-60 = 1897 ms ~ parity 0.99x")
-print("  (old -190 on 213 ms base incl. 149 ms chunk_h now fixed); MoE <=+14 %. Two live levers = QSA")
-print("  multi-row or GDN chunked; either alone reaches/crosses parity. c8 unchanged; B open; P1 pending.\n")
+print("  GDN chunked: ~86 ms remaining after chunk_h fix = chunk_h 22.2 + recompute_w_u 28.2 + chunk_fwd_o")
+print("  17.5 + merge64 5.2 + kkt 4.6 + scalar_sigmoid_mul 6.3 + cumsum 0.3 + ~2; CONFIG CEILING ~-3.3 ms only")
+print("  (chunk_o best config bit-identical, not adopted; kkt/merge64/solve16 optimal; chunk_h already 16x4;")
+print("  recompute_w_u autotunes 9 configs, BV=64/w=4). The other ~80 ms sits in recompute_w_u (28.2 ms,")
+print("  ~0.7 TF), chunk_o (~14 ms, ~2.9 TF), chunk_h (~22 ms, 2.4-2.8 TF) = KERNEL-REDESIGN territory; the")
+print("  '~-60 ms' GDN-chunked ceiling is WITHDRAWN as a config claim (rev 5.21). Only pinned-config-class")
+print("  lever for the ~55 ms gap = QSA multi-row (open); GDN win needs new/retuned kernels. MoE <=+14 %.")
+print("  c8 unchanged; B open; P1 pending.\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
