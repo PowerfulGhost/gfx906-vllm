@@ -328,8 +328,12 @@ fill 0.23 / 0.62; moe_route 0 / 0.38; ple 0.03 / 0.04.
   98→134 calls, 21.7 µs/call), **indexer −1.19** (`triton_matmul` 12×112.3 µs →
   `_small_m_gemv` 12×~13 µs), **GDN in-proj ungroup at M>1 +2.08** (`grouped_multivec`
   48×1.83 gone; `multivec` 110→254 calls, 3.19→5.27), **norm_elem +0.43** (quantize
-  158→266), **MoE routing −2.67** (7.95 → 5.28; per-call 108.9→74.4 / 48.7→26.8 µs), plus
-  AR −0.29, nodes +0.98, residual −1.08 → ≈ −6.19.
+  158→266), **MoE routing −2.67** (7.95 → 5.28; per-call 108.9→74.4 / 48.7→26.8 µs),
+  **median-basis residual −1.27** (terms sum −4.54 vs kernel-block Δ −5.81; on the
+  trace-noncol basis 46.12→40.50 = −5.62 the residual is −1.08 — family-median
+  non-additivity, both true on their own bases), then **AR −0.29, nodes +0.98, − fixed-base
+  shift 1.08** (56.66 vs 55.58) → **−5.81 −0.29 +0.98 −1.08 = −6.20 ≈ −6.19** ✓
+  (55.58 −5.81 −0.29 +0.98 = 50.46; 56.66 −6.19 = 50.47).
 * Matrix headline **stays attach c1 17.867 / c8 52.195** (512-in/128-out); the trace's c1
   matches (17.86–18.11 ≈ 17.89) but **c8 50.47 is 1.7 ms lower because μ**.
 **Caveat — c8 MoE is routing-dependent (do not quote 5.28 as a lever):** with coherent,
@@ -390,6 +394,19 @@ moved; `notes/45` final `47c3075b9f` (on `a2d40aa544`), 37 ↔ 45 agree on every
 trigger for any future change is a diagnosed push-8 host-load interaction + a final-config A/B
 row (never tested on `ff25938d2c7d`; regression was on `b4fe2226cb37`); until then AR stays
 measured/trace-based and 37 is final.
+
+**Rev 5.18 — 2026-12-15 05:20 (arithmetic fix in the c8 decomposition; no measured number
+moved).** `profile-decode` caught that the listed c8 terms summed to −4.93, not −6.19: the
+kernel-block decomposition (out_proj −3.19, indexer −1.19, GDN ungroup +2.08, norm_elem +0.43,
+MoE −2.67) sums to **−4.54** vs the stated kernel-block Δ **−5.81** → **median-basis residual
+−1.27**; on the trace-noncol basis (46.12 → 40.50 = −5.62) the residual is −1.08 —
+family-median non-additivity, both true on their own bases. The −1.08 written in the old
+sentence was the **fixed-base shift** (55.58 → 56.66), not a residual. **Clean sum: −6.19 =
+−5.81 (kernel block) − 0.29 (AR) + 0.98 (nodes) − 1.08 (fixed-base shift) → −6.20 ✓**;
+build#2-map basis 55.58 − 5.81 − 0.29 + 0.98 = **50.46** ✓; 56.66 − 6.19 = **50.47** ✓. Fixed in
+the rev-5.15 header, §0.6②, §7② and the A.5 rev-5.15 row. **No measured number moves** (AR
+5.93/7.23/11.22, controls 17.99/50.47, kernel 5.95/26.24, families, budgets, routing caveat
+unchanged).
 
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
@@ -493,8 +510,10 @@ Evidence base:
    21.433 = +0.05). **c1 kernel block 9.21 → 5.60 ms (494 GB/s), c8 33.13 → ≈28.7 ms
    (≈248 GB/s)**; batch-8 numerics GREEN; adopt rows 1–8 + bundle (`notes/47` `9af9aa1094`,
    `tp8final`); **coherent `tp8prof` trace decomposition (128-prompt): c1 −3.49 = out_proj
-   −3.48; c8 −6.19 = kernel block −5.81 (out_proj −3.19, indexer −1.19, GDN ungroup +2.08,
-   norm_elem +0.43, MoE routing −2.67) + AR −0.29 + nodes +0.98 + residual −1.08; c8 MoE 5.28
+   −3.48; c8 −6.19 vs fixed control = kernel block −5.81 (out_proj −3.19, indexer −1.19, GDN
+   ungroup +2.08, norm_elem +0.43, MoE routing −2.67, median-basis residual −1.27) + AR −0.29 +
+   nodes +0.98 − fixed-base shift 1.08 (56.66 vs 55.58; −5.81−0.29+0.98−1.08 = −6.20 ✓);
+   c8 MoE 5.28
    is homogeneous-128-prompt (routing-dependent) — matrix 512-prompt c8 52.20–52.97 carries
    +1.7–2.5 ms in MoE**),
    **norm_elem 3.42 ms** (811 latency-floor nodes), **hc 3.18 ms** (1.9× its roof), plus the
@@ -987,8 +1006,10 @@ collectives, HBM roof and node floor). What the 00:00 phase settled and what the
     c8 −6.19 = kernel block **−5.81** (**out_proj −3.19** (3.97 → ≈0.78 in `_hc_gemv_wide`
     98→134 calls), **indexer −1.19** (`triton_matmul` 12×112.3 µs → `_small_m_gemv` 12×~13 µs),
     **GDN ungroup +2.08** (`grouped_multivec` 48×1.83 gone; `multivec` 110→254 calls),
-    **norm_elem +0.43** (quantize 158→266), **MoE routing −2.67** (7.95 → 5.28)) + AR −0.29 +
-    nodes +0.98 + residual −1.08. **The c8 MoE 5.28 is homogeneous-128-prompt; the 512-prompt
+    **norm_elem +0.43** (quantize 158→266), **MoE routing −2.67** (7.95 → 5.28),
+    **median-basis residual −1.27**) + AR −0.29 + nodes +0.98 **− fixed-base shift 1.08**
+    (56.66 vs 55.58) → −5.81−0.29+0.98−1.08 = −6.20 ≈ −6.19 ✓ (55.58−5.81−0.29+0.98 = 50.46;
+    56.66−6.19 = 50.47). **The c8 MoE 5.28 is homogeneous-128-prompt; the 512-prompt
     matrix c8 52.20–52.97 carries +1.7–2.5 ms in MoE.**
   * **hc 3.18 → 11.50 ms** — 1.9× its c1 byte roof (1.694 ms), 3.4× at c8 (fp16 2-pass); the Q8
     fix measured below gate (lever ①), so this is geometry (down 176–385 GB/s; up-gate
@@ -1624,7 +1645,7 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | family map (ms) | c1 / c8: collective 5.93 / 11.22; hc 3.17 / 11.48; gemm_dense 2.71 / 9.24; norm_elem 3.39 / 5.75; moe_expert 1.26 / **5.28**; gdn 0.68 / 4.23; attention 0.88 / 2.67; other 0.83 / 0.77; fill 0.23 / 0.62; moe_route 0 / 0.38; ple 0.03 / 0.04 | same |
 | budget (128-prompt) | **c1 17.99 = 5.93 + 3.60 + 2.51 + 5.95 kernel (465 GB/s)**; **c8 50.47 = 11.22 + 9.22 + 3.78 + 26.24 kernel (270 GB/s)**; trace noncol−HBM−nodes 7.09 / 27.49; busy_adj−control +1.06 / +1.36 | same |
 | vs build#2 map | c8 kernel block **32.05 / 221 GB/s → 26.24 / 270 GB/s (−5.81)**; c1 9.17 → 5.95; vs `iso-revert` 21.478/56.66: **c1 −3.49, c8 −6.19** | same |
-| decomposition | c1: out_proj (Cijk 3.78 → `_hc_gemv` 0.30; `_hc_gemv_kernel` 98→134). c8 kernel block −5.81: out_proj **−3.19** (3.97 → ≈0.78 in `_hc_gemv_wide`, 98→134), indexer **−1.19** (`triton_matmul` 12×112.3 µs → `_small_m_gemv` 12×~13 µs), GDN ungroup **+2.08** (`grouped_multivec` 48×1.83 gone; `multivec` 110→254, 3.19→5.27), norm_elem **+0.43** (quantize 158→266), MoE routing **−2.67** (7.95→5.28; 108.9→74.4 / 48.7→26.8 µs/call); AR −0.29, nodes +0.98, residual −1.08 | same |
+| decomposition | c1: out_proj (Cijk 3.78 → `_hc_gemv` 0.30; `_hc_gemv_kernel` 98→134). c8 kernel block −5.81: out_proj **−3.19** (3.97 → ≈0.78 in `_hc_gemv_wide`, 98→134), indexer **−1.19** (`triton_matmul` 12×112.3 µs → `_small_m_gemv` 12×~13 µs), GDN ungroup **+2.08** (`grouped_multivec` 48×1.83 gone; `multivec` 110→254, 3.19→5.27), norm_elem **+0.43** (quantize 158→266), MoE routing **−2.67** (7.95→5.28; 108.9→74.4 / 48.7→26.8 µs/call), **median-basis residual −1.27** (terms sum −4.54 vs kernel-block Δ −5.81; trace-noncol basis 46.12→40.50 = −5.62 → residual −1.08; family-median non-additivity); then **AR −0.29, nodes +0.98, − fixed-base shift 1.08** (56.66 vs 55.58) → −5.81−0.29+0.98−1.08 = −6.20 ≈ −6.19 ✓; 55.58−5.81−0.29+0.98 = 50.46; 56.66−6.19 = 50.47 | same; `profile-decode` 05:15 |
 | routing caveat | c8 MoE 5.28 is **homogeneous-128-prompt**; matrix 512-prompt c8 (52.20–52.97) carries **+1.7–2.5 ms** MoE; heterogeneous real 8-stream batch should approach old 7–8 ms; **headline stays attach 17.867 / 52.195; map/arithmetic 128-prompt** (c1 matches; c8 −1.7 ms); attach-row kernel block on final-trace AR/nodes = **≈28.0 ms / 254 GB/s** (control 32.42 / 219) | same |
 | ceilings re-based | AR 11.22: ideal byte set **433** (was 427), shipped dense **391** (386), dense at measured floor **~355–363** (~350–360); +1.5 %, tables keep 11.51 figures as conservative | this note §5.2/§8 |
 
@@ -1648,3 +1669,13 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | note 45 re-based ceilings | **433 ideal / 391 shipped-MULTIVEC / ~355–363 dense-floor** (was 427 / 386 / ~350–360 on 11.51; +1.5 %); **c1 1/(3.60 + 5.93) = 105** (was 103 on 6.07) | `ar-fuse` 05:00; `notes/45` `47c3075b9f` (on `a2d40aa544`) |
 | 37 treatment | tables keep conservative 427 / 386 / ~350–360 / 103 (build#2 AR 11.51 / 6.07); §5.2/§8 quote the re-based 433 / 391 / ~355–363 / 105; 37 ↔ 45 agree on every number | this note |
 | close-out | no open ledger items; only trigger = diagnosed push-8 host-load interaction + final-config A/B row (never tested on `ff25938d2c7d`; regression on `b4fe2226cb37`) | `ar-fuse` 05:00 |
+
+#### Rev 5.18 (2026-12-15 05:20) — c8 decomposition arithmetic fixed (no measured number moved)
+
+| item | value | source |
+|---|---|---|
+| catch | listed c8 terms summed to −4.93, not −6.19; the old sentence conflated a residual with the fixed-base shift | `profile-decode` 05:15 |
+| kernel-block decomposition | out_proj −3.19 + indexer −1.19 + GDN ungroup +2.08 + norm_elem +0.43 + MoE −2.67 = **−4.54** vs stated kernel-block Δ **−5.81** → **median-basis residual −1.27** (trace-noncol basis 46.12→40.50 = −5.62 → residual −1.08; family-median non-additivity; both true on their own bases) | same; `notes/35` §11 |
+| fixed-base shift | **+1.08** = 55.58 (build#2 corrupt) → 56.66 (fixed control); it is NOT a residual | same |
+| clean sum | **c8 −6.19 vs fixed control = −5.81 (kernel block) − 0.29 (AR) + 0.98 (nodes) − 1.08 (fixed-base shift) = −6.20 ✓**; build#2-map basis 55.58 − 5.81 − 0.29 + 0.98 = **50.46** ✓; 56.66 − 6.19 = **50.47** ✓ | this note |
+| edits | rev-5.15 header, §0.6②, §7②, A.5 rev-5.15 row, rev-5.18 header; reproducer; **no measured number moves** | — |

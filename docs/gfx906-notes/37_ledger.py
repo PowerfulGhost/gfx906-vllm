@@ -276,7 +276,9 @@ print("      (Cijk 3.78 -> 0.30; _hc_gemv_kernel 98->134); c8 -6.19 = kernel blo
 print("      out_proj -3.19 (3.97 -> 0.78 in _hc_gemv_wide 98->134), indexer -1.19")
 print("      (triton_matmul 12x112.3 us -> _small_m_gemv 12x~13 us), GDN ungroup +2.08")
 print("      (grouped_multivec 48x1.83 gone; multivec 110->254), norm_elem +0.43 (quantize")
-print("      158->266), MoE routing -2.67 (7.95 -> 5.28); AR -0.29, nodes +0.98, residual -1.08")
+print("      158->266), MoE routing -2.67 (7.95 -> 5.28), median-basis residual -1.27; then")
+print("      AR -0.29, nodes +0.98, - fixed-base shift 1.08 (56.66 vs 55.58) -> -5.81-0.29+0.98-1.08")
+print("      = -6.20 ~ -6.19; 55.58-5.81-0.29+0.98 = 50.46; 56.66-6.19 = 50.47")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
