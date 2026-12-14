@@ -1,9 +1,10 @@
 # 36 — Serving-throughput collapse at concurrency > 1: prefill admission diagnosis & experiment plan
 
 Status: **CPU-side diagnosis complete 2026-12-14 23:10; tooling/provenance frozen 00:05;
-GPU slot pending GO** — 3-boot slot **A → E → B → stop** (ENGINE chain in
-`notes/queue_status.md`, boot contract + lease in `notes/34_gpu_queue.md`; build frozen
-23:41:22, `c81c19213c`, `_C.abi3.so 7d9d98feac9d…`). Owner: `sched-throughput`. Parent
+GPU slot pending GO** — 3-boot slot **A → E → B → stop** on the **TP8** layout
+(`notes/44`: TP2xPP4 wedged, TP8 stands; ENGINE chain in `notes/queue_status.md`, boot
+contract + lease in `notes/34_gpu_queue.md`; current build 00:28, `_C.abi3.so
+b4fe2226cb37…`, code `a154805d8d` — QM's GO carries the hash/expiry). Owner: `sched-throughput`. Parent
 goal: the second-largest remaining opportunity after the decode-step cost
 (`notes/29_e2e_matrix.md` §A.2/§A.4).
 
@@ -362,17 +363,23 @@ follow-up slot is worth it for **D = B+C** (then C, F); if B is null too, the wh
 scheduler line is closed with 3 boots. C, F, G remain pre-registered below so the
 follow-up slot needs no re-design.
 
-**Build frozen for this slot** (23:41:22, `c81c19213c`, combined HC + wide-GEMV build;
-`notes/queue_status.md`): `_C.abi3.so` sha256 `7d9d98feac9d…`, 131 129 968 B, mtime
-23:41:22; `_rocm_C.abi3.so` `e56579e814b8…`; `_C_stable_libtorch.abi3.so` `4d59d2182498…`.
-All arms must run on this build and share its hash; `m36_arm.sh boot` accepts
-`M36_EXPECT_SO_SHA=7d9d98feac9d` and `m36_provenance.py` FAILs the arm if `_C.abi3.so`
-does not match. Every arm's provenance records the three binary hashes + sizes + mtimes,
-the tree code commit, the 3 boot lines and the resolved capture grids; the report FAILs
-the provenance row if they differ from arm A. **Base env for all arms is the adopted
-shipped env** (`notes/38` line 134; `notes/31` §9.7): the 23:10 `BASE_ENV` **plus
-`VLLM_GFX906_Q8_MULTIVEC=1`** — `m36_arm.sh` now carries it; the only env delta per arm
-is B/D's `VLLM_USE_BREAKABLE_CUDAGRAPH=1`.
+**Build for this slot** — the tree rebuilt at 00:28 after the second freeze (commits
+`f81b1bc04b` grouped GDN, `87b5262313` push all-reduce, `a154805d8d` HC dp4a; all
+default-OFF env-gated per `notes/queue_status.md`), `notes/queue_status.md` 00:34:
+`_C.abi3.so` sha256 `b4fe2226cb37…`, 131 199 128 B, mtime 00:27:57; `_rocm_C.abi3.so`
+`3907faadd49c…`; `_C_stable_libtorch.abi3.so` `8abb566cf6c3…`; engine code commit
+`a154805d8d`. (The earlier 23:41 build was `7d9d98feac9d`, 131 129 968 B.) **All arms
+must run on the same build**; `m36_arm.sh boot` accepts `M36_EXPECT_SO_SHA=<hash>` from
+QM's GO and `m36_provenance.py` FAILs the arm if `_C.abi3.so` does not match. Every arm's
+provenance records the three binary hashes + sizes + mtimes, the tree code commit, the 3
+boot lines, TP×PP, and the resolved capture grids; the report FAILs the provenance row if
+they differ from arm A. **Layout: TP8** — `shard-strategy`'s TP2xPP4 boot wedged in GDN
+Triton warmup and was killed; `notes/44` records "TP8 stands" (00:19). **Base env for all
+arms is the adopted shipped env** (`notes/38` line 134; `notes/31` §9.7): `BASE_ENV`
+**plus `VLLM_GFX906_Q8_MULTIVEC=1`**, plus any env that the AR/GDN treatment boots adopt
+before my slot (QM's GO carries the final base env); the only env delta per arm is B/D's
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1`. If the adopted base env changes before GO, all three
+arms use the new base; the comparison is internal to the slot.
 
 All arms use the shipped model/config except the stated delta. Boot with
 `bench/server_restart.sh` on port 8100 (writes startup log + KV/all-reduce witness).
