@@ -34,8 +34,12 @@ was launched in-engine; the change must not be read as validated *or* as refuted
    (attention output) and 48 MoE-output ARs. Every payload is `[T, 2560]` fp16 on the
    same TP group: **5 KB @c1, 20 KB @c4, 40 KB @c8**. They are served by the RCCL
    process group (`Using [] all-reduce backends`; PyNccl is off by default).
-   Outside the 96: **1 PLE AR** at layer 0 (5 KB @c1, inside the graph) and **1 logits
-   all-gather** (62 KB/rank in, 496 KB out @c1, outside the graph).
+   Outside the 96: **1 embedding AR** at the start of the forward (vocab-sharded
+   `token_embd`, 5 KB @c1, trace idx 0), **1 PLE AR** at layer 1 (5 KB @c1; the PLE is
+   `model.layers.1.ple` — the ledger's "layer 0" is 1-based), and **1 logits all-gather**
+   at the end (last collective of the step, trace idx 98: 62 KB/rank in / 496 KB out
+   @c1). That is **98 all-reduces + 1 all-gather = 99 nccl nodes/step**, exactly what
+   `profile-decode`'s FULL-graph trace counts.
 2. **Do the pairs match? Shapes and dtypes: YES. Dependency: NO.** The two payloads per
    layer are *not* independent: `AR_attn(l) → HC combine_and_mix → MoE → AR_moe(l) →
    HC+attn(l+1)` is a strict serial chain. Concatenating the two 5 KB payloads into one
@@ -102,7 +106,8 @@ write down every collective reachable from a decode step (call site → producer
 shape/dtype → communicator). The count is cross-checked two ways: by construction
 (36 + 12 + 48 = 96) and against the only runtime decomposition in existence
 (`notes/31` §9.5: `attn_done` → `experts_post` → `moe_done` per layer), plus the
-`profile-decode` FULL-graph trace (§4).
+`profile-decode` FULL-graph trace (§4), whose **99-node census** (96 layer ARs +
+embedding AR + PLE AR + logits AG) corrected an earlier 97-node draft of this map.
 
 GPU use was coordinated through `quartermaster` and the `notes/34` lanes: one 8-GPU
 PROBE window for the in-graph RCCL L1 (23:54–23:56, after `profile-decode`'s sweep —
@@ -143,16 +148,25 @@ Why 2 per layer and not more (checked in code):
 * The QSA fused MMVQ shortcut (`try_gguf_sigmoid_gated_out_proj_mmvq`) emits the AR from
   `gguf.py:2143` instead of `linear.py:2046`; it is still one AR of the same shape.
 
-### 2.2 The two collectives outside the 96
+### 2.2 The three collectives outside the 96 — 98 ARs + 1 AG = 99 nccl nodes/step
 
-| # | where | collective | shape / bytes | inside graph? |
+The first version of this map had 97 (96 + PLE) and missed the embedding AR.
+`profile-decode`'s trace node census (`/tmp/pd/adjust_B{1,4,8}.txt`) corrected the
+count to **99 = 96 layer ARs + 1 embedding AR + 1 PLE AR + 1 logits all-gather**, and
+placed PLE at **layer 1**, not layer 0 (`model.layers.1.ple` in the boot log; the
+ledger's "layer 0 only" is the 1-based layer number, off by one for a 0-based index).
+That census is how the static map below was verified.
+
+| # | where | collective | shape / bytes | position in step |
 |---|---|---|---|---|
-| 4 | layer 0 PLE: `Qwen4ExpPLELayer.forward` → `ple_embedding` → `_reduce_etp_embeddings` (`common/ngram_embedding.py:173-182`, pinned-host `sync_lookup` call at `:1006`) | TP all-reduce of the vocab-sharded PLE lookup (`[T, ngram_heads, head_dim]`, flattened to `[T,2560]`) | `[T,2560]` fp16 — 5 KB @c1, 40 KB @c8 | **yes** (layer 0 is inside the graph) |
-| 5 | after the graph replay: `LogitsProcessor._gather_logits` (`logits_processor.py:134`, `tensor_model_parallel_all_gather`) | **all-gather** of the vocab-sharded logits (lm_head is `ParallelLMHead`, 248320/8 = 31040 rows/rank) | per rank `[T,31040]` fp16 = 62 KB @c1 in; `[T,248320]` fp16 = 496 KB out | **no** — `compute_logits` runs after the model forward (`gpu/model_runner.py:1076`) |
+| 4 | token embedding, before layer 0: `VocabParallelEmbedding.forward` (`vocab_parallel_embedding.py:596` `tensor_model_parallel_all_reduce`; `token_embd` is vocab-sharded across TP, each token's row is owned by one rank) | TP all-reduce of the partial embedding rows → full `[T,2560]` | `[T,2560]` fp16 — 5 KB @c1, 40 KB @c8 | **first collective of the step** (trace idx 0; the node that absorbs the 13–18 ms graph-launch skew) |
+| 5 | layer 1 PLE: `Qwen4ExpPLELayer.forward` → `ple_embedding` → `_reduce_etp_embeddings` (`common/ngram_embedding.py:173-182`, pinned-host `sync_lookup` call at `:1006`) | TP all-reduce of the vocab-sharded PLE lookup (`[T, ngram_heads, head_dim]`, flattened to `[T,2560]`) | `[T,2560]` fp16 — 5 KB @c1, 40 KB @c8 | inside the layer-1 block (trace: one of nodes 1–96; untagged) |
+| 6 | `LogitsProcessor._gather_logits` (`logits_processor.py:134`, `tensor_model_parallel_all_gather`; after the model forward, `gpu/model_runner.py:1076`) | **all-gather** of the vocab-sharded logits (lm_head `ParallelLMHead`, 248320/8 = 31040 rows/rank; only the last token per request) | per rank `[T,31040]` fp16 = 62 KB @c1 / 496 KB @c8 in; out `[T,248320]` = 496 KB / 3.97 MB | **last collective of the step** (trace idx 98, grid `[2,1,1]`; medians 87.2 / 159.2 / 277.8 µs @c1/c4/c8) |
 
-So the FULL decode graph contains **97 all-reduces** (96 + PLE), and one all-gather per
-step runs outside it. The budget line "96 ARs" is the right order; the PLE AR adds one
-5 KB call at c1 and one 40 KB call at c8.
+So one decode step has **98 all-reduces** (96 layer + embedding + PLE) and **one
+all-gather**; the trace counts 99 nccl nodes, of which the last is the all-gather.
+The embedding AR and PLE AR are each 5 KB @c1 / 40 KB @c8 — the same payload as the
+layer ARs — so "96 ARs" is the right order, but the step actually spends on 98 ARs.
 
 ---
 
@@ -235,21 +249,22 @@ FULL-graph trace (`/tmp/pd/adjust_B{1,4,8}.txt` + `.json`, 01:08–01:12; pdprof
 two-flag base, flag OFF) showed what the **real step** spends: **99 nccl nodes/step;
 collective = 6.07 ms @c1 (26.6 % of busy_adj 22.83 ms), 7.23 ms @c4 (20.3 %),
 11.51 ms @c8 (19.6 %)** — skew-corrected (the first node's 17–19 ms graph-launch skew
-is removed; `scratch/pd_adjust.py`). Per-node median: **46.6 µs @c1, 58.1 @c4,
-97.9 @c8**; steady c1 nodes are 42–50 µs, and the first ~25–30 nodes are inflated
-(80–160 µs @c1, 140–200 µs @c8) as the early collectives absorb the residual
-replay/arrival skew.
+is removed; `scratch/pd_adjust.py`). `profile-decode`'s per-index medians across
+steady steps: **steady nodes idx 31–97 (67 nodes): 46.2 / 56.8 / 97.2 µs @c1/c4/c8**
+(mean 49.8 / 57.4 / 97.5); **early nodes idx 1–30 (30 nodes): 75.0 / 90.9 / 125.2 µs
+median** (mean 81.5 / 143.4 / 184.3 — c1 is only ~+29 µs over steady, c4/c8 carry
+heavier tails with multi-ms residual skew on nodes 1–2 in some steps); **idx 0 is the
+embedding AR carrying the rank-launch skew** (median 13.3 / 17.6 / 13.5 ms; min 72.6 /
+85.0 / 3451 µs). Earlier text here said "first ~25–30 nodes 80–160 µs"; that was
+single-step outliers — the medians above are `profile-decode`'s.
 
 So the two measurements answer different questions:
 * **chain L1 = pure-transfer floor**: no compute between ARs, so no peer-arrival wait;
   36.8 / 48.2 / 78.9 µs per AR. This is what a faster transfer can save.
 * **trace = what the real step pays on rank 0**: transfer + ~10–19 µs/call of
   peer-arrival/compute skew + the early-node inflation. `profile-decode`'s 99 nodes:
-  98 untagged + 1 grid `[2,1,1]`; the last node scales with payload
-  (87.8 → 159.5 → 273.6 µs @c1/c4/c8) and is the logits all-gather, so the count is
-  96 ARs + PLE AR + the logits all-gather + one more post-model collective
-  (`profile-decode` to name the last; `roofline-model`'s notes/37 rev 5 reads it the
-  same way).
+  **96 layer ARs + embedding AR (idx 0) + PLE AR (layer 1) + logits all-gather (idx 98,
+  grid `[2,1,1]`)**, i.e. 98 ARs + 1 AG (§2.2).
 * **Use the trace for the step budget** (profiled busy_adj 22.83 vs unprofiled 21.56 at
   c1 ⇒ a few % of profiler overhead; read 6.07/11.51 as ±5–6 %). With the two-flag
   shipped base and the **shipped MULTIVEC dense set at c8** (7.094 GB → 9.22 ms;
@@ -270,17 +285,21 @@ So the two measurements answer different questions:
   @c1 / ~0.37 ms @c8, so the pure wait is ~2.3 / ~3.6 ms; the early-step inflation is
   part of it). So:
   - **a faster transport can save ~2.2 ms @c1 / ~5.3 ms @c8** (`99 × (36.8 → ~15)` and
-    `99 × (78.9 → ~25)`), and nothing more — the arrival wait is not removed by a
-    faster kernel;
+    `99 × (78.9 → ~25)`) — the **conservative transfer-only** bound; the arrival wait
+    is not removed by a faster kernel;
+  - **a one-shot push may also recover part of the early-node premium** (it shortens
+    per-hop flag propagation): early nodes are +29 µs × 30 ≈ 0.9 ms @c1 and
+    +30–80 µs × 30 ≈ 1–2.4 ms @c8 over steady per `profile-decode`, so the optimistic
+    ceiling with early-node recovery is **~3.1 ms @c1 / ~6.5–7.7 ms @c8**; the peer
+    *compute/launch* skew itself does not go away;
   - **the arrival wait is a separate lever** (~2.5 ms @c1 / ~3.9 ms @c8): ranks reach
-    each AR at different times and the early arriver spins. At decode the first ~25–30
-    nodes are inflated after the 17–19 ms replay skew; at prefill the long tail may be
-    the same skew or the logits all-gather (`lead`'s P4 distribution: 99 collectives =
-    ~67 at 1.8–2.8 ms + ~25 at 3.4–34 ms, p90 17.9 ms). If the skew dominates, the
-    cheapest fix may be **stream ordering / replay alignment** (or removing the graph
-    launch skew), not transport — a future reader should not spend a day on transport
-    alone. `profile-decode` was asked to separate skew from transfer by node position
-    and kernel identity.
+    each AR at different times and the early arriver spins. At decode the early nodes
+    (idx 1–30) are inflated after the 13–18 ms launch skew at idx 0; at prefill the
+    long tail is the same effect, larger (P4: 99 collectives = 68 at 0.31–2.8 ms,
+    median 2.24 ms = the 20 MB ARs at 9.4 GB/s, + 31 at 3.4–34 ms of peer-arrival skew,
+    interleaved not late). If the skew dominates, the cheapest fix may be **stream
+    ordering / replay alignment** (or removing the graph-launch skew), not transport —
+    a future reader should not spend a day on transport alone.
   - A hypothetical concat would save ~48 × 46.6 ≈ 2.2 ms @c1 / 48 × 97.9 ≈ 4.7 ms @c8
     (still dead, §3).
 
@@ -540,7 +559,8 @@ Per-AR timing and the step delta both remain open; AR stays default-OFF.
   @c8** (what it cannot). The skew is a separate lever (stream ordering / replay
   alignment; early-node inflation after the 17–19 ms graph-launch skew; prefill tail
   per lead's P4 distribution). A faster transport alone therefore caps out at the
-  ~2.2/5.3 ms split above.
+  ~2.2/5.3 ms split above, or ~3.1/6.5–7.7 ms if a one-shot push also shortens the
+  early-node flag propagation (`profile-decode`'s optimistic ceiling).
 * **Push-8 is built, default-OFF, and unmeasured in-engine**: L1 timing invalid (§7),
   e2e aborted on a cold-cache load (§8). Correctness is good at the operator level
   (order-exact, 8-rank identical, ≤1 ULP from RCCL). It has **not** been shown to be
