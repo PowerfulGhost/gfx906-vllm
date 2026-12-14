@@ -343,6 +343,30 @@ is a code-reading prediction, stated as such.
    backend where A's use `[]`). Cheap to include in the same retry boot's flag set only if the
    first (skip-warmup) probe does not already identify the locus.
 
+### 4.5 Post-decision baseline update (00:51, after the B failure — does not change the verdict)
+
+While this note was being written, the team adopted a **second flag into the canonical env**
+(`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`, next to the already-adopted `VLLM_GFX906_Q8_MULTIVEC=1`) and
+booted the new canonical TP8 reference (`results/scoreboard.csv`, label `kfusion-gdn`, utc
+2026-12-14T16:51Z, boot mode): tree `41b5b24f87`, `env_sha=83b30def`, binary
+`_C.abi3.so b4fe2226cb37` (the 00:27 combined build), KV 584,612:
+
+| current canonical TP8 row | value |
+|---|---:|
+| `step_c1_ms` | **21.43** |
+| `step_c8_ms` | **55.58** (agg 143.94 tok/s) |
+| `prefill_4096_tok_s` | 1666.5 |
+| `ttft_512_ms` | 492.6 |
+
+**This does not change anything in §4/§5.** A was the *correct* control for the B attempt: both
+arms were to run on one binary (`7d9d98feac9d`) with the env mirrored exactly (MULTIVEC-only +
+PP warmup for B). B never produced a server, so no cross-env comparison was ever made; the
+INVALID class rests on the boot failure, not on a number. For the record: the current canonical
+TP8 baseline is ~2 % faster at c8 than tonight's A control (55.58 vs 56.74 ms), so any future
+shard-layout retry must mirror the **then-current** canonical env and repeat the A′ control on the
+same binary/env as B′ (the scoreboard's `env_sha`/`env_delta`/`binary_c` columns make that
+auditable — this is exactly the discipline `notes/38` now spells out).
+
 ---
 
 ## 5. Decision and recommendation
@@ -355,9 +379,11 @@ Per the rule: **TP8 stays as the serving config. There is no evidence to switch 
 
 ### 5.1 Recommendation
 
-1. **Serving config unchanged: TP8 (8 ranks) + MULTIVEC** (`notes/29` §P env + `Q8_MULTIVEC=1`).
-   Tonight's measured control on that config: c1 step **21.98 ms**, c8 step **56.74 ms**,
-   **141.0 tok/s** pure-decode aggregate, prefill@4k **1669 t/s**, TTFT@512 **495.6 ms**.
+1. **Serving config unchanged: TP8 (8 ranks) + the adopted flags** (`notes/29` §P env +
+   `Q8_MULTIVEC=1`, and — after this A/B — also `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`). Measured
+   controls: at A/B time (MULTIVEC only) c1 step **21.98 ms**, c8 **56.74 ms**, **141.0 tok/s**,
+   prefill@4k **1669 t/s**, TTFT@512 **495.6 ms**; current canonical two-flag row (§4.5):
+   **21.43 / 55.58 ms / 143.94 tok/s / 1666.5 t/s / 492.6 ms**.
 2. **Close the topology argument.** The L1 matrix rules out the switch-locality story as a reason
    for TP2×PP4: same-switch is +4.5 % on bulk P2P and identical at the 5 KiB class the collectives
    use. Do not justify shard changes with `lspci` topology; the surviving arguments are rank-count
