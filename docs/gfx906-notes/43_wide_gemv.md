@@ -503,3 +503,17 @@ existing multivec arm on the e2e-relevant mix (6.17 vs 5.07 ms).**
   table (`tp8_gdn_qkv`, `tp8_768`, `tp8_lm_head`, `tp8_ple`).
 * Wrapper/report: `scratch/wide8_l1.sh`, `scratch/wide8_report.py`.
 * Tree: commit `d45376ad02` (kernel + dispatch + this note), default OFF; no e2e boot was run.
+
+### 9.6 Scoreboard context (2026-12-15 00:51) — verdict unchanged
+
+The adopted serving env now carries **both** flags (`VLLM_GFX906_Q8_MULTIVEC=1` +
+`VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1`); the reference row `kfusion-gdn` (row 4, binary
+`b4fe2226cb37`, SHA `41b5b24f87`, env_sha `83b30def`) is c1 **21.43 ms** / c8 **55.58 ms**
+(agg 143.94) / prefill_4096 1666.5 / TTFT512 492.6 / KV 584,612, and the c8 band is
+**54.5–56.5 ms**. The comparison target for this lever is therefore **55.6 ms, not 60.0**: the
+L1 dense headroom (4.78 vs 5.07 ms read-once, ≤0.5 ms e2e after the measured L2 masking) is
+still below the band, so **NO-GO stands**. No `wide8` scoreboard row was requested and
+`VLLM_GFX906_Q8_MULTIVEC_WIDE` stays 0; the null-result row command, if ever wanted for the
+record, is
+`MATRIX_GPU_WINDOW=1 python3 bench/quick_probe.py --label wide8 --note "agent=wide-gemv wide8" --extra-env 'VLLM_GFX906_Q8_MULTIVEC_WIDE=1'`
+(prediction: c8 inside 54.5–56.5 ms, not detectable).
