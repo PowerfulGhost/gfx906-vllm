@@ -1,10 +1,9 @@
 # 30 — Cudagraph A/B at TP8: plan, mechanism, risks (results appended when the board is free)
 
-Status: **planned, not started** — `matrix2` owns the board (baseline matrix + 4 A/B arms,
-frozen config `--max-model-len 262144 --max-num-seqs 8 --max-num-batched-tokens 4096`).
-This note is the plan and the code-level risk survey; §6 is the results placeholder.
-Owner: agent `tp8-trace`. Date: 2026-12-14 08:20 (Asia/Shanghai). Tree `gfx906-opt` @
-`2bcc79abd6` (pynccl skipped by default on gfx906).
+Status: **both arms run, arm B wins** — measured 2026-12-14 09:20-09:38 on the frozen
+config (`--max-model-len 262144 --max-num-seqs 8 --max-num-batched-tokens 4096`), board
+released by `matrix2`. §6 has the results. Owner: agent `tp8-trace`. Tree `gfx906-opt` @
+`85873c9833` (pynccl skipped by default + the 3-row HC GEMV fix).
 
 ## 1. Where we are
 
@@ -89,7 +88,7 @@ resolved `compilation_config` line (`cudagraph_mode`, `cudagraph_capture_sizes`,
 profiling/warmup run took`, `Capturing CUDA graphs (PIECEWISE|FULL): …/…`, `GPU KV cache
 size`, and `Model loading took`.
 
-**Arm B (fallback / diagnostic) — graphs without compile.**
+**Arm B — graphs without compile (measured winner, §6).**
 ```bash
 MODE=real NAME=cg-b EAGER=0 WT=0 UNMAP=1 HSATOOLS=0 \
   MAXLEN=262144 MAXB=4096 MAXSEQS=8 EXEC_TIMEOUT=5400 \
@@ -99,7 +98,7 @@ MODE=real NAME=cg-b EAGER=0 WT=0 UNMAP=1 HSATOOLS=0 \
 No Inductor (no 111 s compile), capture only the decode forward. This isolates "launch
 overhead" from "compile" and is the mode the fork's own expert-graph path targets.
 
-**Arm C (only if capture fails inside the PLE/HC/QSA region)**: run the same arm with
+**Arm C (only if FULL capture had failed inside the PLE/HC/QSA region — it did not)**: run the same arm with
 `-cc.cudagraph_mode=PIECEWISE` (skip FULL decode capture; piecewise graphs still collapse
 the per-layer launches), and/or add a worktree guard that serialises the failing op on the
 current stream during capture. Any code change goes in `scratch/wt-cg` with the built
@@ -119,10 +118,45 @@ current stream during capture. Any code change goes in `scratch/wt-cg` with the 
 Not a risk (already measured): the old 13 s warmup — pynccl is skipped; `WT=1` Dynamo
 failure — arms run `WT=0`.
 
-## 6. Measurement and acceptance
+## 6. Results (measured 2026-12-14 09:20-09:38)
 
-Per arm, one 512-id request with `max_tokens=128`, greedy, `ignore_eos`, streaming; record
-TTFT, median/min/max inter-token gap, tok/s, text, and the boot's capture lines.
+Protocol: frozen config, `WT=0`, 512 exact ids x 128 out greedy, streaming; two runs per
+arm after a 64x8 warmup. Eager baseline from `matrix2` on the same config: **TPOT
+77.64 ms, 12.93 tok/s, warm TTFT 492.9 ms**.
+
+| arm | capture | warm TTFT | TPOT p50 (run1 / run2) | decode tok/s |
+|---|---|---|---|---|
+| eager baseline (`--enforce-eager`) | — | 492.9 ms | 77.64 ms | 12.93 |
+| **A**: default compile + `FULL_AND_PIECEWISE` | PIECEWISE 5/5 in 36 s (cold) + 5/5 in 4 s; FULL 2/2 in 2 s + 4/4 in 3 s | 0.4994 s | **54.92 / 55.25 ms** | 18.206 / 18.106 |
+| **B**: `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]` | FULL **2/2 in 9 s**, then **4/4 in 2 s**; **no PIECEWISE pass, no Inductor** | 0.4924-0.5005 s | **21.96 / 22.09 ms** | **44.815 / 44.469** |
+
+Arm A resolved config: `cudagraph_mode=FULL_AND_PIECEWISE`, `cudagraph_capture_sizes=
+[1,2,4,8,16]`, `decode_cudagraph_capture_request_sizes=[1,2,4,8]`,
+`max_cudagraph_capture_size=16`; KV **554,893** tokens (2.12x @262144); 3.12 GiB free.
+Arm B resolved config: `cudagraph_mode=FULL_DECODE_ONLY`, `cudagraph_capture_sizes=
+[1,2,4,8]`; KV **584,612** tokens (2.23x @262144); 3.32 GiB free; `Model loading took
+20.31 GiB`, zero offload; both arms `Using [] all-reduce backends` + the gfx906 witness.
+Boot to healthy: ~5 min both (load ~2.5 min + 37-39 s forward warmup + capture); arm A
+adds the Inductor compile (111 s of it was in the failed 07:2x arm; the second round of
+piecewise capture here was 4 s because the compile cache existed).
+
+**Reading.**
+- **Arm B is the production mode**: 22.0 ms TPOT = **3.53x the eager baseline**, 2x arm A,
+  **~0.96x llama.cpp's 46.2 tok/s**, and it needs no torch.compile (faster boot, no Dynamo
+  fragility). The fork's own `use_gfx906_gguf_expert_graph` already requires `mode=NONE` +
+  `FULL`/`FULL_DECODE_ONLY`, so this is the intended combination.
+- **Why B beats A by 2.5x**: with `mode=none` the entire decode forward is one FULL graph
+  replay (the whole model, all 48 layers). Under `FULL_AND_PIECEWISE` with compile, decode
+  is dispatched through piecewise segments plus the eager splitting ops (QSA indexer, GDN
+  core, PLE short conv), so arm A only removed part of the launch cost — my 45 ms
+  threshold was met only by B.
+- **Honest score**: 22.0 of the eager 77.6 ms is gone (72 %), not 29 %. Of the remaining
+  22 ms, ~6.5 ms is the 96 all-reduces (96 x ~68 us), so ~15 ms is graph-replay compute +
+  engine per-step CPU. The first decode step after prefill is slower (max gap 44 ms) and
+  is a transition cost, not steady state.
+- **The PLE side-stream risk did not apply**: the AMD PLE has no prefetch stream (§3); the
+  real risks that did not materialise were RCCL collective capture (worked in both arms)
+  and the eager capture of the PLE/QSA/GDN custom ops (worked under FULL).
 
 | outcome | reading |
 |---|---|
@@ -139,6 +173,26 @@ cudagraph_capture_sizes=[1,2,4,8])` coerces correctly (`mode=NONE`,
 is valid. The resolved `max_cudagraph_capture_size` / `decode_cudagraph_capture_request_sizes`
 are set during engine arg processing — **read them from the boot's `compilation_config`
 line**, do not assume.
+
+## 6c. Next round (queued, not started): where the remaining 22 ms goes
+
+Do this **after** the matrix re-baseline on the shipped config and after the concurrency
+fix has been verified at M4/M8 (that changes the batch shapes the graphs see).
+
+1. **Price the 96 all-reduces inside arm B**: boot the same arm with
+   `VLLM_GFX906_AR_PROBE=1` (do **not** use `WT=1` — its `torch.cuda.synchronize` per
+   marker would serialise the graph replay and destroy the measurement). Expected ~6.5 ms
+   of the 22 ms; record host vs device per call and the per-layer total.
+2. **Split the rest** into graph-replay device time vs engine per-step CPU: with no
+   compile in this mode, an `nsys`/`rocprof` timeline is the direct tool if the tracer can
+   be made to run (rocprofv3 was unavailable earlier, ptrace refused); otherwise infer
+   from (a) AR probe total, (b) client inter-token gaps, (c) a request with a trivial
+   output to hold the engine path constant.
+3. Only if the ARs are the dominant remaining term: revisit the collective (e.g. reduce
+   count or payload, or a slower-but-capturable variant) — but that is a transport change,
+   and `ar-perf` already showed the RCCL roof, so the win there is limited to ~6.5 ms.
+4. Keep testing correctness: identical greedy text between eager and arm B for the same
+   prompt must hold before shipping (it did on both runs above).
 
 ## 7. Coordination
 
