@@ -726,34 +726,26 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 
 ## 17. The second optimization round — results in one table
 
-> **⚠ HOLD (2026-12-15 02:47 → report cut): the round's final row is blocked on a batch-8
-> decode-output defect; the final matrix has not run.** On all three recent boots
-> (`gdn-outproj`, `hc-mmq`, `qsa-maxm`) **and on the no-extra-flags legacy-grid isolation boot
-> `iso-legacy`**, batch-8 decode output is corrupted: per-stream batch-8 PPL 2.5–93 vs 1.07–1.31
-> on the pre-build#2 control (A), with degenerate texts, while prompt PPL, teacher-forced NLL and
-> batch-1 PPL are exactly on baseline. **Root cause (confirmed 02:52): build#2's default-on
-> `try_grouped_gguf_linear_mmvq` rows-5–8 output-split bug** — grid- and flag-independent; the
-> `[1..8]` grid, MULTIVEC, GDN_GROUPED and the prefill levers are **exonerated**. **Root cause found (03:06): build#2's
-> csrc grouped-multivec arm writes matrix-major output and ignores `dst_stride`/`row_offset`; that
-> arm lives in `ggml_mul_mat_vec_q8_grouped_dispatch`, which is **shared with the sharded same-type
-> dispatch** (`ggml_mul_mat_vec_q8_sharded[_out]`), so every sharded same-type Q8 group at vecs
-> 5–8 was corrupted, **independent of any env flag** — exactly the observed rows-5–8,
-> build-specific, flag/grid-independent corruption. The csrc is reverted to the pre-fusion state
-> (`d8c175c0f0`, `git diff f81b1bc04b^ == 0`) and a **rebuild is in progress** (new `.so`); the
-> Python fix `95bee55420` is kept (grouped GDN in-proj only at M=1 via the pre-existing generic
-> grouped kernel — c1 −0.54 ms retained). Verify boot + numerics + final matrix to follow on the
-> rebuilt binary. The two earlier attributions (grid/flags, then grouped-op Python split) were
-> **tested and rejected** by `iso-legacy` / `iso-fix` / `iso-nogdn`, in that order. **Consequence for the adopted
-> row: the grouped path's c8 timing win (−0.4…−0.9 ms) is withdrawn pending the gate; c1 keeps
-> the −0.54 ms M=1 win; the `kfusion-gdn` c8 timing (55.58 ms) stands but its c8 decode outputs
-> were never gated and are void (iso-legacy reproduces corruption on that config).** A clean
-> bisect boot + re-run are needed before the final matrix. **The levers and timings in
-> §17–§18 are measured and stand as timings (c1/prefill timing trustworthy; c8 step timing is
-> device time but its outputs are invalid), while every c8 decode output/NLL/coherence number of
-> a build#2 row is void.** `<<FINAL_HOLD_STATUS>>` This block supersedes any "adopted/final"
-> wording below: rows 5–6 of §17.2 and the final-canonical row of §17.1 are **provisional
-> candidates pending the fix + clean numerics**. The defect, evidence, root cause and process
-> change are recorded in §19.3 and §21.6.
+> **✓ BATCH-8 DEFECT RESOLVED (03:17) — final matrix runs on the fixed binary.** The batch-8
+> decode corruption found at 02:47 was **build#2's `.so` bug**: the new csrc grouped-multivec arm
+> added in `f81b1bc04b` lives in `ggml_mul_mat_vec_q8_grouped_dispatch`, which is **shared** with
+> the sharded same-type dispatch (`ggml_mul_mat_vec_q8_sharded[_out]`); it ignores
+> `dst_stride`/`row_offset` and writes matrix-major output, so **every sharded same-type Q8 group
+> at vecs 5–8 was corrupted, independent of env flags** (grid exonerated by `iso-legacy`,
+> `GDN_GROUPED` by `iso-nogdn`, the two Python paths by `iso-fix`; a first Python-only "fix"
+> `95bee55420` did not help, it was a wrong hypothesis). **Fix `d8c175c0f0`:** revert
+> `csrc/quantization/gguf/gguf_kernel.cu` to the pre-fusion state (`git diff f81b1bc04b^ == 0`),
+> keep the Python `95bee55420` (grouped GDN in-proj only at M=1 — the −0.54 ms c1 win; its c8
+> guard/grouped timing wins are dropped), **rebuild**, and verify: `iso-revert` (two-flag base +
+> `[1..8]`, rebuilt `.so` `ff25938d2c7d2b38…`, `vllm-0.1.dev12580+gd8c175c0f`) is **numerically
+> clean** — prompt 1.231880, batch1 1.167915 (exact baseline), batch-8 PPL [1.11, 1.13, 1.13, 1.27,
+> 1.23, 1.15, 1.16, 1.18] median **1.151875 = the previous clean arm3 value**, first-divergence
+> baseline pattern, coherent texts — and its timing is the **new fixed-binary control**:
+> c1 21.48 / c8 **56.66** / agg 141.2 / prefill 1665 / TTFT@512 493.2 (`<<FINAL_HOLD_STATUS>>`).
+> **Every pre-fix build#2 timing row at batch 8 is c8-void and is re-measured on this binary by
+> the final matrix** (c8 baseline re-baselined from the old 54.5–56.5 band to ~56.6; `--check`
+> windows pinned to `kfusion-gdn` are stale). All c8 numbers in §17/§18 from pre-fix boots are
+> marked/treated as void below; c1 and prefill timings stand (batch-1/prompt were clean).
 
 > **Scope.** §17–§22 cover the second optimization round: **2026-12-14 22:00 → 2026-12-15 09:00**
 > (the first servable matrix was §15/§16; this round started from it). Everything here is
@@ -905,7 +897,7 @@ round-2 row had to satisfy (`notes/34` boot contract; `notes/38` §4 provenance)
 | field | value |
 |---|---|
 | engine tree | `gfx906-vllm` @ `gfx906-opt`, serving HEAD **`<<FINAL_HEAD>>`**; engine sources (last commit touching `csrc/ vllm/ tests/`) **`<<FINAL_ENGINE_COMMIT>>`** |
-| compiled extension | `_C.abi3.so` sha256 **`<<FINAL_SO_SHA>>`**; `_rocm_C.abi3.so` sha256 `<<FINAL_ROCM_SO_SHA>>`; full 7-file manifest audited against `scratch/build_manifest_*.txt` |
+| compiled extension | `_C.abi3.so` sha256 **`<<FINAL_SO_SHA>>`**; `_rocm_C.abi3.so` sha256 `<<FINAL_ROCM_SO_SHA>>`; full 7-file manifest audited against `scratch/build_manifest_*.txt`. The round-2 fix binary is `_C` `ff25938d2c7d2b38cda3b9ba64badc939e255dfc6852c118834fcead624e0e50` (131,145,368 B, 03:11) / `_rocm_C` `6997287e…`, installed `vllm-0.1.dev12580+gd8c175c0f`; every pre-fix build#2 row is c8-void |
 | container image | `gfx906-py:v2` `sha256:a5c7b6498b2f8abfaf3979780f9a54c96ea74b0c5e1b9e31858bf307863df81f` (`notes/29` §B.1) |
 | weights | `/home/powerfulghost/qwen38-flash-next/models/Q8_0/Qwen3.8-Flash-Next-Q8_0-0000{1..6}-of-00006.gguf`, 188.2 GB, 1224/1224 tensors mapped (`notes/09`); MTP rows use the fused 178 GiB `Q8_0_with_mtp_layer/…_with_mtp.gguf` |
 | env (verbatim) | `<<FINAL_ENV_BLOCK>>` |
@@ -1185,7 +1177,7 @@ a clean run.**
 | **`iso-legacy`** (two-flag only, **legacy `[1,2,4,8]`**, no extra flags — isolation boot) | build#2 | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[4.03, 32.94, 2.54, 6.54, 3.60, 11.33, 2.77, 1.67]** | degenerate (`0/24-0-1-1-25…client-cep-client…`, `Any 1. Any 1. Potly:…`) |
 | **`iso-fix`** (two-flag + `[1..8]`, tree `95bee55420` = first fix) | build#2 + fix | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[3.20, 90.62, 2.66, 3.09, 1.23, 11.68, 4.20, 2.52]** | degenerate, same strings as `iso-legacy` (`cep cepcep bread…`, `Any 1eckeckes…`, `0/vlllex-v-v-v…`) |
 | **`iso-nogdn`** (MULTIVEC only, **no `GDN_GROUPED_MMVQ`**; `[1..8]`, tree `f2e1290cac`) | build#2 | prompt 1.231880, batch1 1.167915 = **exact** baseline | **[3.20, 90.62, 2.66, 3.09, 11.68, 4.20, 2.52, 1.23]** — *same values as `iso-fix`, permuted* | degenerate, same strings |
-| `iso-fix2` (rebuilt `.so` from `d8c175c0f0`, csrc reverted) | build#2 csrc reverted | — | *pending at report cut* `<<FINAL_HOLD_STATUS>>` | — |
+| **`iso-revert`** (rebuilt `.so` `ff25938d…` from `d8c175c0f0`, csrc reverted; two-flag + `[1..8]`, HEAD `60e6e66ce5`, KV 584,168) | fixed binary | prompt 1.231880, batch1 1.167915 = **exact baseline** | **[1.11, 1.13, 1.13, 1.27, 1.23, 1.15, 1.16, 1.18], median 1.151875 = previous clean arm3 value**; first-div [49,27,49,4,27,4,4,4] = baseline pattern | **coherent** (real vLLM docs/SPDX/`<think>` text) |
 
 * **What the evidence pins down.** `iso-legacy` (two-flag only, **legacy `[1,2,4,8]` grid**, no
   extra flags, build#2) **still corrupts batch-8 output** — the capture grid is exonerated; the
@@ -1206,8 +1198,13 @@ a clean run.**
 * **What is exonerated now:** the `[1..8]` grid (`iso-legacy`), the grouped-op output split and
   the grouped GDN path (`iso-fix`), and `GDN_GROUPED_MMVQ` itself (`iso-nogdn`: still corrupt;
   its batch8 list is the *same values permuted* as `iso-fix`, i.e. deterministic and
-  env-independent). The common remainder of the corrupt boots is **build#2 `.so` +
-  `Q8_MULTIVEC=1`** (the old `.so` + MULTIVEC control A is clean).
+  env-independent). The common remainder of the corrupt boots was **build#2 `.so` +
+  `Q8_MULTIVEC=1`** (the old `.so` + MULTIVEC control A is clean), and the csrc revert + rebuild
+  (`iso-revert`) is **clean** — see the row in the table above; the csrc shared-dispatch arm is
+  the cause and the rebuilt binary `ff25938d…` is the fixed baseline. **Timing consequence:** the
+  fixed-binary control is c8 **56.66 ms** (vs 55.58 on the corrupt build): the grouped-GDN c8
+  guard/grouped wins (L1 −0.42 / −1.7…−1.9) are gone with the csrc revert; c1 keeps the −0.54
+  grouped M=1 win. All pre-fix c8 timing rows are re-measured on this binary by the final matrix.
 * **Root cause, confirmed 03:06 by code inspection + the bisect evidence: the csrc
   grouped-multivec arm added in `f81b1bc04b`.** That arm lives in
   `ggml_mul_mat_vec_q8_grouped_dispatch`, which is **shared** with the sharded same-type dispatch
@@ -1429,13 +1426,17 @@ until a cross-boot numerics comparison at 02:47 (§19.3). What changed from that
   timing row: (1) batch-8 coherence/PPL vs batch-1, (2) an **engine-path layout test through the
   real op wrapper** (not a direct `torch.ops._C` comparison), and (3) `quick_probe --attach`
   numerics canary. `quick_probe` timing alone cannot catch decode-text corruption.
-* **Two attributions were tested and one rejected:** the grid/flags explanation was killed by
-  `iso-legacy`; the grouped-output-split explanation was killed by `iso-fix`. The remaining
-  candidate is a rows-5–8 default-on path inside build#2 (`gguf_kernel.cu` tiny-row multivec
-  guard / multivec dispatch, or a second grouped call); the bisect boots B/C/D decide. The
-  process point: root-cause needs the *fix boot to pass*, not a plausible mechanism + a common
-  set — `notes/46` §8 wrote "root cause" before that test, and this report carried it for 8
-  minutes before `iso-fix` came back corrupt.
+* **Three attributions were made; the first two were tested and rejected, the third passed its
+  fix boot.** (1) grid/flags — killed by `iso-legacy`; (2) grouped-op Python output split — killed
+  by `iso-fix`; (3) **build#2 csrc grouped-multivec arm sharing the sharded same-type dispatch and
+  writing matrix-major (ignoring `dst_stride`/`row_offset`)** — fixed by `d8c175c0f0` revert +
+  rebuild; `iso-revert` on the rebuilt `.so` `ff25938d…` returns exact-baseline prompt/batch-1,
+  clean batch-8 PPL (median 1.151875) and coherent texts. The process point: **root cause needs
+  the fix boot to pass**, not a plausible mechanism + a common set — `notes/46` §8 wrote "root
+  cause" before that test, the report carried it until `iso-fix` came back corrupt, and only the
+  third candidate survived its verification boot. The old fix `95bee55420` was kept in the tree
+  as a safe restriction (c1 win retained); the csrc revert drops the c8 guard/grouped wins and
+  re-baselines c8 to ~56.6 ms on the fixed binary.
 * The hold itself is recorded at the top of §17 (`<<FINAL_HOLD_STATUS>>`); this is the second
   time a numerics check was treated as a diagnostic after the fact and the reason the gate is
   now written as a hard precondition.
