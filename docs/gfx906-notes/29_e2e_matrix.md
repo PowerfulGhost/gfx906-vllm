@@ -9,15 +9,226 @@ telemetry is in the same directory (`requests.jsonl`), server-side provenance in
 
 Status (2026-12-14 ~12:35): **the shipped matrix is measured on the final config —
 arm B cudagraph (`FULL_DECODE_ONLY`) + the 3-row GEMV fix — S1–S4, M2, M4, M8, P1 all
-measured (§A), plus three A/B arms (repack real +3.5 %, moe_ladder real +2.0 %, MTP real
-−26…−32 %; shape arm deliberately not run — §5). Section A below is the matrix to quote.** §0–§4 are
+measured (§A), plus three A/B arms (repack real +3.5 %, moe_ladder real +2.0 %, MTP **withdrawn
+2026-12-14 22:5x — the MTP arm was booted without the shipped cudagraph flags, so its −26…−32 %
+is not an MTP result; see the §5.2 amendment and `notes/41_mtp_retry.md**`; shape arm deliberately
+not run — §5). **Section P below is the current post-fix matrix to quote; §A is the pre-fix
+historical matrix.** After the two cliff fixes, the recommended production config is
+**§P's shipped config + `VLLM_GFX906_Q8_MULTIVEC=1`** (arm 3, §P.7: c8 60.0 → 57.1 ms,
+133.4 → 140.1 t/s aggregate, single-stream canary bit-identical). §0–§4 are
 the historical eager baseline (kept because it isolates the cudagraph win and the GEMV
 crash/fix; the eager M4/M8 cells are fix-verification evidence, not the matrix).
 
 
+
 ---
 
-## A. The shipped matrix — arm B (cudagraph) at `85873c9833`
+## P. POST-FIX matrix — after the two decode-cliff fixes (REVAL2, 2026-12-14 ~22:00)
+
+**Quote this section for the current shipped numbers.** §A is the *pre-fix* historical
+matrix (3-row GEMV fix only): it is kept because it is the protocol/run recipe, but its
+batch-5–8 decode numbers (128 ms step, 58–61 t/s aggregate, `M8 131 ms`) are superseded.
+
+The configuration is identical to §A except for the tree: the two decode-cliff fixes are
+now **default-on** — `7931337d1d` + `2e7b28514f` (fused HC decode op serves >4 rows by
+4-row chunking) and `15199cfa9c` (`_mmvq_safe_batch` small-row band widened 6 → 8, the
+decode-graph padding width). No kill-switch env is set; `VLLM_DISABLE_PYNCCL` is **not**
+set (off is a code default since `2bcc79abd6`).
+
+| field | value |
+|---|---|
+| model / shape | Qwen3.8-Flash-Next Q8_0 GGUF, **TP8 × PP1** (8 GPUs), 20.31 GiB/rank, **zero expert offload**, PLE on host |
+| engine | `gfx906-vllm` @ `gfx906-opt`, boot HEAD **`a7bd9ce491`** (docs-only delta); code-bearing commits **`2bcc79abd6`, `7931337d1d`, `2e7b28514f`, `15199cfa9c`** |
+| flags | `--max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --no-enable-prefix-caching` + `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]`, no `--enforce-eager` |
+| env | `VLLM_GFX906_MOE_PAD_INTER=1; VLLM_GFX906_QSA_KV_REPLICATE=1; VLLM_GFX906_QSA_FUSED_PREPARE=0; VLLM_GFX906_UNMAP_CHECKPOINT=1; HSA_TOOLS_LIB=0; VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` (no `VLLM_DISABLE_PYNCCL`, no `Q8_MULTIVEC` in §P; the multivec candidate is §P.7) |
+| image | `gfx906-py:v2` `sha256:a5c7b649…` |
+| KV | **`GPU KV cache size: 586,829 tokens`**, Maximum concurrency for 262,144 tokens per request: **2.24x** |
+| graphs | `Capturing CUDA graphs (FULL): 2/2` then `4/4`; resolved `cudagraph_mode=FULL_DECODE_ONLY`, `cudagraph_capture_sizes=[1,2,4,8]`, `max_cudagraph_capture_size=8`, no PIECEWISE pass |
+| all-reduce | `Using [] all-reduce backends … group 'tp:0'` and `'ep:0'` |
+| boot | 21:59:35 → 22:02:48 ready (~3.2 min); `Model loading took 20.31 GiB` (79.0–82.7 s/rank); **no `Estimated … offload` line** (zero offload), same three-line contract as §A |
+| server SHA | serving tree HEAD `a7bd9ce491`; `.meta.txt` records it |
+
+Boots: **one engine at a time**; `docker rm -f` before every boot and `rocm-smi` back to 0 %
+between boots (checked). Runs: `results/2026-12-14/l3/20261214T1403*Z-r2ladder-c*` (ladder),
+`20261214T141202Z-reval2-single` (S1–S4), `20261214T142052Z-reval2-conc` (M2/M4/M8/P1),
+`logs/reval2/numerics-shipped.json` (numerics gate); server logs
+`logs/ab/server-reval2-8100.log{,.meta.txt,.kv.txt}`.
+
+### P.1 Single-stream cells (3 reps, 1 discarded warmup; median [min..max])
+
+Unchanged from §A, as expected — both fixes are no-ops at ≤4 rows. Ratios vs the llama.cpp
+fork yardstick (pp512 857, pp4096 2190, pp131072 1728 t/s; tg128 46.2 / tg32k 41.5 /
+tg128k 35.3 tok/s; Q4_K_XL, §6.3).
+
+| cell | n_in | TTFT (ms) | TPOT (ms) | decode (tok/s) | prefill (t/s) | prefill vs llama.cpp | decode vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| S1 | 512 | **492.94** [492.78..494.99] | **22.06** | **45.50** | **1038.7** | **1.21×** | 0.98× |
+| S2 | 4096 | 2456.6 [2455.9..2458.8] | 22.50 | 44.63 | 1667.4 | 0.76× | 1.08×* |
+| S3 | 32768 | 20 461.5 [20 459.7..20 466.3] | 22.88 | 43.88 | 1601.4 | 0.93×** | 1.06× |
+| S4 | 131072 | 85 641 [85 617..85 674] | 24.11 | **41.64** | **1530.5** | 0.89× | **1.18×** |
+| P1 | 131072 / 1 out | 85 759 ms | — | — | **1528.4** | 0.88× | — |
+
+*\* vs the depth-4k yardstick 41.5.* **\*\* no 32 k yardstick; compared to pp131072.**
+All single-stream cells are within 0.7 % of §A (S1 TTFT −0.2 %, S4 decode −0.7 %): the
+≤4-row path is bit-for-bit the same code, which is the intended no-op property.
+
+### P.2 Batch-scaling ladder, post-fix (S1 prompt 512 in / 256 out, 2 reps, 1 warmup discarded)
+
+Pure step = per-request median ITL after the last >200 ms interleaved-prefill stall
+(§A.4), median across streams/reps. The **pre-fix column is not re-measured in this run**:
+it is `batch8`'s same-tree kill-switch probe (`notes/31` §1/§9.2 — the causal control for
+the 4→5 comparison; c8 aggregate 62.3 t/s), which is why it is attributed rather than
+re-run.
+
+| streams | graph | harness TPOT (ms) | **pure step (ms)** | per-stream (t/s) | **aggregate (t/s)** | pre-fix pure step (ms) | Δ |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 22.0 | 22.0 | 45.6 | 45.6 | 21.9 | 0 |
+| 2 | 2 | 28.8 | 27.8 | 36.0 | 71.9 | 27.8 | 0 |
+| 3 | 4 | 34.0 | 33.9 | 29.5 | 88.5 | 33.9 | 0 |
+| 4 | 4 | 34.5 | 34.4 | 29.0 | 116.2 | 34.4 | 0 |
+| 5 | 8 | 57.5 | **57.8** | 17.3 | 86.5 | 128.8 | **−71.0 (−55 %)** |
+| 6 | 8 | 58.4 | **58.4** | 17.1 | 102.7 | 128.6 | **−70.2 (−55 %)** |
+| 8 | 8 | 59.7 | **60.0** | 16.7 | **133.4** | 128.2 | **−68.2 (−53 %)** |
+| 8 (+`Q8_MULTIVEC=1`, §P.7) | 8 | 57.1 | **57.1** | 17.5 | **140.1** | 128.2 | **−71.1 (−55 %)** |
+
+**The plateau sits at 57.8–60.0 ms for 5/6/8 streams** (spread 4 %; +2.2 ms from c5 to c8).
+The 4→5 step is **+23.4 ms (1.68×)** instead of the pre-fix +94.4 ms (3.74×); the residual
+is the modelled padded-batch overhead (8-row step vs the 4-row trend's 45.6 ms), not a
+dispatch cliff. **8-stream aggregate 133.4 t/s vs 62.3 pre-fix = 2.14×.**
+
+### P.3 Concurrency cells (M2/M4/M8 3 reps each, P1 3 reps; warmup discarded)
+
+| cell | TTFT (ms) | cell TPOT mean (ms) | per-stream (t/s) | wall agg (t/s) | **pure step (ms)** | **pure agg (t/s)** | vs pre-fix pure step |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M2 | 129 507 [129 498..129 514] | 199.3 | 18.55 | 2.833 | **29.9** [29.92..29.92] | **66.9** | 0 |
+| M4 | 218 915 [218 820..218 924] | 534.7 | 2.09 | 2.872 | **36.9** [36.89..36.97] | **108.3** | 0 |
+| M8 | 95 063 [95 057..101 266] | 605.4 | 1.70 | 5.859 | **63.0** [62.94..68.04] | **127.0** | **−52 %** |
+
+### P.4 Numerics gate — the fixes must not change what the model says
+
+Runs: `logs/reval2/numerics-shipped.json` (probe `scratch/reval2_numerics.py`),
+`bench/ppl.py` (in-container, see below), `results/.../l0/*reval2-ppl*`.
+
+**(a) Single-stream canary.** Batch-1 greedy output on the fixed 512-token prompt is
+**bit-identical across nested probes and boots**: the 2 reps within the shipped boot are
+identical (`batch1_repeat_identical=True`), the standalone `b8_token_dump.py` c1 dump is
+identical to the numerics probe's batch-1 ids (128/128), and the arm-3 (multivec) reboot
+reproduces the same c1 ids bit-for-bit (§P.7). A dedicated **pre-fix kill-switch cross-boot
+canary was not re-run** (that boot was skipped to return the board): the pre-fix path values
+quoted here are `batch8`'s same-tree kill-switch probes (`notes/31` §9.2), and the canary
+argument is the code path — both fixes are no-ops at ≤4 rows (the fused HC op is called
+directly for rows ≤4; the MMVQ cap of 8 is above any ≤4-row step), so a single-stream
+output change would have been a red flag, not an expected difference.
+
+**(b) Batch-8 coherence.** 8 concurrent 128-token greedy streams on the same prompt are all
+coherent continuations of the prompt text. 8 concurrent streams over **4 distinct prompts**
+(vLLM README prose, a vLLM source file, long-corpus slice, and a 384-token slice) all
+produce on-topic, grammatical text (records in `numerics-shipped.json["coherence"]`); no
+repetition collapse, no garbage.
+
+**(c) PPL, batch 1 vs batch 8.** `bench/ppl.py` on the frozen 8 KB corpus (2169 scored
+tokens, `prompt_logprobs`):
+* batch 1 (single): **PPL 1.3421**;
+* batch 8 (8 concurrent ppl.py scoring requests): 1.3062 / 1.3096 / 1.3213 / 1.3253 /
+  1.3253 / 1.3253 / 1.3410 / 1.3421 — **no regression** (all ≤ the batch-1 value; spread
+  2.7 %), which is the valid gate. NB `bench/ppl.py` prints `gate=FAIL` against a hard-coded
+  4.22–4.25 band: that band is the **llama.cpp fork's own corpus reference**
+  (`notes/02_measured_baseline.md`), not a vLLM/this-8 KB-corpus value — do not quote it as a
+  failure.
+* Decode-path NLL (teacher-forced by the model's own greedy continuation, 128 tokens,
+  token logprobs from the streaming decode): batch 1 **1.1679** vs batch 8 **1.1239**.
+
+**(d) Single-stream vs batch-8 first divergence (same prompt, greedy 128 tokens).** First
+divergent token at **4 / 27 / 49 / 51** across the 8 concurrent streams (per-stream id match
+3–44 %). This is expected and pre-existing, not a numerics regression:
+* the two paths accumulate in a different order (batch-8 replays the padded `[8]` graph and
+  the dense GEMV/MoE paths are shape-keyed), and
+* **admission is staggered** (`max_num_partial_prefills=1`), so each stream's early tokens are
+  computed under a different sequence of graph shapes; a row's graph-shape history differs
+  without any kernel being wrong.
+The same intra-batch stream spread exists in the stored **pre-fix** dumps
+(`logs/b8/tokens-baseline-c8.json`: streams diverge from stream 0 at tokens 4/22, per-stream
+id match 4–30 %), so the fixes did not introduce it. All continuations remain coherent
+(§P.4b).
+
+### P.5 Scorecard vs the llama.cpp yardstick (post-fix)
+
+| dimension | vLLM post-fix | llama.cpp (Q4_K_XL) | ratio |
+|---|---:|---:|---:|
+| prefill pp512 | 1038.7 t/s | 857 | **1.21×** |
+| prefill pp4096 | 1667.4 t/s | 2190 | 0.76× |
+| prefill pp131072 | 1530.5 t/s | 1728 | 0.89× |
+| decode, depth 0 | 45.50 tok/s | 46.2 | 0.98× |
+| decode, depth 32k | 43.88 tok/s | 41.5 | **1.06×** |
+| decode, depth 128k | 41.64 tok/s | 35.3 | **1.18×** |
+| aggregate, 2 streams | 66.9 t/s | — | — |
+| aggregate, 4 streams | 108.3 t/s | — | — |
+| aggregate, 8 streams | 127.0 t/s (was 61.1 pre-fix) | — | — |
+| aggregate, 8 streams (+`Q8_MULTIVEC=1`, recommended) | **140.1 t/s** | — | — |
+
+**Adopted production config — shipped + `VLLM_GFX906_Q8_MULTIVEC=1` (env-only, no code change).** The switch only selects the multivec Q8_0 decode GEMV for vecs 5–8, i.e. it is a no-op for every cell with ≤4 concurrent streams (S1–S4, P1, M2, M4). Measured on arm 3: c1 22.0 ms (ids bit-identical to shipped), c5 55.5 ms, c6 56.2 ms, c8 57.1 ms. M8 cell: pure step 59.7 ms / 133.9 t/s aggregate. **Verdict: adopt** (faster at the same coherence/canary gate; §P.7).
+
+### P.6 What changed vs §A (and what did not)
+
+| metric | §A/§15 (pre-fix) | §P/§16 (post-fix) | Δ |
+|---|---:|---:|---:|
+| S1 decode | 45.63 t/s | 45.50 t/s | -0.3 % |
+| S2 decode | 44.73 t/s | 44.63 t/s | -0.2 % |
+| S3 decode | 44.07 t/s | 43.88 t/s | -0.4 % |
+| S4 decode | 41.94 t/s | 41.64 t/s | -0.7 % |
+| S1 TTFT | 494.1 ms | 492.9 ms | -0.2 % |
+| S4 prefill | 1524.0 t/s | 1530.5 t/s | +0.4 % |
+| M2 pure step | 30.0 ms | 29.9 ms | -0.3 % |
+| M4 pure step | 37.0 ms | 36.9 ms | -0.2 % |
+| M8 pure step | 131.0 ms | 63.0 ms | -51.9 % |
+| M8 pure aggregate | 61.1 t/s | 127.0 t/s | +107.8 % |
+
+**Wall aggregate vs pure decode — do not conflate (§A.4).** For the cold-prefill
+concurrency cells the harness `agg` number is a cell-completion rate: each 131 k prefill is
+admitted **serially** (~86 s each), so M4's wall clock is dominated by 4 serialized prefills
+even though the decode engine runs at 108–116 t/s. `sched-throughput`'s analysis
+(`notes/36_sched_throughput.md`) finds the M4/M8 wall time is **~98 % unavoidable prefill
+work**, i.e. no scheduler change can move those cells much; the scheduler lever is a
+different workload (staggered arrivals), not these frozen cells. The decode engine
+capability is the **pure decode step** column, and that is what the fixes changed.
+
+### P.7 Adopted production config addition: `VLLM_GFX906_Q8_MULTIVEC=1` (env-only)
+
+`batch8`'s pricing measured c8 59.7 ms without the switch and 57.1 ms with it
+(`notes/31` §9.2, +4.5 %), because the multivec Q8_0 decode GEMV re-streams each dense
+weight once for all 5–8 rows. It is a runtime env switch, no code change, and it is a
+**no-op for every cell with ≤4 concurrent streams** (S1–S4, P1, M2, M4: the dispatch only
+changes for vecs 5–8). The frozen matrix was therefore measured on the no-multivec shipped
+config (§P.1–P.3) and the candidate was validated on its own boot:
+
+* **Arm-3 boot / provenance:** env witness `VLLM_GFX906_Q8_MULTIVEC=1` present in the container; `GPU KV cache size: 584,612 tokens` (2.23× @262144); `Capturing CUDA graphs (FULL) 2/2` then `4/4`, sizes `[1,2,4,8]`; `Using [] all-reduce backends … 'tp:0'` and `'ep:0'`; `Model loading took 20.31 GiB` at 158.6 s/rank (colder host page cache after the matrix); no `Estimated … offload` line. **Measured build = `_C.abi3.so` 2026-12-13 18:30 (`sha256 4b3cb104…`); tree HEAD in `.meta.txt` at boot start `e466deefc6` (disk HEAD had advanced to `9202ec3214` by boot completion — other agents' docs-only commits during the ~4 min boot; the running engine's imported modules and the compiled extension were fixed at start). The commits after `a7bd9ce491` are default-OFF env-gated WIP and the C++ extension was not rebuilt, so the boot is behaviour-identical to the shipped matrix boot.**
+* **Arm 3 (multivec candidate) ladder:** c1 22.0 ms, c5 55.5 ms, c6 56.2 ms, c8 57.1 ms (same-tree arm-2 ladder above for comparison).
+* **Arm 3 M8 cell:** pure step **59.7 ms**, aggregate **133.9 t/s** vs arm 2's 63.0 ms / 127.0 t/s.
+* **Single-stream canary, arm 3 vs arm 2:** single stream **bit-identical**, 128/128 ids
+  (expected: multivec is a no-op at vecs ≤4).
+* **Batch-8 greedy ids, arm 3 vs arm 2:** 0/8 streams exact vs shipped c8; first divergence
+  [60, 27, 4, 49, 4, 66, 6, 27], id match 3.9–51.6 % — expected, multivec changes the Q8_0
+  dot accumulation order; the continuations stay coherent (numerics arm3) and PPL does not
+  regress. The same is true of the pre-fix reference (shipped c8 vs stored pre-fix c8: 0/8
+  streams bit-identical, first divergence [22, 27, 4, 4, 49, 60, 6, 27]) — batch-8 ids are
+  not a stable canary across kernel-family changes by construction.
+* **Arm-3 numerics:** prompt-PPL 1.2319 (same as arm 2), decode PPL b1 1.1679 vs b8 1.1519,
+  first divergence 4/27/49 (same pattern), coherent texts in `logs/reval2/numerics-arm3.json`;
+  `bench/ppl.py` b1 = 1.3421 (same as arm 2).
+
+**Verdict: ADOPT.** `VLLM_GFX906_Q8_MULTIVEC=1` is env-only, leaves every ≤4-stream cell
+untouched (c1 ids bit-identical), and buys **c8 60.0 → 57.1 ms (−4.8 %), aggregate
+133.4 → 140.1 t/s (+5.0 %)**, M8 cell 63.0 → 59.7 ms / 127.0 → 133.9 t/s (+5.4 %), with
+TTFT/wall unchanged. The recommended production config is therefore **arm 2 +
+`VLLM_GFX906_Q8_MULTIVEC=1`** (Appendix B.2 below is updated). The §P.1–P.3 matrix was
+measured on arm 2 (no multivec); the cells it can affect are exactly M8's decode step and
+the 5–8-stream ladder points, both re-measured on arm 3 above.
+
+
+
+---
+
+## A. The pre-fix historical matrix — arm B (cudagraph) at `85873c9833`
 
 **Quote this section.** The only difference from the eager baseline in §0–§3 is the decode
 graph mode and the GEMV fix; weights, env, KV policy, prompts and cell protocol are identical.
@@ -442,7 +653,32 @@ diluted by an expert-dominated prefill lands at ~3.5 %, which is exactly what we
 the remaining prefill lever** — the dense port is real but is not where the mass is.
 
 
-#### mtp — speculative decode depth 2 — **FAIL: real regression (−26…−32 % decode)**
+#### mtp — speculative decode depth 2 — **WITHDRAWN 2026-12-14 22:5x: the arm was never on this config**
+
+> **AMENDMENT (2026-12-14 22:5x, agent `mtp-retry`, CPU-only audit — see `notes/41_mtp_retry.md` §2).**
+> **This row is not a measurement of MTP on the shipped config and must not be quoted as one.**
+> `bench/ab_l3.py:283-288` overwrote the `mtp2` arm's flags with a bare
+> `--tensor-parallel-size 8` **after** `--extra-flags "$CG"` had been applied, so the shipped
+> cudagraph block never reached the MTP arm. Verbatim from the two arm boot commands
+> (`results/2026-12-14/l3-ab/ab-mtp/cmd.sh`, `plan.json`, and the `[drun] cmd:` line of the
+> arm logs): A base = `--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY
+> -cc.cudagraph_capture_sizes=[1,2,4,8]`; B mtp2 = `--tensor-parallel-size 8 --speculative-config
+> {"method":"mtp","num_speculative_tokens":2}`. The resolved configs differ accordingly:
+> A = `CompilationMode.NONE` / `FULL_DECODE_ONLY` / capture `[1,2,4,8]` / no PIECEWISE pass;
+> B = **`VLLM_COMPILE` (Inductor on) / `FULL_AND_PIECEWISE` / capture `[1,2,3,4,5,6,8,9,12,16,18,24,32,40,48]`**
+> / `PIECEWISE 12/12` + `FULL 2/2` + `PIECEWISE 12/12` + `FULL 6/6` + speculator capture.
+> So the "MTP Δ" folded in **three** config deltas — compilation mode, cudagraph mode and capture
+> grid — and the B config is exactly the cudagraph arm `notes/30` §6 rejected at **55.0 ms /
+> 18.2 tok/s**. The numbers below are therefore "shipped arm-B vs arm-A-style config + MTP",
+> nothing more.
+> **Also withdrawn:** the mechanism sentence in the paragraph below ("the verify batch does not
+> ride the captured 1-row FULL graph"). In B, FULL graphs *were* captured (log shows `FULL 2/2`
+> and `FULL 6/6` after `Capturing autoregressive speculator...`), there is no `setting
+> cudagraph_mode=` warning, and no silent PIECEWISE downgrade exists in our tree: the only
+> spec-decode downgrade site (`gfx906-vllm/vllm/config/compilation.py:1684-1702`) requires a
+> backend below `AttentionCGSupport.UNIFORM_BATCH`, and every backend this model uses declares
+> `UNIFORM_BATCH`. The harness bug is fixed and guarded in `bench/ab_l3.py`
+> (`assert_extra_flags_survived`); the clean re-test is `notes/41_mtp_retry.md`.
 
 `results/2026-12-14/l3-ab/ab-mtp/verdict.json` · 4 blocks `base mtp2 mtp2 base` · reps 2 ·
 cells S1,S2 · both arms use the fused MTP GGUF, only the arm differs (`--speculative-config
@@ -456,17 +692,18 @@ KV 441,137 vs 584,612 (the lookahead slots cost 24 % of the pool).
 | S1.tpot_ms | 21.99 ms | 29.89 ms | **+35.9 %** | 1.50 % | real, **wrong direction** |
 | S2.tpot_ms | 22.42 ms | 33.14 ms | **+47.8 %** | 1.50 % | real, **wrong direction** |
 
-Effect verdict: **FAIL** (2 failing primary metrics). This is not an acceptance problem: the
-server's own `SpecDecoding metrics` lines report **mean acceptance length 1.86–2.17**
-(≈0.9–1.2 of the 2 drafted tokens accepted per step, drafted/accepted throughput ~19/11 and
-~28/14 tok/s), i.e. the draft head works. The loss is the **verify step cost**: with
-speculation the decode step is a multi-row verify batch that does not ride the captured
-1-row FULL graph, so each step costs ~30–33 ms instead of the 22 ms graph replay, and one
-extra accepted token per step does not pay for it. The cudagraph win is exactly what makes
-speculation unprofitable here — the base step is cheap now. Also costs 24 % of the KV pool
-and triggers `max_num_scheduled_tokens is set to 4096 ... may lead to suboptimal performance`.
-Re-test only if a future change makes the 1-row step expensive again, or if MTP verify gets
-its own graph/wide-GEMV fast path.
+~~Effect verdict: **FAIL** (2 failing primary metrics).~~ **WITHDRAWN — see the amendment above.**
+The acceptance observation survives (it is server-side and config-independent): the
+`SpecDecoding metrics` lines report **mean acceptance length 1.86–2.17** (≈0.9–1.2 of the
+2 drafted tokens accepted per step, drafted/accepted throughput ~19/11 and ~28/14 tok/s),
+so the draft head itself works. The **mechanism sentence that used to follow here — "the loss
+is the verify step cost: the verify batch does not ride the captured 1-row FULL graph" — is
+withdrawn as an inference contradicted by B's own log** (`FULL 2/2` and `FULL 6/6` were
+captured). The same subsection's "also costs 24 % of the KV pool" is real and
+config-independent (lookahead slots: KV 441,137 vs 584,612), and the
+`max_num_scheduled_tokens is set to 4096` warning is real.
+Whether MTP is profitable on the shipped config is **open** and being measured in
+`notes/41_mtp_retry.md`; do not re-use this subsection's verdict.
 
 
 #### moe_ladder — MoE GEMV geometry ladder + router top-k by rank — **real, +2.00 % decode (screen)**
@@ -506,7 +743,7 @@ as a number. TP4 remains blocked on QSA KV-head sharding.
 | **cudagraph arm B: compile-free `FULL_DECODE_ONLY`, capture `[1,2,4,8]`** | **TPOT 22.0 ms / 45.6 tok/s, 3.5× eager**, capture 11 s, boot 5 min, no Inductor | **ship config** |
 | **Q8_0 two-plane repacked prefill (dense)** | **+3.0…3.6 % prefill**, decode unchanged; dense-only path, prefill is expert-dominated (at TP8 the expert GEMMs are only 96 columns wide, so the repack has much less to win than at the L1 shapes where +34–55 % was measured) | keep (small real win); **the big prefill lever is repacking the MoE expert GEMM**, not the dense one |
 | **MoE GEMV ladder + router top-k by rank** | **+2.0 % S1 decode** (screen); bitwise-identical ids/weights | keep (already default) |
-| **MTP speculative decode depth 2** | **−26 %/−32 % decode** despite healthy acceptance (mean length 1.86–2.17); verify step is outside the FULL decode graph and costs more than the ~1 extra token saves; also −24 % KV pool | **reject for this config** (re-test only if the 1-row step becomes expensive again) |
+| **MTP speculative decode depth 2** | **WITHDRAWN — invalid arm, see the amendment in §5.2 and `notes/41_mtp_retry.md`.** The "MTP" arm was booted without the shipped cudagraph flags (harness bug), so −26 %/−32 % compares shipped arm-B against compile+`FULL_AND_PIECEWISE`+MTP; acceptance 1.86–2.17 is real, and the verify-batch-outside-graph mechanism was an inference (FULL graphs *were* captured) | **not rejected — re-test open**; clean measurement in `notes/41_mtp_retry.md`. KV −24 % pool is real |
 | **TP2xPP4 / TP2xPP2 deployment shapes** | PP decode serialises stages (~235 s/token pre-pynccl-fix); TP2xPP2 0.1 tok/s | rejected; TP8 is the ship shape |
 | **Host-side levers** (mlock/pin, host page-cache pressure, `HSA_TOOLS_LIB`, checkpoint unmap, PLE placement) | mlock A/B negative; `UNMAP_CHECKPOINT=1`, `HSA_TOOLS_LIB=0`, PLE-on-host are part of the shipped env; the stall era levers are documented in notes/21/26/28 | adopted where measured to help |
 | **Admission policy: serialized prefills** | one prefill at a time; cold-prefill concurrency cells run at ~1/4 of the decode engine (A.4) | **open** — scheduler change, not hardware |
@@ -689,6 +926,13 @@ export MATRIX_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906
 export FROZEN_FLAGS='--max-model-len 262144 --gmu 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096'
 ```
 
+> **Canonical env from 2026-12-14 23:00 (§P, post-cliff-fix + recommended):** drop
+> `VLLM_DISABLE_PYNCCL=1` — PyNccl off is a **code default** since `2bcc79abd6`, no env
+> needed — and append `VLLM_GFX906_Q8_MULTIVEC=1` (env-only, validated in §P.7). The exact
+> measured canonical env is:
+> `VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1`.
+> (The `MATRIX_ENV` above is the historical pre-fix block and is kept for reproducing §A.)
+
 **(a) Eager control** — this note's baseline and the GEMV-fix verification:
 
 ```bash
@@ -710,9 +954,11 @@ bash bench/server_restart.sh restart --label final --port 8100 --gpus all \
   $FROZEN_FLAGS --ready-timeout 1200
 ```
 
-Sanity: `GPU KV cache size` ≈ 599 k tokens on this box (the 2048/128 config had only 292 k),
-`Model loading took 20.3 GiB`, and the worker log must say `Using [] all-reduce backends
-... group 'tp:0'` (pynccl off). If any of those is missing, stop — the run is not
+Sanity (post-fix values, §P): `GPU KV cache size` **584,612–586,829 tokens**
+(2.23–2.24× @262,144); `Capturing CUDA graphs (FULL): 2/2` then `4/4`, sizes `[1,2,4,8]`;
+`Model loading took 20.3 GiB` (~79–159 s/rank, page-cache dependent); the worker log must
+say `Using [] all-reduce backends … group 'tp:0'` (pynccl off, code default) and contain no
+`Estimated … offload` line (zero offload). If any of those is missing, stop — the run is not
 comparable.
 
 > To serve an unmerged worktree instead of `$ROOT/gfx906-vllm`, prefix the boot with

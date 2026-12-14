@@ -491,6 +491,11 @@ arms are running on this configuration.
 
 ## 15. Final matrix on the shipped configuration (arm B)
 
+> **SUPERSEDED for the batch-5–8 decode and concurrency numbers by §16** (the two
+> decode-cliff fixes landed after this matrix: c8 went 128 ms → 59.7/60.0 ms and the
+> 8-stream aggregate 58–61 → 133.4 t/s). Single-stream cells are re-measured within
+> 0.7 % in §16.3. Keep this section for the single-stream record and for §15.3/§15.5.
+
 Config: **TP8, one PP stage, zero expert offload (20.31 GiB/rank), PLE table on host**,
 `-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]`,
 `--max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096
@@ -567,3 +572,152 @@ graph replay/eager side (~15 ms).
 
 Plus the three original kernel/module ports (Q8_0 repacked prefill GEMM +34-55 %, MoE GEMV ladder
 +3-4 % decode, router top-k -25 %), whose end-to-end A/B arms are running.
+
+---
+
+## 16. Shipped numbers after the two decode-cliff fixes (REVAL2, 2026-12-14 ~22:00)
+
+> **§15 is superseded by this section for every batch-5–8 decode and concurrency number**
+> (its c8 = 128 ms / 58–61 t/s / M8 131 ms are pre-fix). §15's single-stream cells stand
+> (re-measured within 0.7 %). §15.3 (serialized prefills) and §15.5 (commit table) remain
+> valid; §16.7 lists exactly what changed.
+
+The configuration is §15's arm-B cudagraph config with **the two decode-cliff fixes now
+default-on** in `gfx906-opt`: `7931337d1d` + `2e7b28514f` (fused HC decode op serves >4 token
+rows by 4-row token-parallel chunking) and `15199cfa9c` (`_mmvq_safe_batch` small-row MMVQ
+band widened 6 → 8, the `[8]` decode-graph padding width). No kill-switch env is set;
+PyNccl keeps its code default (off). Full protocol, per-rep telemetry and run ids: `notes/29`
+§P; mechanism: `notes/31` §9.5–9.6.
+
+### 16.1 Provenance (boot contract)
+
+| field | value |
+|---|---|
+| engine tree | `gfx906-vllm` @ `gfx906-opt`, boot HEAD **`a7bd9ce491`** (docs-only delta); code-bearing commits `2bcc79abd6`, `7931337d1d`, `2e7b28514f`, `15199cfa9c` |
+| flags | `--max-model-len 262144 --gpu-memory-utilization 0.90 --max-num-seqs 8 --max-num-batched-tokens 4096 --no-enable-prefix-caching -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.cudagraph_capture_sizes=[1,2,4,8]` |
+| env | `VLLM_GFX906_MOE_PAD_INTER=1; VLLM_GFX906_QSA_KV_REPLICATE=1; VLLM_GFX906_QSA_FUSED_PREPARE=0; VLLM_GFX906_UNMAP_CHECKPOINT=1; HSA_TOOLS_LIB=0; VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400` (no `VLLM_DISABLE_PYNCCL`: off is a code default). **Recommended production addition: `;VLLM_GFX906_Q8_MULTIVEC=1`** — env-only, validated as arm 3 (§16.4/§16.6), no-op at ≤4 streams. §16.2–§16.5 numbers were measured without it |
+| image | `gfx906-py:v2` `sha256:a5c7b649…` |
+| weights / offload | `Model loading took 20.31 GiB` (79.0–82.7 s/rank), **no `Estimated … offload` line** (zero expert offload), PLE on host |
+| KV | `GPU KV cache size: 586,829 tokens` (2.24× concurrency at 262,144) |
+| graphs | `Capturing CUDA graphs (FULL): 2/2` then `4/4`; resolved `cudagraph_mode=FULL_DECODE_ONLY`, `cudagraph_capture_sizes=[1,2,4,8]`, `max_cudagraph_capture_size=8`, no PIECEWISE pass |
+| all-reduce | `Using [] all-reduce backends … group 'tp:0'` and `'ep:0'` |
+| boot-to-healthy | ~3.2 min (21:59:35 → 22:02:48) |
+| runs | ladder `results/2026-12-14/l3/20261214T1403*Z-r2ladder-c*`; matrix `20261214T141202Z-reval2-single`, `20261214T142052Z-reval2-conc`; numerics `logs/reval2/numerics-shipped.json` |
+
+### 16.2 Fine-grained ladder, post-fix (S1 512 in / 256 out, 2 reps + 1 warmup)
+
+Pure step = median per-request ITL after the last >200 ms interleaved-prefill stall
+(`notes/29` §A.4), median over streams and reps.
+
+| streams | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pure step (ms) | 22.0 | 27.8 | 33.9 | 34.4 | **57.8** | **58.4** | **60.0** |
+| harness TPOT (ms) | 22.0 | 28.8 | 34.0 | 34.5 | 57.5 | 58.4 | 59.7 |
+| aggregate (t/s) | 45.6 | 71.9 | 88.5 | 116.2 | 86.5 | 102.7 | **133.4** |
+| pre-fix pure step (ms) | 21.9 | 27.8 | 33.9 | 34.4 | 128.8 | 128.6 | 128.2 |
+| **+ MULTIVEC=1 (arm 3, recommended)** | 22.0 | — | — | — | **55.5** | **56.2** | **57.1** |
+
+The **pre-fix row is not re-measured in this run**: those are `batch8`'s same-tree
+kill-switch probe values (`notes/31` §9.2: c5 128.6 / c6 125.0 / c8 128.4 ms with the caps
+restored; the ladder probe in §1 gives 128.8/128.6/128.2 ms and 62.3 t/s aggregate at c8).
+They are the causal control for the 4→5 comparison; the shipped and multivec rows are the
+new measurements.
+
+The plateau is **57.8–60.0 ms at 5–8 streams** (spread 4 %); 4→5 is **+23.4 ms (1.68×)**
+instead of **+94.4 ms (3.74×)**; 8-stream aggregate **62.3 → 133.4 t/s (2.14×)**, and
+**140.1 t/s** with the recommended `VLLM_GFX906_Q8_MULTIVEC=1`. ≤4 streams are unchanged to
+the last digit.
+
+### 16.3 Single stream (3 reps + 1 warmup discarded; medians)
+
+| cell | n_in | TTFT | TPOT | decode | prefill | decode vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| S1 | 512 | 493 ms | 22.06 ms | 45.50 t/s | 1038.7 t/s | 0.98× |
+| S2 | 4096 | 2457 ms | 22.50 ms | 44.63 t/s | 1667.4 t/s | 1.08× (@4k) |
+| S3 | 32768 | 20.46 s | 22.88 ms | 43.88 t/s | 1601.4 t/s | 1.06× (@32k) |
+| S4 | 131072 | 85.64 s | 24.11 ms | 41.64 t/s | 1530.5 t/s | 1.18× (@128k) |
+| P1 | 131072 / 1 | 85 759 ms | — | — | 1528.4 | — |
+
+Decode is still depth-flat: 22.06 → 24.11 ms over a 256× context change (+9.3 %), S4 1.18×
+the llama.cpp yardstick.
+
+### 16.4 Concurrency cells (3 reps + warmup discarded)
+
+| cell | TTFT | TPOT (cell mean) | wall aggregate | **pure step** | **pure aggregate** |
+|---|---:|---:|---:|---:|---:|
+| M2 | 129507 ms | 199.3 ms | 2.833 t/s | **29.9 ms** | **66.9 t/s** |
+| M4 | 218915 ms | 534.7 ms | 2.872 t/s | **36.9 ms** | **108.3 t/s** |
+| M8 | 95063 ms | 605.4 ms | 5.859 t/s | **63.0 ms** | **127.0 t/s** |
+
+Wall aggregate vs pure decode: the M-cell wall numbers are prefill-bound (§15.3), not
+serving throughput — see notes/29 §P.6. The decode engine capability is the pure-step
+column.
+
+With the recommended `VLLM_GFX906_Q8_MULTIVEC=1` (arm 3) the only affected cell is **M8**:
+pure step **59.7 ms / 133.9 t/s** aggregate (TTFT 95.13 s and wall 5.95 t/s unchanged —
+prefill-bound); S1–S4/P1/M2/M4 are no-ops (the switch only selects for vecs 5–8).
+
+### 16.5 Numerics gate (the fixes must not change outputs)
+
+* **Single-stream canary:** greedy batch-1 output is bit-identical across nested probes and
+  across the two boots measured (shipped and multivec; 128/128 ids). A dedicated pre-fix
+  kill-switch boot was **not** re-run — that boot was skipped to release the board; the
+  pre-fix path numbers are `batch8`'s same-tree kill-switch probes (notes/31 §9.2), and
+  both fixes are code-path no-ops at ≤4 rows (direct fused HC call; MMVQ cap 8 ≥ any
+  ≤4-row step), so an output change would have been a red flag.
+* **Coherence at batch 8:** 8 concurrent streams on one prompt and 8 streams over 4 distinct
+  prompts all coherent/on-topic; no garbage.
+* **PPL (8 KB corpus, `bench/ppl.py`):** batch 1 **1.3421**; batch 8 (8 concurrent scoring
+  requests) 1.3062–1.3421 — no regression. The tool's printed `gate=FAIL` compares against
+  the llama.cpp fork's own-corpus band 4.22–4.25 (`notes/02`), not a vLLM value; ignore that
+  band for this corpus. Decode-token NLL: batch 1 **1.1679** vs batch 8 **1.1239**.
+* **Batch-1 vs batch-8 first divergence:** tokens 4 / 27 / 49 / 51 with 3–44 % id match,
+  continuations coherent. **This is not a numerics regression:** the two paths accumulate in
+  a different order (padded `[8]` graph, shape-keyed GEMV/MoE kernels) and admission is
+  staggered (`max_num_partial_prefills=1`), so every stream has a different graph-shape
+  history; the same intra-batch spread exists in the stored pre-fix dumps
+  (`logs/b8/tokens-baseline-c8.json`, first divergence 4/22). Coherence is unaffected.
+
+### 16.6 Scorecard vs the llama.cpp yardstick
+
+| dimension | vLLM post-fix | llama.cpp (Q4_K_XL, same box) | ratio |
+|---|---:|---:|---:|
+| prefill pp512 | 1038.7 t/s | 857 | **1.21×** |
+| prefill pp4096 | 1667.4 t/s | 2190 | 0.76× |
+| prefill pp131072 | 1530.5 t/s | 1728 | 0.89× |
+| decode depth 0 | 45.50 t/s | 46.2 | 0.98× |
+| decode depth 32k | 43.88 t/s | 41.5 | **1.06×** |
+| decode depth 128k | 41.64 t/s | 35.3 | **1.18×** |
+| aggregate 2 streams (pure) | 66.9 t/s | — | — |
+| aggregate 4 streams (pure) | 108.3 t/s | — | — |
+| aggregate 8 streams (pure) | 127.0 t/s | — | — |
+| aggregate 8 streams (pure), + `Q8_MULTIVEC=1` (recommended) | **140.1 t/s** | — | — |
+
+**Recommended production config — shipped + `VLLM_GFX906_Q8_MULTIVEC=1` (env-only, no code
+change).** The switch only selects the multivec Q8_0 decode GEMV for vecs 5–8, i.e. it is a
+no-op for every cell with ≤4 concurrent streams (S1–S4, P1, M2, M4). Measured on arm 3
+(`notes/29` §P.7, `notes/31` §9.7): c1 22.0 ms (ids bit-identical to shipped), c5 55.5,
+c6 56.2, c8 57.1 ms; M8 cell pure step 59.7 ms / 133.9 t/s. **Verdict: adopt** — faster at
+the same coherence/canary gate; batch-8 ids differ from the non-multivec build by
+accumulation order (coherent, PPL unchanged), which is why the gate is coherence+PPL, not
+bitwise ids.
+
+### 16.7 What changed in §15, and what did not
+
+| metric | §A/§15 (pre-fix) | §P/§16 (post-fix) | Δ |
+|---|---:|---:|---:|
+| S1 decode | 45.63 t/s | 45.50 t/s | -0.3 % |
+| S2 decode | 44.73 t/s | 44.63 t/s | -0.2 % |
+| S3 decode | 44.07 t/s | 43.88 t/s | -0.4 % |
+| S4 decode | 41.94 t/s | 41.64 t/s | -0.7 % |
+| S1 TTFT | 494.1 ms | 492.9 ms | -0.2 % |
+| S4 prefill | 1524.0 t/s | 1530.5 t/s | +0.4 % |
+| M2 pure step | 30.0 ms | 29.9 ms | -0.3 % |
+| M4 pure step | 37.0 ms | 36.9 ms | -0.2 % |
+| M8 pure step | 131.0 ms | 63.0 ms | -51.9 % |
+| M8 pure aggregate | 61.1 t/s | 127.0 t/s | +107.8 % |
+
+Everything else in §15 (serialized prefill admission; the commit history; the three kernel
+ports) remains valid. The decode gap to the roofline is unchanged in kind — the two fixes
+removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 ms is still
+~30× above the weight-traffic floor).
