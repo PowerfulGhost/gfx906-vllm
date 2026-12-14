@@ -714,33 +714,48 @@ and 95+97+97 launches per prefill chunk. With the GEMM fix the HC prefill total 
 (24.3 % of the step) to ~470 ms (~19 %); the elementwise chain is then the dominant remainder and
 fusing/narrowing it (or the 8-row/pad layout work) is the next contained target after this one.
 
-### 11.6 First combined boot + the M-gate fix (measured 2026-12-15 02:25)
+### 11.6 The ungated flag cost +1.77 ms at c1 / +34-48 ms at TTFT@512 — fixed by an M-gate, validated in the final matrix
 
-The combined prefill boot (`hc-mmq`: two-flag base + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` +
-`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` + `VLLM_GFX906_QSA_PREFILL_NARROW=1` +
+The first combined prefill boot (`hc-mmq`: two-flag base + `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` +
+`VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1` (ungated at that point) + `VLLM_GFX906_QSA_PREFILL_NARROW=1` +
 `VLLM_GFX906_FLA_CHUNK_H_TILE=16x4`, tree `77f688818c`, 3 passes) measured:
 
-| metric | baseline | combined boot | delta |
+| metric | pre-boot baseline | `hc-mmq` (4 flags, ungated) | delta |
 |---|---:|---:|---:|
-| prefill_4096 | 1666.5 t/s | **2014.5-2017.1 t/s** | **-425 ms / +20.9 %** (bundle of 3 prefill levers; HC's own share is ~-124 ms by L1) |
-| step_c8 | 55.58 ms | 55.85-55.97 ms | +0.3 (MMQ arm read; inside the band) |
+| prefill_4096 | 1666.5 t/s | **2014.5-2017.1 t/s** | **-425 ms / +20.9 %** (bundle of 3 prefill levers; HC's own share ~-124 ms by L1) |
+| step_c8 | 55.58 ms | 55.85-55.97 ms | +0.3 (inside the band) |
 | **step_c1** | **21.43 ms** | **23.19-23.21 ms** | **+1.77 ms regression** |
 | TTFT@512 | 492.6 ms | 526-540 ms | +34-48 ms |
 
-The first boot exposed a leak in this flag, now fixed: under `cudagraph_mode=FULL_DECODE_ONLY`
-the native fused HC op is **not** selected (`_use_native_decode_mix` requires
-`CUDAGraphMode.FULL`), so the Triton chain — and therefore `_hc_project_down` — runs at decode
-widths too. With the flag ON, every such call paid a ~6.9 MB weight transpose per mix: 48 layers x
-~36.7 us ~= **+1.77 ms at c1**, and at M=512 the whole prefill-call sequence paid the fixed copy
-(~0.53 ms/mix x 96 = ~51 ms) while the tile win had shrunk to ~0.2 ms/mix, i.e. **break-even is
-~1300 tokens**.
+**What the +1.77 / +34-48 were.** The layout win is a GEMM-tile selection that scales with M, while
+the per-call `.t().contiguous()` copy is fixed: at M=512 the whole prefill sequence pays
+~0.53 ms/mix x 96 ~= 51 ms of copy while the tile win has shrunk to ~0.2 ms/mix — **break-even is
+~1300 tokens**, so the TTFT@512 rise is the copy. The c1 rise matches ~48 weight transposes x
+~36.7 us, i.e. one per layer: the ungated flag was reached by a decode-time call to
+`_hc_project_down`. The exact caller is **not pinned**: the static gate says
+`cudagraph_mode.decode_mode()` for `FULL_DECODE_ONLY` is `CUDAGraphMode.FULL`, decode is captured
+via `forward_fn(CUDAGraphMode.FULL)` with `cudagraph_runtime_mode=FULL`, so `_use_native_decode_mix`
+should pass at capture and `_hc_project_down` should only be reached by the one `use_combine=False`
+final mixer (~0.17 ms); the measurement implies a per-layer non-captured/eager call does reach it
+under this config. The gate makes the question moot.
 
-Fix (commit after the boot): the layout path is gated on **`rows >= 2048`**
-(`_HC_PREFILL_LAYOUT_MIN_ROWS`), leaving ~0.4 ms/mix of margin over break-even. Expected effect:
-c1 back to 21.43, TTFT@512 back to ~492.6 ms, prefill_4096 unchanged (~2014 t/s); the isolation
-boot that re-measures the 512/4096 cells is the acceptance. Note for anyone re-deriving the HC
-ledger: **the shipped FULL_DECODE_ONLY decode graph runs the 5-kernel Triton HC chain, not the
-fused native op** — the earlier L1 native-chain numbers (§10.1) are a proxy for that path, not the
-deployed one. The isolated HC layout contribution to the -425 ms bundle remains ~-124 ms (5.0 %),
-consistent with the L1 A/B; the rest is QSA narrow (~-141 ms) and FLA tile (~-125 ms) in the same
-boot, so attribution of the bundle must stay by construction, not by sum.
+**Fix (commit `e0098e0562`):** the layout path is gated on **`rows >= 2048`**
+(`_HC_PREFILL_LAYOUT_MIN_ROWS`), ~0.4 ms/mix of margin over break-even.
+
+**Validated in the final matrix** (`tp8final`, 16-flag bundle: two-flag base + `GDN_OUTPROJ_GEMV` +
+the gated `HC_PREFILL_LAYOUT` + `QSA_PREFILL_NARROW` + `FLA_CHUNK_H_TILE=16x4` +
+`SMALL_M_GEMV_MAX_M=8`, tree `551bce3909`): aggregated rows
+
+| metric | pre-boot baseline | `hc-mmq` (ungated) | `tp8final` (M-gated) |
+|---|---:|---:|---:|
+| step_c1 | 21.43 ms | 23.19-23.21 ms | **17.89 ms** (reps 17.91/17.87) |
+| step_c8 | 55.58 ms | 55.85-55.97 ms | **52.86-52.97 ms** (agg 151.0 t/s) |
+| TTFT@512 | 492.6 ms | 526-540 ms | **464.5 ms** (465.9-467.2 per rep) |
+| prefill_4096 | 1666.5 t/s | 2014.5-2017.1 t/s | **2008.8 t/s** |
+
+The arithmetic closes exactly: `hc-mmq` 23.19 - `GDN_OUTPROJ` 3.48 - the gated copy 1.77 = 17.94,
+and the `gdn-outproj`-alone c1 was 17.95. So with the M-gate the layout flag is **c1-neutral**
+(the 17.89 is the GDN-outproj arm's own gain plus noise), costs no TTFT@512 (26 ms better than the
+492.6 baseline there), and keeps its prefill_4096 share. The c1 attribution is therefore: the
++1.77 was the ungated copy; the M-gate removes it. (The other c1 movement between `hc-mmq` and
+`tp8final` is the adopted `GDN_OUTPROJ` lever, not any prefill flag.)
