@@ -235,6 +235,25 @@ the c8 column stays timing-only; the +1.08 ms fixed-base shift lands in the c8 k
 (anchor 32.05 → ≈33.1 on the same decomposition) and a re-trace is optional — **the delta vs the
 fixed control is the robust number**. §0/§1/§5/§5.1/§7②/§8/§9/A.5 updated.
 
+**Rev 5.12 — 2026-12-15 03:30 (final-bundle batch-8 numerics GREEN on the fixed build; only the
+timing row is pending).** `gdn-outproj`: matrix attempt-1 stopped at 03:25 on a **harness path
+bug** (`reval2_numerics` writes `logs/reval2/numerics-final.json`; the gate looked in
+`logs/tp8final/`) — **not numerics**; re-running `numerics_gate.py` on the actual data is
+**GREEN**: prompt_ppl **1.2318803027669676** (identical to reference), batch-1 decode PPL
+**[1.1195, 1.1195]** (= the old arm's 1.11947), **batch-8 decode PPL [1.072, 1.251, 1.214, 1.18,
+1.218, 1.133, 1.15, 1.118] ×2** — all inside 1.00–1.35 (healthy control 1.07–1.31; corrupt
+2.5–93), first divergence [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61] (3–64 ✓), coherence 8/8;
+bench/ppl.py b1 1.3732, b8 1.3119–1.3732 (inside the gate-F bands; ppl.py's own hardcoded
+llama.cpp 4.22–25 `FAIL` print is ignored by the gate). **Bundle** = fixed binary `ff25938d` +
+out_proj rows 1–8 + `SMALL_M=8` (shared-weight small-M GEMV to 8 rows) + `HC_PREFILL` +
+`QSA_PREFILL` + `FLA` + two-flag base, `[1..8]`. So **the c8 corruption is gone and `_hc_gemv`
+at rows 5–8 on a correct base produces coherent output** — the out_proj rows-5–8 c8 claim is
+**numerically validated e2e**; **only the timing row is pending** (attempt 2 relaunched 03:26;
+archived `logs/tp8final/boot1-gatepath-bug/`). Expected when the timing lands: bundle c8 ≈
+**52.3–52.4 ms** (control 56.66 − out_proj ≈3.3 − SMALL_M ≈1.0), **agg ≈153 t/s**; attribution
+(out_proj vs SMALL_M) from the measured row. §1/§5/§7②/§8/§9/A.5 updated; c1 17.952 remains
+banked, c8 re-bank pending the bundle row.
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
@@ -357,7 +376,7 @@ Evidence base:
 | prefill arm `hc-mmq` (combined; **not adopted as base**) | prefill_4096 **2017.1 t/s**, TTFT@4096 **2030.6 ms** (control 1666.5 / 2457.8 → **−427.2 ms, +21.0 %**; valid — prefill rows coherent); decode c1 **23.213** (+1.78, timing on the corrupt-output base; attributed to the HC-layout leak, fixed by hc-opt M-gate `e0098e0562`, not the `[1..8]` grid; clean base+grid arm c1 17.952 proves base+grid clean), **c8 55.847 / agg 143.25 — VOID (build#2 corrupt-output timings)**, TTFT@512 528.9 (+36.3 — timing on the corrupt base; leak-attributed); QSA flag inert at ≤512 tokens (`prefill-attn` 02:29; sha `77f688818c`, env_sha `0f74af27`; `gdn-outproj` 03:07) |
 | measured step — **fixed-base control** (`iso-revert`, new control) | **c1 21.478 ms (attach 21.484) · c8 56.66 ms (attach 56.642) · agg 141.19 tok/s (attach 141.24)** — batch-8 coherent (`batch8_ppl` [1.11, 1.14, 1.13, 1.27, 1.23, 1.15, 1.16, 1.18], prompt PPL 1.23188, b1 1.17); prefill_4096 1665.0 t/s, TTFT@512 493.2 ms, TTFT@4096 2460.1 ms, KV 584,168; HEAD `60e6e66ce5`, `.so ff25938d2c7d`, `env_sha 9f208440`, dirty 0, `[1..8]`, boot 03:05:29 (`gdn-outproj` 03:17; `notes/47`; `notes/99`). **Predecessor `kfusion-gdn` row (build#2, corrupt-output base) is retired**: c1 21.433 valid timing, c8 55.580 / agg 143.94 void (+1.08 ms vs fixed base) |
 | **with GDN `out_proj` fix arm** (c1 measured/VALID; c8 pending fixed-build arm row) | **c1 17.952 ms (attach 17.954) — VALID, coherent c1 output; −3.48 ms (−16.2 %)**; on the fixed build c1 expected to reproduce **≈17.95–18.0** (control 21.478, trace −3.48 → 17.998; old arm 17.952 was on the same rows-1 path); **c8 pending**: fixed-base control 56.66 → expected arm **≈53.3–53.4 ms** (56.66 − 3.27…−3.40; trace-bounded −3.40 → 53.26), **agg ≈149–150 t/s**, delta ≈ −3.3 ms if batch-8 numerics clean; prefill 1664.6 t/s, TTFT@512 493.5 valid/unchanged; env_sha `935ef39f`, HEAD `08cccc14e9` (old arm boot), `.so b4fe2226cb37`; `notes/47` `acca6ffce1`/`dc2ee21166`; fixed-build arm row pending |
-| **with GDN `out_proj` fix arm** (c1 measured/VALID; c8 VOID; `gdn-outproj` row; adopt c1, hold c8) | **c1 17.952 ms (attach 17.954) — VALID, coherent c1 output; −3.48 ms (−16.2 %)**; **c8 52.314 / agg 152.92 / −3.27 ms / +9.0 t/s — VOID pending fixed-base control** (the same boot's c8 outputs were corrupt because the build#2 base is batch-8 corrupt; root cause `d8c175c0f0`; expected fixed-base arm c8 ≈54.1–54.7 ms, delta ≈ −3.3 ms, L1-bounded −3.40); prefill 1664.6 t/s, TTFT@512 493.5 (valid, unchanged), KV 588,160; env_sha `935ef39f`, HEAD `08cccc14e9`, `.so b4fe2226cb37`, dirty 0; 1 boot; L1→e2e mask 1.01 @c1 (c8 mask void) (`gdn-outproj` 03:07; `notes/47` `acca6ffce1`/`dc2ee21166`) |
+| **final bundle** (fixed binary `ff25938d` + out_proj rows 1–8 + `SMALL_M=8` + HC/QSA/FLA prefill flags + two-flag base, `[1..8]`) — **batch-8 numerics GREEN; timing row pending** | numerics: prompt_ppl **1.2318803027669676** (identical), b1 **[1.1195, 1.1195]**, **b8 [1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15, 1.118] ×2** (healthy 1.00–1.35; corrupt 2.5–93), first-divergence [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61] (3–64 ✓), coherence 8/8; bench/ppl b1 1.3732, b8 1.3119–1.3732; **expected c8 ≈52.3–52.4 / agg ≈153 t/s** (control 56.66 − out_proj ≈3.3 − SMALL_M ≈1.0) — **pending timing row** (attempt 2 relaunched 03:26; attempt-1 stopped on a harness path bug, not numerics) (`gdn-outproj` 03:28) |
 | decode kernel set | `VLLM_GFX906_Q8_MULTIVEC=1` + `VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1` (both adopted 2026-12-15 00:27–00:51); HC remains **fp16** (Q8 default-OFF, below gate), 4-row-chunked above 4 rows; MoE grouped-MMQ crossover at ≥5 rows (`VLLM_GGUF_MOE_MMQ_MIN_TOKENS=5`, **not overridden**); dense two-plane repack **default-OFF, not in the canonical env** |
 
 **Why TP8 ≠ half of TP4 per rank.** TP8 halves the *sharded* tensors (experts, GDN, QSA,
@@ -530,6 +549,7 @@ alignment, *not* transport.
 | old corrupt-base row `kfusion-gdn` (RETIRED) | 21.433 (valid timing) | — | 55.580 (void; **+1.08 ms** vs fixed base) | build#2 `.so b4fe2226cb37` corrupt-output base |
 | **with GDN `out_proj` fix** (arm) | **17.952** (c1 valid, banked) | — | **pending fixed-build arm row** (expected ≈53.3–53.4; agg ≈149–150) | c1 −3.48 banked; c8 expected −3.27…−3.40 vs 56.66; c1 kernel block **5.69** |
 | **fixed-build arm (expected)** | ≈17.95–18.0 | — | ≈53.3–53.4 | 56.66 − 3.27…−3.40; trace-bounded −3.40 → 53.26; **pending row + batch-8 gate** |
+| **final bundle — numerics GREEN, timing pending** | ≈17.9–18.0 | — | ≈52.3–52.4 (expected) | fixed binary `ff25938d` + out_proj rows 1–8 + `SMALL_M=8` + prefill flags; batch-8 PPL [1.07…1.25] ×2 coherent; c8 delta = out_proj ≈ −3.3 + SMALL_M ≈ −1.0 vs control 56.66; agg ≈153; **attempt 2 relaunched 03:26** |
 | trace `busy_adj` (profiler on) | 22.83 | 35.56 | 58.73 (c8 = build#2 timing, void) | trace, median steady step (≈3–6 % above unprofiled); c1/c4 coherent |
 | **collective bucket, skew-corrected** | **6.07** (26.6 %) | **7.23** (20.3 %) | **11.51** (19.6 %; **build#2 timing — void, re-trace pending**) | 99 nccl nodes = 96 layer AR + **embedding AR (idx 0, 13.3 / 17.6 / 13.5 ms raw)** + **PLE AR (layer 1)** + logits AG (idx 98, 87.8 / 159.5 / 273.6 µs); per-node median **steady idx 31–97 = 46.2 / 56.8 / 97.2 µs, early idx 1–30 = 75.0 / 90.9 / 125.2 µs** (all-node 46.6 / 58.1 / 97.9); = transfer floor + **skew 2.54 / 2.60 / 3.94 ms** |
 | — 96-AR chain L1 (transfer-only floor) | 3.53 | 4.63 | 7.57 | `ar-fuse` 23:55, §A.4 |
@@ -695,8 +715,13 @@ collectives, HBM roof and node floor). What the 00:00 phase settled and what the
     L1 warps=1 hc-vs-rocBLAS relL2 5.9e-7 @M=1 / 8.0e-6 @M=8, cos 1.00000000. **c1 kernel block
     9.21 → 5.69 ms (486 GB/s)**; fixed-base c8 kernel block est. ≈33.1 (arm est. ≈29.7–29.9);
     prefill GDN out_proj stays rocBLAS fp16 (40.8 ms = 1.7 % of prefill). **Adopt c1, hold c8
-    (`notes/47` `acca6ffce1`/`dc2ee21166`); re-bank c8 on the fixed-build arm row.** This was
-    the first >1.5 ms single-stream candidate left.
+    (`notes/47` `acca6ffce1`/`dc2ee21166`); re-bank c8 on the fixed-build arm row.** **Rev 5.12:
+    the out_proj rows-5–8 c8 path is now numerically validated e2e** — the final bundle (fixed
+    binary + out_proj rows 1–8 + `SMALL_M=8` + prefill flags) has batch-8 PPL [1.072, 1.251,
+    1.214, 1.18, 1.218, 1.133, 1.15, 1.118] ×2, coherence 8/8, prompt PPL 1.2318803027669676,
+    b1 1.1195 = the old arm's value (so `_hc_gemv` at rows 5–8 on a correct base is coherent);
+    only the timing row is pending (expected bundle c8 ≈52.3–52.4, agg ≈153; out_proj ≈ −3.3 +
+    SMALL_M ≈ −1.0 vs control 56.66). This was the first >1.5 ms single-stream candidate left.
   * **hc 3.18 → 11.50 ms** — 1.9× its c1 byte roof (1.694 ms), 3.4× at c8 (fp16 2-pass); the Q8
     fix measured below gate (lever ①), so this is geometry (down 176–385 GB/s; up-gate
     2560 CTAs × 1 output column).
@@ -892,8 +917,11 @@ below);
 **~350–360 tok/s** once the dense term is charged at its measured kernel floor (4.6–5.1 ms);
 **On the fixed (reverted) build the control is 56.66 ms / 141.19 t/s** (batch-8 coherent,
 `iso-revert`); the corrupt-base 55.58 / 143.9 is retired (+1.08 ms). The out_proj arm is
-**expected at ≈53.3–53.4 ms / ≈149–150 t/s** (delta ≈ −3.3 ms; pending the fixed-build arm row),
-and the banked measured win is **c1 17.952 ms (55.7 tok/s)**. With ~350–360 tok/s as the
+**expected at ≈53.3–53.4 ms / ≈149–150 t/s** (delta ≈ −3.3 ms; pending the fixed-build arm row);
+the **final bundle** (out_proj rows 1–8 + `SMALL_M=8` + prefill flags) is expected at **c8
+≈52.3–52.4 ms / agg ≈153 t/s** (−3.3 out_proj −1.0 SMALL_M vs control 56.66; **batch-8 numerics
+GREEN** — b8 PPL [1.07…1.25] ×2, coherence 8/8; timing row pending, attempt 2 relaunched
+03:26), and the banked measured win is **c1 17.952 ms (55.7 tok/s)**. With ~350–360 tok/s as the
 practical wall, the gap is then ~2.3–2.4×, carried by the fixed-base c8 kernel block ≈33.1 ms
 (arm est. ≈29.7–29.9; on the build#2 family map gemm_dense ~9.0 incl. GDN out_proj 0.57, HC
 11.50, moe 7.95, norm_elem 5.32, gdn 4.26, attention 2.75 — build#2 timings, delta vs fixed
@@ -935,8 +963,9 @@ c1 kernel block now 5.69 ms. Removing the stale-allowlist GEMM plus halving `nor
 | MoE bandwidth recovery ≤ +14 % prefill | **medium** — 601 ms at 45–48 % of roof; the wide tile was negative, a two-phase load is untested | the PR #21698 pattern may not transfer to the MoE kernel | L1 probe of `load_tiles_q8_0` on `w1`/`w2` |
 | collective line = **trace 6.07 / 7.23 / 11.51 ms**; **99 nodes = 98 ARs + 1 AG** (96 layer ARs + embedding AR idx 0 + PLE AR `model.layers.1.ple` + logits AG idx 98); steady idx 31–97 = 46.2/56.8/97.2 µs, early 1–30 = 75.0/90.9/125.2 µs, idx 0 = 13.3/17.6/13.5 ms raw; 96-chain L1 3.53/4.63/7.57 = transfer floor, skew 2.54/2.60/3.94 | **high** (census fixed by `profile-decode` 01:23 + `ar-fuse` `notes/45` `007aec0b48`); **medium** on the skew split (depends on the `skew` estimator; trace `busy_adj` 22.83/35.56/58.73 is 3–6 % above the unprofiled step) | the collective bucket includes some non-transfer wait, so 6.07 ms overstates pure transfer but is what the device spends; the skew/transport boundary is a modelling choice | push-8: built default-OFF, **e2e not viable as-is** (flag slows host load ~6× even warm, mechanism open), no row → **AR line stays trace-based** (`notes/45` `d01ec75b65`); the last-node census is settled (rev 5.2) |
 | trace family map (c1: gemm_dense 6.09, norm_elem 3.42, hc 3.18, moe 1.27, attention 0.93, other 0.84, gdn 0.69, fill 0.24, ple 0.03) | **medium-high** — sums to busy_adj; HC 11.50 @c8 matches the HC L1 11.837; routed experts 1.27 vs 0.489 roof; **provisional** classification | family boundaries are heuristic (`_hc_gemv` lands in gemm_dense, `hc` includes hc_norm; `Cijk` could be another projection set) | `profile-decode` confirms family mapping; kernel-name gate list |
-| **c8 corruption incident (build#2) — RESOLVED** | **fixed on the reverted build** — build#2 grouped-multivec arm ignored `dst_stride`/`row_offset` → rows 5–8; csrc revert `d8c175c0f0` + rebuild `.so ff25938d2c7d`; `iso-revert` batch-8 coherent (`batch8_ppl` [1.11, 1.14, 1.13, 1.27, 1.23, 1.15, 1.16, 1.18]), prompt PPL 1.23188, b1 1.17; **fixed-base control c1 21.478 / c8 56.66 / agg 141.19**; corrupt rows retired (+1.08 ms c8 shift); final matrix GO | `notes/46` §8; `notes/99`; `notes/47` `acca6ffce1`/`dc2ee21166`; `gdn-outproj` 03:17 | fixed-build arm row pending (expected c8 ≈53.3–53.4, c1 ≈17.95–18.0, agg ≈149–150); batch-8 coherence gate stays mandatory | `gdn-outproj`/QM fixed-build arm boot + numerics |
-| **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8** (+ 12-call `triton_matmul` 1.35 ms @c8) **= GDN `out_proj`** | **c1 VALID/banked; c8 re-bank pending fixed-build arm row** — **c1 17.952 ms (−3.48, −16.2 %), coherent c1 output** (fixed build expects ≈17.95–18.0); **c8 expected ≈53.3–53.4** on fixed-base control 56.66 (delta −3.27…−3.40, trace-bounded 53.26; agg ≈149–150); old c8 52.314 / agg 152.92 retired (build#2 corrupt-output base); L1: rocBLAS 3.571 → `_hc_gemv` 1-warp 0.325 ms @c1 / 3.573 → 0.565 ms @c8; Q8 rejected; L1 warps=1 hc-vs-rocBLAS relL2 5.9e-7 @M=1 / 8.0e-6 @M=8, cos 1.00000000; prompt PPL 1.2318803027669676 / forced NLL 0.16043566408468535 bit-identical; c1 kernel block 9.17→5.69; adopt c1, hold c8 | fixed-build arm row + batch-8 numerics gate pending (matrix or `gdn-outproj` boot); c1 mask 1.01 (c8 mask void); greedy canary not a valid gate here (old-A = old `.so` + pre-GDN env); `--check` applies to control; `notes/47` §6.6 placeholder | `gdn-outproj` 03:17; `notes/47` `acca6ffce1`/`dc2ee21166`; fixed-build arm boot |
+| **c8 corruption incident (build#2) — RESOLVED; batch-8 numerics GREEN on the fixed build** | **fixed on the reverted build** — build#2 grouped-multivec arm ignored `dst_stride`/`row_offset` → rows 5–8; csrc revert `d8c175c0f0` + rebuild `.so ff25938d2c7d`; `iso-revert` batch-8 coherent (`batch8_ppl` [1.11…1.18]), prompt PPL 1.23188, b1 1.17; **fixed-base control c1 21.478 / c8 56.66 / agg 141.19**; final-bundle numerics GREEN (b8 PPL [1.072…1.251] ×2, coherence 8/8, first-divergence [4…61], prompt PPL 1.2318803027669676 identical); corrupt rows retired (+1.08 ms c8 shift); final matrix GO | `notes/46` §8; `notes/99`; `notes/47` `acca6ffce1`/`dc2ee21166`; `gdn-outproj` 03:17/03:28 | **timing row pending** (attempt 2 relaunched 03:26; attempt-1 stopped on a harness path bug `logs/reval2/numerics-final.json` vs `logs/tp8final/`, not numerics); batch-8 coherence gate stays mandatory | `gdn-outproj`/QM bundle timing boot |
+| **final bundle — numerics GREEN, timing pending** | **batch-8 numerics**: prompt_ppl 1.2318803027669676 (identical), b1 [1.1195, 1.1195], **b8 [1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15, 1.118] ×2**, first-divergence [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61] (3–64 ✓), coherence 8/8; bench/ppl b1 1.3732, b8 1.3119–1.3732; **rows-5–8 `_hc_gemv` coherent on a correct base → out_proj c8 path e2e-validated** | fixed binary `ff25938d` + out_proj rows 1–8 + `SMALL_M=8` + HC/QSA/FLA prefill flags + two-flag base, `[1..8]`; **expected c8 ≈52.3–52.4 / agg ≈153** (control 56.66 − out_proj ≈3.3 − SMALL_M ≈1.0); timing + attribution decomposition pending | `gdn-outproj` 03:28; attempt 2 relaunched 03:26 | bundle timing row + env_sha/sha | `gdn-outproj`/QM bundle boot |
+| **36-call fp16 rocBLAS `Cijk…HHS` = 3.78 / 3.77 / 3.97 ms @c1/c4/c8** (+ 12-call `triton_matmul` 1.35 ms @c8) **= GDN `out_proj`** | **c1 VALID/banked; c8 numerics VALIDATED, timing re-bank pending bundle row** — **c1 17.952 ms (−3.48, −16.2 %), coherent c1 output** (fixed build expects ≈17.95–18.0); **rows-5–8 c8 path e2e-validated numerically** in the final bundle (b8 PPL [1.072…1.251] ×2, coherence 8/8, b1 1.1195 = old arm); **c8 timing expected**: arm ≈53.3–53.4 on control 56.66 (delta −3.27…−3.40; trace-bounded 53.26), bundle ≈52.3–52.4 with `SMALL_M=8` (≈ −1.0); old c8 52.314 / agg 152.92 retired (corrupt base); L1: rocBLAS 3.571 → `_hc_gemv` 1-warp 0.325 ms @c1 / 3.573 → 0.565 ms @c8; Q8 rejected; L1 warps=1 hc-vs-rocBLAS relL2 5.9e-7 @M=1 / 8.0e-6 @M=8, cos 1.00000000; prompt PPL 1.2318803027669676 / forced NLL 0.16043566408468535 bit-identical; c1 kernel block 9.21→5.69; adopt c1, hold c8 | bundle timing row + attribution (out_proj vs SMALL_M) pending; c1 mask 1.01; greedy canary not a valid gate here; `--check` applies to control; `notes/47` §6.6 placeholder | `gdn-outproj` 03:28; `notes/47` `acca6ffce1`/`dc2ee21166`; bundle timing boot |
 | the c8 step outside dense+HC (~32 ms kernel block) | **medium** — trace families: gemm_dense 12.44, hc 11.50, moe_expert 7.95, norm_elem 5.32, gdn 4.26, attention 2.75, other 0.83 | **MoE at 8 rows is 7.95 ms, not 20–30 ms** — so `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` is worth ≤~2 ms at c8, not a top lever; the real weight is gemm_dense/HC/norm_elem | one boot with `VLLM_GGUF_MOE_MMQ_MIN_TOKENS=64` to price it; `Cijk` attribution |
 | fills closed | **high** — real-path **15 (L1) / 19.1 ms (P4) = 0.6–0.8 % prefill**; P4 sees `FillFunctor<half>` 470×39 µs and no big `FillFunc<int>`; decode trace fill = 0.24 / 0.23 / 0.62 ms (57→152 calls) | a future kernel might add a large fill | P4 trace counts fill bytes |
 
@@ -1270,3 +1299,13 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | arm on fixed build (expected, pending row) | **c8 ≈53.3–53.4** (56.66 − 3.27…−3.40; trace-bounded −3.40 → 53.26), **c1 ≈17.95–18.0** (control 21.478; old 17.952 on same rows-1 path), **agg ≈149–150 t/s**, prefill/TTFT unchanged — pending fixed-build arm row + batch-8 numerics gate | `gdn-outproj` 03:17; `notes/47` §6.6 |
 | c8 trace / family map | 01:11 trace is build#2 → c8 column timing-only; +1.08 ms lands in c8 kernel block (32.05 → ≈33.1 est.); **re-trace optional — delta vs fixed control is the robust number** | `notes/35`; this note §5 |
 | ② status | **c1 17.952 banked (coherent); c8 re-bank pending the fixed-build arm row**; c8 control 56.66 measured, corruption fixed | this note |
+
+#### Rev 5.12 (2026-12-15 03:30) — final-bundle batch-8 numerics GREEN; timing pending
+
+| item | value | source |
+|---|---|---|
+| matrix attempt-1 | stopped 03:25 on a **harness path bug** (`reval2_numerics` → `logs/reval2/numerics-final.json`; gate looked in `logs/tp8final/`) — **not numerics**; archived `logs/tp8final/boot1-gatepath-bug/` | `gdn-outproj` 03:28 |
+| numerics re-run on actual data (`numerics_gate.py`) | **GREEN** — prompt_ppl **1.2318803027669676** (identical to reference); batch-1 decode PPL **[1.1195, 1.1195]** (= old arm 1.11947); **batch-8 decode PPL [1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15, 1.118] ×2** (healthy control 1.00–1.35; corrupt 2.5–93); first divergence [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61] (3–64 ✓); coherence 8/8; bench/ppl b1 1.3732, b8 1.3119–1.3732 | same |
+| bundle | fixed binary `ff25938d` + out_proj rows 1–8 + `SMALL_M=8` (shared-weight small-M GEMV to 8 rows) + `HC_PREFILL` + `QSA_PREFILL` + `FLA` + two-flag base, `[1..8]` | same |
+| what it validates | c8 corruption is gone; **`_hc_gemv` at rows 5–8 on a correct base is coherent** → the out_proj rows-5–8 c8 claim is **e2e-validated numerically**; only the **timing row** is pending | same |
+| expected timing | bundle c8 ≈**52.3–52.4 ms** (control 56.66 − out_proj ≈3.3 − SMALL_M ≈1.0), **agg ≈153 t/s**; attribution (out_proj vs SMALL_M) from the measured row; attempt 2 relaunched 03:26 | same; `notes/47` §6.6 |

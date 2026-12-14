@@ -67,7 +67,11 @@ print("  Fixed-base control (iso-revert): c1 21.478, c8 56.66, agg 141.19 (batch
 print("  Corrupt-base kfusion-gdn (c1 21.433 / c8 55.58 / 143.94) RETIRED; fixed-base c8 = +1.08 ms.")
 print("  The 01:11 trace c8 column is still build#2 timing-only; +1.08 ms lands in the c8 kernel")
 print("  block (32.05 -> ~33.1 est.); re-trace optional, delta vs fixed control is the robust number.")
-print("  Arm expected: c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150 (pending fixed-build arm row).\n")
+print("  Arm expected: c1 ~17.95-18.0, c8 ~53.3-53.4, agg ~149-150 (pending fixed-build arm row).")
+print("  Final bundle (fixed bin + out_proj rows 1-8 + SMALL_M=8 + prefill flags): batch-8 numerics")
+print("  GREEN (b8 PPL [1.072,1.251,1.214,1.18,1.218,1.133,1.15,1.118] x2, coherence 8/8, prompt")
+print("  PPL 1.2318803027669676, b1 1.1195 = old arm); rows-5-8 _hc_gemv coherent on correct base;")
+print("  expected c8 ~52.3-52.4 / agg ~153 (control 56.66 - out_proj ~3.3 - SMALL_M ~1.0); timing pending.\n")
 print(f"{'component':44s}{'bytes':>15s}{'MiB':>9s}{'ms@769':>8s}{'share':>7s}")
 for k in ORDER:
     print(f"{NAME[k]:44s}{int(B[k]):>15,d}{B[k]/MiB:>9.1f}{ms(B[k]):>8.3f}"
@@ -239,6 +243,8 @@ print("    c1->e2e mask 1.01; c1 kernel block 9.17->5.69 (486 GB/s); fixed-base 
 print("    (arm est. ~29.7-29.9); practical c1 %.1f t/s; c8 ~149-150 agg expected (control 141.19)"
       % (1/0.017952,))
 print("    adopt c1, hold c8 (notes/47 acca6ffce1/dc2ee21166); notes/47 §6.6 = fixed-base placeholder")
+print("    final bundle: numerics GREEN (b8 PPL [1.072..1.251] x2, coherence 8/8); out_proj rows-5-8")
+print("      c8 path e2e-validated numerically; expected bundle c8 ~52.3-52.4 / agg ~153; timing pending")
 
 # ---- TP4 comparison (corrects notes/16) -----------------------------------------
 T4 = {
