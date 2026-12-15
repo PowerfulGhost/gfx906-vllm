@@ -34,7 +34,9 @@ barely moved while the kernel block fell; AR is now the largest family at c1 and
 second at c8. **c4 is not re-taken**: the build#2 batch-8 corruption touched rows 5–8
 only, so the B4 (4-row) trace was coherent; the c4 AR line stays **7.23 ms** — final
 AR line = **5.93 / 7.23 / 11.22 ms @c1/c4/c8**. The push-8 e2e was never tested on that binary (the load regression was
-seen on the two-flag build `b4fe2226cb37`).
+seen on the two-flag build `b4fe2226cb37`). **§11 (round 7, 09:50–10:30) diagnoses the
+host-load slowdown from CPU-only evidence and lands a Python-only load-safe candidate
+(lazy push init, commit `e6369740d8`); §11.6 is the exact `tp8k7ar` boot recipe.**
 
 ---
 
@@ -773,3 +775,201 @@ Artefacts:
   invalid per §7), `docs/gfx906-notes/45_ar_poison_probe.py` (import-poison
   localisation); scratch originals `scratch/ar_fuse_l1.py`, `scratch/ar_push_l1b.py`,
   `scratch/ar_push_quick.py`, `scratch/ar_poison_probe.py`.
+
+---
+
+## 11. Round 7 — the 6× host-load slowdown with `VLLM_GFX906_CUSTOM_AR_PUSH=1`
+
+CPU-only diagnosis (no GPU, no rebuild), 2026-12-15 09:50–10:30. Scope: why does the
+push flag make the **host weight-load phase ~6× slower**, and is there a load-safe
+fix? State: HEAD `030101d26e` (clean, fork-equal) + this section's fix commit
+`e6369740d8`; `.so` `45e121a97a8c4779…` (round-6 epoch `b2`, still contains the push
+csrc); canonical env `tp8k6f` (21 vars, notes/29 §Q).
+
+### 11.1 What the flag actually touches (code audit — the loader is *not* plumbed)
+
+`grep` over the whole tree for `VLLM_GFX906_CUSTOM_AR_PUSH` / `_CAR_PUSH_MULTI_RANK` /
+`pushmode_` finds exactly four readers: the Python module constant
+(`custom_all_reduce.py:42-44`), the allow-construction gate + log (`:289-294`), the
+`_push_multi_rank` decision (`:363-368`) and the `should_custom_ar` size gate
+(`:549-553`); in C++, `pushmode_` (`custom_all_reduce.cu:38`) is read from
+**`VLLM_CAR_PUSH`** (default 1) and used only in `all_reduce` (`custom_all_reduce.cuh`
+`if (world_size_ > 2 && !fully_connected_ && pushmode_ == 1)`). There are **zero hits
+in `model_executor/model_loader/`, `weight_utils.py` or `quantization/gguf*`**: the
+flag never changes a weight-load branch, and `envs.py` does not know it (the slow boot
+logs the cosmetic `Unknown vLLM environment variable detected:
+VLLM_GFX906_CUSTOM_AR_PUSH`). Hypothesis (b) "env plumbing reaches the loader" is
+**refuted**.
+
+The only engine-start delta is that `CustomAllreduce.__init__` proceeds past the
+`ws>2 and not fully_connected` early return and performs (Python, one worker at a
+time, before the load):
+1. `create_shared_buffer(ops.meta_size() + max_size)` → `hipExtMallocWithFlags(…,
+   hipDeviceMallocUncached)` + `cudaMemsetAsync` + **`cudaStreamSynchronize`** +
+   `cudaIpcGetMemHandle` + `dist.all_gather_object` + **7 × `cudaIpcOpenMemHandle(…,
+   cudaIpcMemLazyEnablePeerAccess)`**;
+2. the same for `legacy_buffer_size = max(max_size, max_all_gather,
+   max_reduce_scatter)` (second uncached allocation + second 7-peer IPC open);
+3. `torch.empty(8 MiB)` `rank_data` on the device;
+4. `ops.init_custom_ar` — C++ constructor only (`new CustomAllreduce`, pointer copies,
+   `getenv`), **no kernel, no allocation, no synchronisation**;
+5. `ops.register_buffer` (host-side fill of `rank_data`); `_init_mnnvl_buffer` is a
+   no-op on ROCm (`torch_symm_mem is None or not current_platform.is_cuda()`).
+
+No thread is started, no kernel is launched and no persistent kernel/spin exists on
+this path (the push kernel only runs inside `all_reduce`). Hypotheses (c) "spin/
+background thread" and (d) "silent other-flag toggle" are **refuted**; the surviving
+class is **(a) persistent process/GPU state created by the eager IPC + uncached-buffer
+setup**.
+
+### 11.2 Load-phase evidence (boot logs, read back at CPU time)
+
+The 02:16 flag-ON boot (two-flag base + push; `.so b4fe2226cb37`; HEAD `9cad80af02`;
+split grid; prewarm `cat` 02:13:45–02:15:56, 131 s, `Cached` 21.3 → **196.3 GB**) vs
+three flag-OFF warm boots in the same window (`kfusion-gdn`, `pdprof`, and `hc-mmq`
+on the **same HEAD + split grid**, full load 54–78 s):
+
+| phase (log timestamps, local) | `kfusion-gdn` OFF | `pdprof` OFF | `hc-mmq` OFF | **`arfuse-push` ON** |
+|---|---:|---:|---:|---:|
+| `Loading model from scratch` → PLE module init | +13 s | +13 s | +13 s | **+14 s** |
+| → first `Attempted to load weight` | +27 s | +27 s | +27 s | **+41 s** |
+| → PLE `deferring 6.33 GiB` (end of first weight pass) | **+31 s** | **+31 s** | **+30 s** | **+178 s** (last worker 185 s) |
+| weight warnings before that point | 1672 | — | 1672 | 1670 |
+| warning rate in the first pass | 53.9/s | — | 55.7/s | **9.4/s (5.7–5.9× slower)** |
+| warning rate after the PLE point | 34.2/s | — | 94.8/s | **2.4/s** |
+| `Model loading took`, first / last worker | 75 / 164 s | 51 / 130 s | **54 / 78 s** | **none (0/8)** |
+
+Notes:
+* **Same work, slower**: both flag states run 1670–1672 weight loads before the PLE
+  point (209/worker) — the flag does not change *what* is loaded, only the rate.
+* **Stalls, not a uniform per-call tax**: per-worker gaps between consecutive warnings
+  are same-second in the flag-OFF logs, but in the flag-ON log (TP0, n=209 before the
+  PLE point) **median 1.0 s, mean 0.64 s, max 20 s** — the host side stalls for
+  seconds at a time (weight loading is CPU-side GGUF-mmap → GPU copies; no AR runs
+  during it).
+* **Not the page cache**: `Cached` was 196.3 GB before the boot and **196–197 GB
+  throughout the load** (sampled 02:18:32 / 02:22:46); `MemFree` was 175–310 GB.
+* **Not the build/tree**: `hc-mmq` on the same HEAD + same split grid + same warm cache
+  loaded in 54–78 s; `csrc` diff vs the flag-OFF build is empty; the Python commits in
+  the tree are default-OFF and not executed during load.
+* **Cold cache is a separate, real effect**: the 00:53 flag-ON boot had
+  `Cached` 127 → 80 GB during load (PLE phase 173 s, 4.4 warnings/s). The 02:16 warm
+  boot reproduces the same profile with the cache verified hot — hence the round-6
+  retraction ("cold cache, not the flag" was incomplete).
+* The flag-ON boot was killed at the 5-min health budget with 1812/6224 warnings,
+  0/8 `Model loading took`, no capture, no KV, no request.
+
+### 11.3 Mechanism ranking (what remains)
+
+1. **(a1) Persistent driver state from the eager IPC/uncached setup — prime suspect.**
+   The two `hipExtMallocWithFlags(hipDeviceMallocUncached)` allocations and 7-peer
+   `cudaIpcOpenMemHandle(cudaIpcMemLazyEnablePeerAccess)` calls are the only long-lived
+   objects the flag creates; on this **non-fully-connected PCIe topology** (4 root
+   complexes, 2-hop) the peer-aperture/P2P setup or the uncached mapping could make
+   later host-side pinned allocations / `hipMalloc` / H2D copies hit slow paths, which
+   would appear exactly as multi-second stalls inside the loader. Not proven, and not
+   provable CPU-only.
+2. (a2) `cudaStreamSynchronize` at init leaving some queue state — weak (the flag-OFF
+   path also synchronises at capture).
+3. (a3) `dist.all_gather_object`/cpu-group interaction — weak (flag-OFF boots do host
+   collectives at init too; no thread is left behind).
+4. Refuted: loader/GGUF plumbing (11.1), spin kernel/thread (11.1), cold cache (11.2),
+   build/tree drift (11.2), silent flag collision (only 4 readers).
+
+### 11.4 The load-safe candidate fix (Python-only, committed)
+
+**Commit `e6369740d8`** (on top of `030101d26e`, **not pushed**; one file
+`vllm/distributed/device_communicators/custom_all_reduce.py`, +98/−32; no csrc edit,
+`.so` unchanged → **no rebuild**): a lazy push init.
+* `VLLM_GFX906_CUSTOM_AR_PUSH_LAZY` (default **1**, and only active when the push flag
+  is on) defers steps 1–3 of §11.1 to `_ensure_push_ready()`, which is called from
+  `capture()` (entry, **before** `torch.cuda.graph` begins and **after** the weight
+  load), `register_graph_buffers()`, `should_custom_ar()`, `all_reduce()` and
+  `custom_all_gather()`.
+* `VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=0` restores the previous eager construction (for an
+  A/B if wanted); with the push flag off, the code path is unchanged.
+* **Why it is load-safe**: no all-reduce runs during weight loading (the only runtime
+  AR in the GGUF path is the QSA out-proj, `gguf.py:2187`, and no forward exists until
+  after capture); `close()` is `_ptr`-guarded; `capture()` entry runs outside the CUDA
+  graph capture, so the init's `cudaStreamSynchronize`/host collective are legal;
+  `_init_mnnvl_buffer` stays on the eager path only (no-op on ROCm anyway).
+* **Residual risk (stated plainly)**: the mechanism is unproven, so this may be a
+  partial fix. If the load is still slow, the boot is killed at the 5-min budget and
+  nothing is lost; if the load returns to the flag-OFF range, the eager IPC/uncached
+  setup is confirmed as the cause and the same boot also delivers the AR cells.
+
+### 11.5 The `tp8k7ar` boot recipe (optional 3rd round-7 boot; notes/51 §2)
+
+**Tree/build**: pin **`e6369740d8`** (tree clean at that sha; Python-only, so no
+rebuild — `.so 45e121a97a8c4779…` stays; engine diff vs `030101d26e` = the one file).
+Reboot env (`FINAL_ENV` = the 21-var `tp8k6f` env, notes/29 §Q line 1185; add exactly
+one variable and, for the record, the lazy knob which is the default anyway):
+
+```
+VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8;VLLM_GFX906_Q8_REPACK_MMQ=1;VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1;VLLM_GFX906_MOE_TWO_PHASE=1;VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32;VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4;VLLM_GFX906_MOE_W2_LOOP=16;VLLM_GFX906_QSA_PREFILL_FULLTAIL=1;VLLM_GFX906_CUSTOM_AR_PUSH=1;VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=1
+```
+Flags: `FINAL_FLAGS` = `--tensor-parallel-size 8 -cc.mode=none
+-cc.cudagraph_mode=FULL_DECODE_ONLY
+-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]`; label `tp8k7ar`,
+:8100, TP8, gate-first → warm-up → attach → S2 → P1 (notes/51 §2 sequence).
+
+**What to read (in this order):**
+1. **Load witness** — `Loading model from scratch` → first `deferring 6.33 GiB` should
+   return to **~30 s** (control 30–31 s) and all 8 workers should print
+   `Model loading took` (control: 54–78 s total). If that is the case the fix worked;
+   if the PLE phase is again >120 s, kill at the 5-min budget and report
+   "lazy init insufficient" (then the next diagnostic is the `--disable-custom-all-reduce`
+   boot: flag ON but CA never constructed — fast load ⇒ CA construction is causal;
+   slow load ⇒ something outside CA construction, which would contradict the 4-reader
+   audit and should be escalated).
+2. **New log line** — `Custom allreduce: push-path buffers initialised on first use
+   (VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=1), after the weight load.` (once, at capture).
+3. `Custom allreduce: push-based one-shot on 8 PCIe ranks` + `Using ['CUSTOM']` lines.
+4. Gate GREEN (notes/51: prompt_ppl `1.2318803027669676`, batch-1 identical, batch-8
+   healthy), capture `2/2 + 8/8`, KV line.
+5. **AR leg vs the same-binary control `tp8k7fo`** (notes/51 §2): **Δc1 ≤ −2.0 ms
+   and/or Δc8 ≤ −4.0 ms**, `|Δprefill| ≤ 1 %`, guards (`|Δc1| ≤ 0.5` unless AR adopted,
+   no c8 regression > +0.3). Load witness ≤ ~40 s for the arm.
+6. **Per-AR timing — the in-engine `[AR]` probe is NOT usable as-is.** The probe from
+   `ce77b2d535` (`vllm/distributed/device_communicators/ar_probe.py` + `ar_timer`
+   wrapping in `cuda_communicator.py`; env `VLLM_GFX906_AR_PROBE=1`; prints
+   `[AR] n=<i> pid=<pid> dev_id=<gpu> bytes=<n> dtype=<dtype> host=<ms> dev=<ms>
+   t=<s>` to **stderr**, i.e. into `logs/ab/server-<label>-<port>.log`) is **not in
+   the current tree** (`git merge-base --is-ancestor ce77b2d535 HEAD` = false; no
+   `AR_PROBE`/`ar_timer` under `vllm/`). The module object is still retrievable and
+   was preserved as `scratch/k7_ar/ar_probe.ce77.py` + `probe_hook.ce77.diff`; but it
+   was built for **eager** AR calls: with FULL-graph decode the Python wrapper does
+   not execute per replayed AR, so it cannot prove the in-graph saving (it would only
+   time vLLM's eager profile/warmup forward; direction-only). **Recommendation: do
+   not restore it for `tp8k7ar`** — use (i) the pre-registered clean same-binary
+   **cell** delta (notes/51 allows it), and (ii) if per-AR provenance is wanted, one
+   small profiler boot on the same env (`scratch/pd_final.sh` pattern; the trace's
+   `collective` family *is* the AR line: final-binary baseline 5.93 / 11.22 ms,
+   99 nodes, steady 46.2 / 97.2 µs). Only if lead insists: restore the module + one
+   hook hunk (Python-only, second tree edit, must be committed and pinned before the
+   boot) and set `VLLM_GFX906_AR_PROBE=1`; expect *eager* push-vs-RCCL dev times
+   (RCCL eager 84 / 137 µs @5 KB / 40 KB; push should be clearly below) and treat it
+   as direction-only.
+
+### 11.6 Artifacts (all CPU-only, under `scratch/k7_ar/`)
+
+`lazy_push_init.patch` (the `030101d26e→e6369740d8` diff), `boot_recipe_tp8k7ar.sh`
+(exact env/flags/witness for QM), `analyze_load_phases.py` + `load_phase_evidence.txt`
+(the load-phase numbers in §11.2), `probe_status.md` + `ar_probe.ce77.py` +
+`probe_hook.ce77.diff` (why the probe is not recommended and what restoring it would
+take), `README.md` (index + verdict).
+
+### 11.7 Plain verdict for the time box
+
+* The mechanism is **narrowed but not proven**: the flag has no loader plumbing, adds
+  no thread/kernel, and its only side effect is the eager **uncached-IPC setup at
+  engine start**; the 02:16 warm-cache boot shows stalls (up to 20 s) inside the host
+  load from the very first weights.
+* The **minimal load-safe candidate** is committed as `e6369740d8` (lazy push init,
+  Python-only, default-on for the push path, `..._LAZY=0` escape hatch). It is
+  **cheap to test in the one spare `tp8k7ar` slot** and does not touch the engine's
+  weight-load code, csrc or `.so`.
+* If `tp8k7ar` cannot run, the residual is: AR push-8 stays **built, default-OFF,
+  e2e NOT MEASURED**; the load regression is documented here with the exact log
+  evidence; the fix is available on the shelf (unpushed, `e6369740d8`) for any later
+  round with a warm-cache boot slot.
