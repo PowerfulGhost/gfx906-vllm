@@ -1300,3 +1300,171 @@ crossed: pp4096 1.032×, S2 1.031×, P1 1.20×**). `.so` epochs/backups
 `logs/k6_moe_build.log` (b1) / `logs/k6_moe_build2.log` (b2); T3's op table, M-gate,
 c8 attribution and JIT caveat are §19 (port-moe); T2's kernel/L1 and its e2e share are
 `notes/49` §8.2/§9.
+
+---
+
+## 19. Round-6: MoE w2 expert-loop + M-gate (T3) — adopted; canonical `tp8k6f` (+ T2 QSA fulltail)
+
+**Target.** MoE expert family = 630 ms of the 4096-token prefill (`notes/37` §6); w2 (down
+projection, Q8_0 `[E=512, N=2560, K=96]` per rank at TP8 = 3 blocks/row, 261,120 B/expert) was
+**3.90 ms/layer** in-engine = 1.40 GB load volume → 349 GB/s = **45 % of the 769 GB/s roof**, with
+grid `(20, 5568)` = **111,360 blocks/layer**; the round-4 two-phase loader was already adopted
+(§16). **Diagnosis** (probe `scratch/k6_moe/w2_probe.cu`, `results/kernel/moe/k6-w2-20261215/`;
+same tile/body, 107,080 blocks = routed only, probe two-phase 3.516 ms vs engine 3.903): weight-load
+phase **1.96 ms** + compute/sync **1.81 ms**; two wastes — each expert's 261 KB w2 is re-loaded
+**~10.9×/layer** (1.40 GB load volume vs **134 MB unique**), and the K loop runs **4 dot calls for
+3 real blocks** (25 % zero-padded dp4a). w2 is neither at the byte roof nor at the dp4a roof (5.2 TF
+= 10 % of int8 peak): it is tiny-block latency + re-read bound. Probe's two-phase arm is 3.516 vs
+the engine's 3.903 (11 % offset: probe grid 4 % smaller + skew/shared expert) → the design signal
+is ratio-anchored, then settled by the in-engine op A/B below (round-4 probe-baseline lesson,
+`notes/38` §13.1).
+
+**Candidate `moe_q8_0_expert_loop`** (standalone HIP prototype first, `scratch/k6_moe/w2_probe.cu`):
+one block = (128-row tile) × (a chunk of token blocks of ONE expert); the weight tile is loaded
+**once** into the same LDS layout and the block walks CHUNK token blocks, reloading only the
+0.9 KB activation tile per step; the K loop stops after the real 3 blocks. Table-free variant needs
+only `grid.y = ceil(nblocks/CHUNK)` (reload the weight tile when `expert_ids` changes inside the
+chunk). Probe (hipEvent median, 5–7 reps, two independent runs agree): two-phase 3.516/3.512 →
+**CH16 2.166/2.169 ms/layer (−38.4 %, CV 0.1–0.2 %)**, CH8 2.291/2.292, CH4 2.421, CH8 no-table
+2.348, CH8 no-KFIX 2.682 (KFIX alone −0.39 ms; weight amortization −0.83 ms); numerics **bitwise
+identical** vs two-phase (0 / 104,857,600 half elements). Target ≤2.6 ms/layer and gate
+≥−50 ms/48L both met on the probe; the absolute (ratio-anchored) projection 2.40 ms/layer =
+−72.5 ms/48L over-predicted — see the in-engine numbers.
+
+**In-engine op A/B** (`torch.ops._C.ggml_moe_a8` — the op the prefill calls — w2 [512,2560,96] Q8_0,
+topk=10, uniform routing, `VLLM_GFX906_MOE_TWO_PHASE=1` in all arms, CUDA-event median of 10–15;
+`scratch/k6_moe/inengine_w2_bitwise.py` (M=4096) and `inengine_w2_ab.py` (M=8/512/4096), CSV
+`scratch/k6_moe/inengine_w2_ab.csv`). Same-binary kernel delta, **b2** (`45e121a97a8c`, M-gated):
+
+| M (shape) | flag off µs/layer | `W2_LOOP=16` µs/layer | Δ | ×48L | output sha256 (both arms) |
+|---|---:|---:|---:|---:|---|
+| **8** (c8 decode tier, 80 routes) | **88.3** | **88.0** | 0 (loop gated off = old two-phase) | 0 | `2aeef882f8934cc9…` |
+| 512 (TTFT@512 prefill, 5120 routes) | 664.5 (min 654.6) | 620.6 (min 587.4) | −43.9 µs (−6.6 %) | **−2.1 ms** | `f9e9f804e1dfeb18…` |
+| 4096 (S2/P1 prefill, 40960 routes) | 3905.4 (min 3901.6) | **2726.6** (min 2722.7) | **−1178.8 µs (−30.2 %)** | **−56.6 ms** | `29b8c1449daafee9…` |
+
+On **b1** (`a721d9e7`, un-gated) M=4096: off **3905.2** → CH8 **2779.4** (−28.8 %, −54.0 ms/48L)
+→ CH16 **2725.4** (−30.2 %, −56.6 ms/48L), min 2722.5/max 2741.4, all arms sha256
+`29b8c1449daafee9…` + sum −714241.0 identical → **bitwise identical**. Standard harness
+(`kernels/gfx906_moe/prefill_tile_probe.py --m 4096 --tiles 0 --reps 3 --routing uniform`):
+w1 7088.6 → 7087.8 (untouched; gate is w2-only), w2 3909.1 → 2750.6, chain 11916.0 → 10755.3 =
+**−55.7 ms/48L** (W=8 chain −55.8).
+
+**The c8 +2.10 ms regression and the M-gate (`428a312ace`).** The first treatment boot (`tp8k6`,
+21-var env on b1) showed **c8 53.665 vs control 51.559 = +2.10 ms (+4.1 %)**, agg 149.1 vs 155.2;
+reproduced on the warm re-attach (53.643) → not JIT/noise/routing. Mechanism: `_gguf_moe_use_mmq`
+returns True for `num_tokens >= _gguf_moe_mmq_min_tokens()` = **5** (`gguf.py:1077`), so the **c8
+decode tier (M=8) takes the MMQ `ggml_moe_a8` path** → `ggml_moe_q8_0_q8_1_cuda` → the un-gated w2
+loop ran at M=8. Op-level on `a721d9e7` (`inengine_w2_ab.py`): **M=8 off 87.2 → CH16 121.6 µs/layer
+= +34.4 µs/layer = +1.65 ms/48L**, output bitwise identical (`2aeef882…`); the loop's grid
+collapses to `20 × ceil(76/16) = 5` = **100 programs** vs the two-phase's ~1480 → latency-bound.
+**Fix**: loop only when `w2_loop > 0 && ncols_x <= 4*QK8_0 && (ncols_x % QK8_0) == 0 && ncols_y >=
+1280` (2-line gate in `ggml_moe_q8_0_q8_1_cuda`); for the w2 call `ncols_y` = routed token slots =
+M·topk = 10M → `>= 1280` ⇔ **M ≥ 128** at topk=10: prefill M=512/4096/131k take the loop; decode
+tiers M≤8 (≤80 slots) and untested M=9–127 keep the two-phase kernel byte-for-byte; w1
+(`ncols_x=2560`) excluded as before. Verified on b2: M=8 off 88.3 / CH16 88.0 µs/layer (gated off,
+`2aeef882…`); M=512 664.5→620.6 (`f9e9f804…`); M=4096 3905.4→2726.6 (`29b8c144…`). b2 boots:
+c8 **51.670 vs control 51.580 = +0.09 ms** (|Δ| ≤ 0.3 PASS).
+
+**Production change / env semantics.** `csrc/quantization/gguf/moe.cuh`: `moe_q8_0_expert_loop`
+kernel + dispatch, +180 lines (`807ee3a83a`), then the M-gate (`428a312ace`). Env
+`VLLM_GFX906_MOE_W2_LOOP=<chunk>` — read in C++ only via `std::getenv` in a function-local static
+in `ggml_moe_q8_0_q8_1_cuda` (parsed once at first w2 dispatch → must be in the boot env);
+**`=16` recommended** (CH16; `=8` alt; `=1` maps to chunk 4; unset/0 = two-phase byte-for-byte).
+No Python/`envs.py`/`gguf.py` wiring, no other env: it layers on the 19-var `tp8gdn` FINAL_ENV (w1
+still `VLLM_GFX906_MOE_TWO_PHASE=1`). No new VRAM, LDS unchanged (20.2 KB), decode M≤8 untouched,
+output bitwise identical. Commits on `gfx906-opt` (not pushed): **`807ee3a83a`** (w2 loop) →
+**`f5582a8af1`** (T2 QSA fulltail, `notes/49`) → **`428a312ace`** (M-gate; = HEAD at the final
+boots).
+
+**Builds / epochs / anchors.** b1: `_C a721d9e7b09441e7…` 131,504,616 B 08:09:23 (`_rocm_C
+772de2534a7fbe7f…`, `_C_stable cde6c8baf7e97196…`, `_moe_C 024db51226457757…`); build
+`logs/k6_moe_build.log` (`BUILD_EXIT=0` 08:09:26, cold 125-target, `vllm-0.1.dev12648+g30f077142…`);
+backup `scratch/_C.abi3.so.66b8fb13.bak`. b2: `_C 45e121a97a8c4779…` 131,500,568 B 08:47:51
+(`_rocm_C db821bb446dcf082…`, `_C_stable 8ac5b949149dffae…`, `_moe_C cc3d65da65eb432d…`); build
+`logs/k6_moe_build2.log` (`BUILD_EXIT=0` 08:48, `vllm-0.1.dev12651+g428a312ac.rocm714`); backup
+`scratch/_C.abi3.so.a721d9e7.bak`. **`bin_stale` story**: b1 rows read `bin_stale=1
+csrc_dirty_since_build=1` — a build-anchor artifact, not a content mismatch (anchor =
+`30f0771429`, HEAD at link 08:09:23, while the built `moe.cuh` was committed 2 min later as
+`807ee3a83a`; content matches: 0 csrc newer than `.so`, diff = `moe.cuh` only, new kernel proven
+by the op A/B); **b2 rows read `bin_stale=0 csrc_dirty_since_build=0`** (anchor `428a312ace`
+committed before the build; `moe.cuh` mtime 08:41:47 < link 08:47:51; 0 csrc newer) → the
+commit-before-build rule (`notes/40`).
+
+**Boots and rows** (engine lane only after the lead's GO; QM owns lease/container/teardown; all
+gate-first + attach + S2 2 reps w1 + P1 2 reps w0; scripts `scratch/k6_moe/tp8k6_measure.sh`,
+`k6_compare.py`; artifacts `results/kernel/moe/k6-w2-20261215/`, logs `logs/tp8k6*/`,
+`logs/ab/server-tp8k6*.log`, `results/2026-12-15/l3/*tp8k6*`).
+
+| cell | `tp8k6off` b1 ctrl (19v) | `tp8k6` b1 treat (21v) | `tp8k6fo` b2 ctrl (19v) | **`tp8k6f` b2 treat (21v) canonical** |
+|---|---:|---:|---:|---:|
+| c1 ms | 17.991 | 18.005 | 17.971 | **17.942** |
+| c8 ms / agg | 51.559 / 155.2 | **53.665 / 149.1** ← ungated loop at M=8 | 51.580 / 155.1 | **51.670 / 154.8** |
+| prefill_4096 t/s / TTFT@4096 | 2162.143 / 1894.4 | **1544.696 / 2651.66** (cold JIT) → warm **2267.821 / 1806.139** | 2158.765 / 1897.382 | **2260.634 / 1811.881** |
+| TTFT@512 ms | 436.9 | 431.8 / 433.8 | 438.809 | **433.310** |
+| S2 4096/256 ms | 1894.8/1895.6 → 1895.2 | 1810.2/1812.5 → 1811.35 | 1897.1/1892.9 → 1895.0 | **1813.4/1813.1 → 1813.25 (2258.9 t/s)** |
+| P1 131072/1 ms | 65 972.7/66 037.6 → 66 005.15 | 63 153.0/63 222.8 → 63 187.9 | 66 009.3/66 061.7 → 66 035.5 | **63 201.7/63 258.7 → 63 230.2 (2073.0 t/s)** |
+| gate | GREEN | GREEN | GREEN 08:53:27 | **GREEN 09:03:50** |
+| env_sha / bin / bin_stale | 17f12669 / a721d9e7 / 1 | 56563a5d / a721d9e7 / 1 | 17f12669 / 45e121a9 / 0 | **56563a5d / 45e121a9 / 0** |
+
+**Final same-binary comparison `k6_compare.py tp8k6fo tp8k6f`** (b2, 19 vs 21 vars; T2 `f5582a8af1`
+is Python-only and in HEAD for both boots; control boot started at `807ee3a83a` and imported the
+pre-T2 `qsa.py` with the QSA flag absent — its gate/timings are identical to `tp8gdn`):
+
+| metric | control `tp8k6fo` | treatment `tp8k6f` | Δ | rule | verdict |
+|---|---:|---:|---:|---|---|
+| S2 ttft ms | 1895.0 | **1813.25** | **−81.75 (−4.31 %)** | ΔS2 ≤ −55 | **PASS** |
+| c8 ms | 51.580 | 51.670 | **+0.09 (+0.17 %)** | \|Δc8\| ≤ 0.3 | **PASS** (restored; b1 +2.10) |
+| P1 ttft ms | 66 035.5 | **63 230.2** | **−2 805.3 (−4.25 %)** | ΔP1 ≤ −1500 | **PASS** |
+| c1 / TTFT@512 / prefill_4096 | 17.97 / 438.8 / 2159 | 17.94 / 433.3 / 2261 | −0.03 / −5.5 / +4.72 % | — | flat / T3 at M=512 / clean (warm-up) |
+
+`ACCEPTANCE (ΔS2 ≤ −55 AND |Δc8| ≤ 0.3 AND ΔP1 ≤ −1500): PASS → ADOPT BOTH` → **canonical
+`tp8k6f`** = 21-var env (19-var `tp8gdn` FINAL_ENV + `VLLM_GFX906_MOE_W2_LOOP=16` +
+`VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`), `.so b2` `45e121a9…`, tree `428a312ace`, KV 536,707 (2.05×),
+env_sha `56563a5d`. **Transfer**: T3 −56.6 + T2 −22.2 = −78.8 ms expected → measured −81.75 ms S2 /
+−85.5 ms prefill_4096 = **104–108 %**; T3's share is the full −56.6 ms (the 4096 prefill is
+T3-dominated; TTFT@512 −5.5 ms ≈ the M=512 op −2.1 ms + T2's small-share + noise). **vs `tp8gdn`**
+(66b8fb13): prefill 2160.07 → 2260.63 (+4.65 %), TTFT@4096 1896.24 → 1811.88 (−84.4 ms), S2 1895.6
+→ 1813.25 (−82.35 ms), P1 66 009.6 → 63 230.2 (−2 779.4 ms); c1/c8/agg within noise. **Parity
+crossed**: prefill 2260.63/2190 = **1.032×**, S2 2258.9/2190 = **1.031×**, P1 2073.0/1728 = 1.20×
+(`notes/37` rev 5.26).
+
+**Attribution / caveats.**
+* **Batch-8 PPL set shift is T2's, not T3's**: ctrl batch8 [1.072, 1.251, 1.214, 1.18, 1.218,
+  1.133, 1.15, 1.118] vs treat [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181] — both
+  healthy (1.00–1.35), D first-div ctrl [4…61] / treat [4…29] (all ≥3), coherent 8/8, and
+  **prompt_ppl 1.2318803027669676 and batch1 [1.119467, 1.119467] identical to the last digit**;
+  w2 output is bitwise identical at M=8/512/4096 → the shift is QSA fulltail's 3e-5 prefill shift
+  on near-tie tokens (`notes/49` §8.2). c1 unchanged (17.94 vs 17.97) — QSA fulltail is
+  prefill-only.
+* **JIT caveat**: a fresh process's **first >512-token prefill pays ≈757 ms** one-time Triton
+  compile of `_qsa_ft_prefill_kernel` (the gate prefills ≤512-token prompts → narrow path). In
+  `tp8k6`'s first attach the `prefill_4k` cell read 1544.696 t/s / 2651.66 ms; the warm re-attach
+  gave 2267.821 t/s / 1806.139 ms; S2's discarded warmup absorbed it (rep0 1810.2 = rep1 1812.5).
+  `tp8k6_measure.sh` now sends one 4096-token prefill (max_tokens=1) before the gate/attach →
+  `tp8k6f` attach clean 2260.634 t/s / 1811.881 ms. Recorded as a round-6 process caveat
+  (`notes/40`).
+* **Rebuild drift: none.** b2 control ≡ `tp8gdn`: c1 +0.07 %, c8 +0.09 %, prefill −0.05 %, S2
+  −0.03 %, P1 +0.04 %. b2 control c8 51.580 ≈ b1 control 51.559 ≈ tp8gdn 51.532 (baseline for the
+  c8 check). The same-binary pair `tp8k6fo`/`tp8k6f` isolates both flags from drift.
+* **Row chain**: `tp8gdn` → **`tp8k6f`** (canonical), with same-binary control `tp8k6fo`;
+  b1 diagnostics `tp8k6off`/`tp8k6` kept (the first `tp8k6` attach row is JIT-polluted and its c8
+  carries the un-gated-loop bug; the warm re-attach 08:39:51 is diagnostic only).
+* **Limits**: w1 was not attempted (same pattern: K-chunk outer loop + CHUNK×4 fp32 accumulators
+  per thread, 32 regs at CH8; w1 load volume 3.7 GB vs 267 MB unique, loader ≈50 % of 7.14 ms →
+  estimated −50…−77 ms/48L, needs a separate kernel because a w1 row-tile is 320 KB > LDS;
+  round-7 item, `notes/37` rev 5.26); M=9–127 prefills are untested with the loop (gated off);
+  skew routing in e2e (not the uniform op probe) is covered by the boot rows only.
+
+**Artifacts.** `scratch/k6_moe/{result.md, e2e_rows.csv, arms.csv, inengine_w2_ab.csv,
+inengine_w2_ab.py, inengine_w2_bitwise.py, w2_probe.cu, tp8k6_measure.sh, k6_compare.py,
+probe.log}` + copy under `results/kernel/moe/k6-w2-20261215/`; build logs `logs/k6_moe_build.log`
+(b1), `logs/k6_moe_build2.log` (b2); boot logs `logs/tp8k6off/`, `logs/tp8k6/`, `logs/tp8k6fo/`,
+`logs/tp8k6f/` and `logs/ab/server-tp8k6*-8100.log{,.meta.txt,.gate.json}`; L3 cells
+`results/2026-12-15/l3/*tp8k6*`; backups `scratch/_C.abi3.so.{66b8fb13,a721d9e7,45e121a9}.bak`.
+
+**Pointers.** Round-6 overview `notes/50` §2–§4; T2's kernel/L1 + e2e share `notes/49` §8.2/§9;
+retro `notes/40` (commit-before-build, M-tier enumeration, warm-up-before-attach);
+`notes/99` FINAL STATUS + §20 row 5 (w2 redesign → adopted as `tp8k6f`), `notes/37` §6/§7 rev 5.26
+(ledger: w2 3.90 ms/45 % → 2.73 ms/layer op/66 % of the byte roof; parity 1.032×), `notes/29`
+matrix (`tp8k6f` row), `notes/38` §13.1 (probe-baseline rule). This section is the T3
+kernel/L1/M-gate/c8 record.
