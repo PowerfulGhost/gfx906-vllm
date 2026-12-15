@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 
@@ -15,6 +16,8 @@ from vllm.platforms.rocm import get_cdna_version, on_gfx906
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from .qsa_decode import launch_qsa, qsa_topk
+
+logger = logging.getLogger(__name__)
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -2088,18 +2091,40 @@ def qsa_sparse_paged_attention(
         global _QSA_HIP_GATE_LOGGED
         if not _QSA_HIP_GATE_LOGGED:
             _QSA_HIP_GATE_LOGGED = True
-            print(
-                "[qsa] gfx906 HIP prefill gate:"
-                f" op={hip_op is not None} dtypes="
-                f"{(indices.dtype, block_table.dtype, token_to_req.dtype, query_positions.dtype)}"
-                f" k_strides={tuple(k_cache.stride())} v_strides={tuple(v_cache.stride())}"
-                f" v_minus_k={v_cache.data_ptr() - k_cache.data_ptr()}"
-                f" contig=(q:{q.is_contiguous()},out:{out.is_contiguous()},idx:{indices.is_contiguous()},"
-                f"bt:{block_table.is_contiguous()},t2r:{token_to_req.is_contiguous()},"
-                f"qp:{query_positions.is_contiguous()})"
-                f" -> {'HIP' if gfx906_prefill_hip else 'Triton-fallback'}",
-                flush=True,
-            )
+            if gfx906_prefill_hip:
+                logger.info(
+                    "QSA prefill: HIP kernel active (gfx906 qsa_prefill_hip; rows=%d "
+                    "k_strides=%s v_strides=%s v_minus_k=%d)",
+                    q.shape[0],
+                    tuple(k_cache.stride()),
+                    tuple(v_cache.stride()),
+                    v_cache.data_ptr() - k_cache.data_ptr(),
+                )
+            else:
+                why = []
+                if hip_op is None:
+                    why.append("_rocm_C op missing / import failed")
+                if indices.dtype != torch.int32:
+                    why.append(f"indices.dtype={indices.dtype}")
+                if block_table.dtype != torch.int32:
+                    why.append(f"block_table.dtype={block_table.dtype}")
+                if token_to_req.dtype != torch.int32:
+                    why.append(f"token_to_req.dtype={token_to_req.dtype}")
+                if query_positions.dtype != torch.int64:
+                    why.append(f"query_positions.dtype={query_positions.dtype}")
+                if k_cache.stride(3) != 1:
+                    why.append(f"k_cache.stride(3)={k_cache.stride(3)}")
+                if v_cache.stride(0) != k_cache.stride(0) or v_cache.stride(1) != k_cache.stride(1):
+                    why.append(f"v_strides={tuple(v_cache.stride())} k_strides={tuple(k_cache.stride())}")
+                logger.warning(
+                    "QSA prefill: fulltail Triton fallback (%s); rows=%d "
+                    "k_strides=%s v_strides=%s contig=(q:%s,out:%s,idx:%s,bt:%s,t2r:%s,qp:%s)",
+                    ", ".join(why) or "unknown", q.shape[0],
+                    tuple(k_cache.stride()), tuple(v_cache.stride()),
+                    q.is_contiguous(), out.is_contiguous(), indices.is_contiguous(),
+                    block_table.is_contiguous(), token_to_req.is_contiguous(),
+                    query_positions.is_contiguous(),
+                )
     fuse_inverse_rht = (
         is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
     )
