@@ -944,3 +944,40 @@ prefill. The round-7 `tp8k7ar` arm then adds the custom push-AR flags on top of 
 *Note for the round-7 report: the HC leg is a glue-only win — the c8 HC cost drops by ~1.4 ms
 without touching any kernel, memory, KV or prefill; the geometry-bound up-gate (§10.5) and the
 packed-Q8 memory trade (P4) remain the open HC items.*
+
+### 13.4 Rows in — canonical `tp8k7hc`; w1 withheld; AR boot hung
+
+**`tp8k7hc` = 22-var canonical** (21-var FINAL_ENV + `VLLM_QWEN4EXP_HC_MIX_OUT=1`; env_sha
+`836f9f04`; same b3 binary `bf98202199a5`; tree `b34dc56dd8`; gate GREEN 10:48:49; KV 537,151):
+**c1 17.892 / c8 49.889 / agg 160.356 / prefill_4096 2260.3 / TTFT@4096 1812.4 / TTFT@512 432.7 /
+S2 1811.9 / P1 63 184.95**. Against the `tp8k7fo` control (c1 17.908 / c8 51.662 / agg 154.853 /
+prefill 2257.4 / S2 1811.95 / P1 63 149.25):
+
+| metric | control | `tp8k7hc` (HC only) | delta |
+|---|---:|---:|---:|
+| step_c8 | 51.662 ms | **49.889 ms** | **−1.773 ms (−3.43 %)**; agg 154.853 → **160.356 (+3.55 %)** |
+| step_c1 | 17.908 ms | 17.892 ms | −0.016 ms (flat; bitwise) |
+| prefill_4096 | 2257.4 t/s | 2260.3 t/s | unchanged (noise) |
+| S2 / P1 | 1811.95 / 63 149.25 ms | 1811.9 / 63 184.95 ms | unchanged (+35.7 ms P1 = noise) |
+| KV | 536,707 | 537,151 | +444 tokens (+0.08 %, boot spread) |
+
+`tp8k7f` (w1+HC diagnostic, c8 50.247, Δ −1.415) and `tp8k7hc` (HC only, c8 49.889, Δ −1.773) both
+pass the pre-registered Δc8 ≤ −0.8 ms leg; the 0.36 ms spread between them is boot-to-boot c8 noise
+(±0.35 ms across the round's boots). The HC effect is a little stronger than the L1-predicted
+−1.25 ms on the attach cell: the c8 trace's cat cost was 1.27 ms and the out-param path also
+removes the block=None hidden-slice cat, so 1.4–1.8 ms in-engine is consistent; the canonical
+number is the `tp8k7hc` row above. `prompt_ppl 1.2318803027669676` and batch-1
+`[1.119467, 1.119467]` are identical to the last digit between control and `tp8k7hc` (the new
+path is bitwise); `tp8k7hc`'s gate D first-divergence `[4,4,4,4,4,4,4,4,4,22,22,24,24,24,49,49]`
+has the same batch-1-vs-batch-8 greedy tie-flip `4`s as canonical `tp8k6f`
+(`[4×10, 22×4, 29, 29]`); the gate's healthy rule is 4–61 and it is GREEN (the `tp8k7f` arm had
+21–29).
+
+**w1 withheld:** `MOE_W1_LOOP=8` was a same-binary e2e regression (+25–31 ms prefill/S2, +837 ms
+P1 vs the `tp8k7fo` control) despite the −63…−80 ms/48L isolated op-level L1; the flag is absent
+from the canonical env and its diagnosis/reversal record is in notes/33 §20 + notes/51 §5.
+
+**AR not adopted:** `tp8k7ar` (24-var = 21 + HC + `CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`)
+hung at engine startup (normal load 165.2 s, lazy-init line once, `shm_broadcast` stalls, never
+served; killed) → no AR row; the HC-only `tp8k7hc` row is the canonical row (notes/45
+§11.7/§11.8). Round-7 canonical = **22 vars**, binary `bf98202199a5`, tree `5e73433462` + docs.
