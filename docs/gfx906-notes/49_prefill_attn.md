@@ -697,3 +697,42 @@ arms: max abs 1.22e-4 vs old, 2.44e-4 vs narrow, fp32-ref 3.77e-4. BN=64:
   no engine flag, `git diff` touches `docs/gfx906-notes/49` only) on `gfx906-opt`.
   QSA flag in FINAL_ENV: `VLLM_GFX906_QSA_PREFILL_NARROW=1`; the round-3 multi-row
   kernel was **not** added to the engine.
+
+### 8.1 Round-6 T2 — full/tail fp16 prefill kernel (wired into the treatment boot)
+
+Round 6 (07:53–08:16, L1 only) rewrote the *single-row narrow* kernel rather
+than the multi-row scan: **`_qsa_ft_prefill_kernel`** in
+`vllm/models/qwen4_exp/amd/ops/qsa.py`, env **`VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`**
+(default `"0"`; unset ⇒ the previous launch is executed unchanged), Python-only
+(no rebuild; `.so` untouched), gate: prefill-only fp16, `group_size ∈ {3,6}`,
+`rows > 512`, `splits == 1`, `kv_heads == 1`, `page_size % 16 == 0`, `v_cache`
+the `+HEAD_DIM` same-row view of `k_cache`, `query_positions` present.
+L1 at the exact TP8 4096 shape, same-process alternating A/B ×6 against the
+engine's own narrow tile (`bn16_w1_ilp`, re-measured each run 11.87–11.96):
+**10.03–10.10 ms/layer → 1.18–1.19×, Δ −1.85 ms/layer (range −1.79…−1.88),
+−22.2 ms/12L (−21.5…−22.5)**; candidate CV 0.15–0.34 % (engine CV 0.10–0.43 %
+r1–5; r0 is a 12.8 ms warm-up outlier). Five stacked steps, each measured:
+unmasked fp16 K/V loads (11.68 ms, **bitwise identical**) → unmasked
+block-table gather (10.74 ms, **bitwise identical**; the masked gathers were
+16 per-token `s_and_saveexec`/`s_cbranch_execz` blocks) → full/tail loop split
+(10.33; full tiles carry no validity masks/wheres; one masked tail tile) →
+shared int64 K/V token base (10.22) → dead page clamps dropped in the full loop
+(10.05). Loop 1117 → **735 static instructions**; **239 VGPR, 0 spills, 1 warp,
+shared 10240 B → 4 programs/CU** (engine 239 VGPR, 8192 B, 4 programs/CU).
+Numerics: full/tail variant **max abs 3.05e-5, mean 2.0e-9** vs the engine
+output (not bitwise — fp32 QK-reduction grouping; ~8× inside the 2.4e-4
+narrow-vs-old bound); steps 1–2 bitwise identical. The remaining limiter is the
+critical path (128-deep QK `v_dot2` chain at 1 output/lane → online softmax →
+PV): issue efficiency fell 36 % → 28 % while instructions fell 34 % → time only
+16 %; measured negatives: K-split QK 11.53 ms, 2-tile unroll 16.93 (spills),
+TRANSPOSE_PV neutral, dense/sparse split 10.44, precomputed int32 offsets 18.76
+(layout breaks), page|offset precompute 10.12 incl. 0.10–0.15 ms helper (wash),
+int32 offsets 10.39; BN=32/64, 2 warps, `num_stages=2/3` all spill. **1.25×+
+would need ≤128 VGPR (8 programs/CU) or a hand-written HIP/asm kernel with
+warp-private operand staging.** e2e acceptance was pre-registered in the
+treatment boot (`FINAL` 19-var `tp8gdn` env + `VLLM_GFX906_MOE_W2_LOOP=16` +
+`VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; treatment S2 ≤ control S2 − 55 ms adopts
+both; projection T3 −56.6 + T2 −22.2 = −78.8 ms → S2 ≈ 1817 ms). Artifacts:
+`scratch/k6_qsa/{result.md, integration.md, summary.csv, l1_round1..9.csv,
+probe_round1..9.log, probe.py, compile_rw.py, qsa_ft_prefill_kernel.py,
+qsa_ft_shared2.py, ...}`; round-6 verdict recorded in notes/99 §19.2.

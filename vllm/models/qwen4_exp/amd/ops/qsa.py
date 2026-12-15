@@ -896,6 +896,120 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
 
 
+@triton.jit
+def _qsa_ft_prefill_kernel(
+    q_ptr, k_cache_ptr, v_cache_ptr, indices_ptr, block_table_ptr,
+    token_to_req_ptr, query_positions_ptr, output_ptr,
+    stride_q_row, stride_q_head,
+    stride_k_block, stride_k_token, stride_k_head,
+    stride_v_block, stride_v_token, stride_v_head,
+    stride_indices_row, stride_table_req,
+    stride_output_row, stride_output_head,
+    num_rows, num_cache_blocks, num_requests,
+    TOPK: tl.constexpr, PAGE_SIZE: tl.constexpr, PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr,
+    NUM_QUERY_HEADS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_M: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    head_offsets = tl.arange(0, BLOCK_M)
+    dim_offsets = tl.arange(0, HEAD_DIM)
+    column_offsets = tl.arange(0, BLOCK_N)
+    first_head = kv_head * GROUP_SIZE
+    query = tl.load(
+        q_ptr + row * stride_q_row + (first_head + head_offsets[:, None]) * stride_q_head
+        + dim_offsets[None, :],
+        mask=head_offsets[:, None] < GROUP_SIZE, other=0.0,
+    )
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
+    visible = tl.load(query_positions_ptr + row) + 1
+    num_visible = tl.minimum(tl.maximum(visible, 0), TOPK)
+    full_tiles = num_visible // BLOCK_N
+    for tile in range(0, full_tiles):
+        columns = tile * BLOCK_N + column_offsets
+        logical_token = tl.load(indices_ptr + row * stride_indices_row + columns)
+        logical_page = logical_token // PAGE_SIZE
+        page_offset = logical_token % PAGE_SIZE
+        # engine invariants: visible tokens' logical pages are < PAGE_TABLE_WIDTH
+        # and their block-table entries are allocated physical pages (>= 0), so
+        # the clamp/max are dead for every valid column.
+        physical_page = tl.load(
+            block_table_ptr + safe_request * stride_table_req + logical_page
+        )
+        safe_page = physical_page.to(tl.int64)
+        # shared token base: v is a +HEAD_DIM slice of the same token row, so its
+        # strides equal k's; compute the 16 int64 bases once for both loads.
+        tok_base = safe_page * stride_k_block + page_offset * stride_k_token + kv_head * stride_k_head
+        keys = tl.load(
+            k_cache_ptr + tok_base[None, :] + dim_offsets[:, None]
+        )
+        values = tl.load(
+            v_cache_ptr + tok_base[:, None] + dim_offsets[None, :]
+        )
+        scores = tl.dot(query, keys) * softmax_scale_log2
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, acc=accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        max_value = next_max
+    tail_cols = num_visible - full_tiles * BLOCK_N
+    if tail_cols > 0:
+        columns = full_tiles * BLOCK_N + column_offsets
+        col_valid = column_offsets < tail_cols
+        logical_token = tl.load(
+            indices_ptr + row * stride_indices_row + columns, mask=col_valid, other=-1
+        )
+        valid = col_valid & (logical_token >= 0)
+        safe_token = tl.maximum(logical_token, 0)
+        logical_page = safe_token // PAGE_SIZE
+        page_offset = safe_token % PAGE_SIZE
+        physical_page = tl.load(
+            block_table_ptr + safe_request * stride_table_req
+            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+            mask=valid, other=0,
+        )
+        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        # shared token base: v is a +HEAD_DIM slice of the same token row, so its
+        # strides equal k's; compute the 16 int64 bases once for both loads.
+        tok_base = safe_page * stride_k_block + page_offset * stride_k_token + kv_head * stride_k_head
+        keys = tl.load(
+            k_cache_ptr + tok_base[None, :] + dim_offsets[:, None]
+        )
+        values = tl.load(
+            v_cache_ptr + tok_base[:, None] + dim_offsets[None, :]
+        )
+        scores = tl.dot(query, keys) * softmax_scale_log2
+        scores = tl.where(valid[None, :], scores, -1.0e20)
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.where(
+            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+        )
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, acc=accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        max_value = next_max
+    has_values = normalizer > 0
+    normalized = tl.where(
+        has_values[:, None], accumulator / tl.maximum(normalizer[:, None], 1.0e-20), 0.0
+    )
+    output_mask = head_offsets[:, None] < GROUP_SIZE
+    tl.store(
+        output_ptr + row * stride_output_row
+        + (first_head + head_offsets[:, None]) * stride_output_head + dim_offsets[None, :],
+        normalized, mask=output_mask,
+    )
+
+
 # On gfx906, Triton's 32-bit buffer loads can miscompile the combination of
 # packed INT8 data, inline FP32 scales, and the sparse MFMA tile layouts.
 # Keep the FP16/FP8 specialization and other architectures on their usual
@@ -1890,6 +2004,30 @@ def qsa_sparse_paged_attention(
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
+    # Round-6 T2: clean fp16 prefill kernel with a full/tail split (no mask work
+    # on full tiles) + unmasked K/V and block-table loads.  L1 at the TP8 4096
+    # shape: 11.93 -> 10.05 ms/layer (-1.85 ms/layer, -22.2 ms/12L across the
+    # 12 QSA layers; numerics max abs 3.05e-5 vs the narrow tile, mean 2e-9;
+    # 239 VGPR, 0 spills, 1 warp, 4 programs/CU).  Prefill only; Python-only
+    # (no rebuild); default OFF -- unset keeps the current launch unchanged.
+    gfx906_prefill_fulltail = (
+        num_splits == 1
+        and on_gfx906()
+        and q.dtype == torch.float16
+        and not is_fp8
+        and not is_int8
+        and not is_int4
+        and head_dim == 256
+        and group_size in (3, 6)
+        and k_cache.shape[2] == 1
+        and k_cache.shape[1] % 16 == 0
+        and query_positions is not None
+        and base_programs > 512
+        and v_cache.stride() == k_cache.stride()
+        and v_cache.data_ptr() - k_cache.data_ptr()
+        == head_dim * k_cache.element_size()
+        and os.getenv("VLLM_GFX906_QSA_PREFILL_FULLTAIL", "0") == "1"
+    )
     fuse_inverse_rht = (
         is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
     )
@@ -1914,85 +2052,125 @@ def qsa_sparse_paged_attention(
             device=q.device,
         )
 
-    partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
-    partial_kernel = (
-        _qsa_sparse_paged_gqa_int8_gfx906_kernel
-        if use_gfx906_int8 or (is_int4 and on_gfx906())
-        else _qsa_sparse_paged_gqa_splitk_kernel
-    )
-    launch_qsa(
-        partial_kernel,
-        partial_grid,
-        q,
-        k_cache,
-        v_cache,
-        k_scale_cache,
-        v_scale_cache,
-        indices,
-        block_table,
-        token_to_req,
-        partial_output,
-        partial_lse,
-        out,
-        rht_signs if rht_signs is not None else out,
-        q.stride(0),
-        q.stride(1),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        k_cache.stride(2),
-        v_cache.stride(0),
-        v_cache.stride(1),
-        v_cache.stride(2),
-        *k_scale_strides,
-        *v_scale_strides,
-        indices.stride(0),
-        block_table.stride(0),
-        out.stride(0),
-        out.stride(1),
-        q.shape[0],
-        k_cache.shape[0],
-        block_table.shape[0],
-        TOPK=logical_indices.shape[1],
-        PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=block_table.shape[1],
-        GROUP_SIZE=group_size,
-        HEAD_DIM=q.shape[2],
-        NUM_QUERY_HEADS=q.shape[1],
-        NUM_SPLITS=num_splits,
-        NUM_TILES=num_tiles,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        IS_FP8=is_fp8,
-        IS_INT8=is_int8,
-        IS_INT4=is_int4,
-        FUSE_QUERY_RHT=fuse_query_rht,
-        query_positions_ptr=query_positions,
-        PACKED_INT8=packed_int8,
-        CACHE_WORD_OFFSETS=use_word_offsets,
-        TRANSPOSE_PV=transpose_pv,
-        num_warps=partial_warps,
-        num_stages=partial_stages,
-        **launch_options,
-    )
-    if num_splits > 1:
+    if gfx906_prefill_fulltail:
         launch_qsa(
-            _qsa_merge_splitk_kernel,
-            (q.shape[0], q.shape[1]),
-            partial_output,
-            partial_lse,
+            _qsa_ft_prefill_kernel,
+            (q.shape[0], 1, 1),
+            q,
+            k_cache,
+            v_cache,
+            indices,
+            block_table,
+            token_to_req,
+            query_positions,
             out,
-            rht_signs,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            indices.stride(0),
+            block_table.stride(0),
             out.stride(0),
             out.stride(1),
             q.shape[0],
+            k_cache.shape[0],
+            block_table.shape[0],
+            TOPK=logical_indices.shape[1],
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=block_table.shape[1],
+            GROUP_SIZE=group_size,
+            HEAD_DIM=q.shape[2],
+            NUM_QUERY_HEADS=q.shape[1],
+            BLOCK_N=16,
+            BLOCK_M=triton.next_power_of_2(group_size),
+            num_warps=1,
+            num_stages=1,
+            llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
+        )
+    else:
+        partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+        partial_kernel = (
+            _qsa_sparse_paged_gqa_int8_gfx906_kernel
+            if use_gfx906_int8 or (is_int4 and on_gfx906())
+            else _qsa_sparse_paged_gqa_splitk_kernel
+        )
+        launch_qsa(
+            partial_kernel,
+            partial_grid,
+            q,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            indices,
+            block_table,
+            token_to_req,
+            partial_output,
+            partial_lse,
+            out,
+            rht_signs if rht_signs is not None else out,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            *k_scale_strides,
+            *v_scale_strides,
+            indices.stride(0),
+            block_table.stride(0),
+            out.stride(0),
+            out.stride(1),
+            q.shape[0],
+            k_cache.shape[0],
+            block_table.shape[0],
+            TOPK=logical_indices.shape[1],
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=block_table.shape[1],
+            GROUP_SIZE=group_size,
             HEAD_DIM=q.shape[2],
             NUM_QUERY_HEADS=q.shape[1],
             NUM_SPLITS=num_splits,
-            BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-            INVERSE_RHT=fuse_inverse_rht,
-            num_warps=2,
-            num_stages=1,
+            NUM_TILES=num_tiles,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            IS_FP8=is_fp8,
+            IS_INT8=is_int8,
+            IS_INT4=is_int4,
+            FUSE_QUERY_RHT=fuse_query_rht,
+            query_positions_ptr=query_positions,
+            PACKED_INT8=packed_int8,
+            CACHE_WORD_OFFSETS=use_word_offsets,
+            TRANSPOSE_PV=transpose_pv,
+            num_warps=partial_warps,
+            num_stages=partial_stages,
+            **launch_options,
         )
+        if num_splits > 1:
+            launch_qsa(
+                _qsa_merge_splitk_kernel,
+                (q.shape[0], q.shape[1]),
+                partial_output,
+                partial_lse,
+                out,
+                rht_signs,
+                out.stride(0),
+                out.stride(1),
+                q.shape[0],
+                HEAD_DIM=q.shape[2],
+                NUM_QUERY_HEADS=q.shape[1],
+                NUM_SPLITS=num_splits,
+                BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+                INVERSE_RHT=fuse_inverse_rht,
+                num_warps=2,
+                num_stages=1,
+            )
     if is_int4 and not fuse_inverse_rht:
         single_rht(out, inverse=True, scale=1.0 / head_dim, out=out)
     return out
