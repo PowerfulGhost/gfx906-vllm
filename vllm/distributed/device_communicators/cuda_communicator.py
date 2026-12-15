@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -27,6 +29,24 @@ from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+# Round-8b first-AR markers: VLLM_GFX906_CUSTOM_AR_PUSH_DEBUG=1 logs the first
+# VLLM_GFX906_AR_DEBUG_CALLS all-reduce calls per rank (bytes/shape, chosen path,
+# enter/returned) and synchronizes after the first call, so a startup hang is
+# localized to "inside the push kernel" vs "inside the RCCL fallback" vs "after".
+_AR_DEBUG = os.environ.get(
+    "VLLM_GFX906_CUSTOM_AR_PUSH_DEBUG", "0"
+).lower() in ("1", "true", "yes", "on")
+_AR_DEBUG_CALLS = int(os.environ.get("VLLM_GFX906_AR_DEBUG_CALLS", "4"))
+
+
+def _ar_dbg_rank() -> int:
+    try:
+        import torch.distributed as _dist
+
+        return _dist.get_rank() if _dist.is_initialized() else -1
+    except Exception:
+        return -1
 
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
@@ -420,6 +440,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
+        _dbg_n = getattr(self, "_ar_dbg_n", 0)
+        _dbg_here = _AR_DEBUG and _dbg_n < _AR_DEBUG_CALLS
+        if _dbg_here:
+            self._ar_dbg_n = _dbg_n + 1
+            logger.info(
+                "[ar-debug] rank=%s pid=%s n=%d enter bytes=%d shape=%s",
+                _ar_dbg_rank(),
+                os.getpid(),
+                _dbg_n,
+                input_.numel() * input_.element_size(),
+                tuple(input_.shape),
+            )
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -470,7 +502,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and not ca_comm.disabled
             and ca_comm.should_custom_ar(input_)
         ):
+            if _dbg_here:
+                logger.info(
+                    "[ar-debug] rank=%s n=%d -> CUSTOM push launch", _ar_dbg_rank(), _dbg_n
+                )
             out = ca_comm.custom_all_reduce(input_)
+            if _dbg_here:
+                logger.info(
+                    "[ar-debug] rank=%s n=%d CUSTOM returned", _ar_dbg_rank(), _dbg_n
+                )
+                if _dbg_n == 0:
+                    logger.info("[ar-debug] rank=%s n=0 sync_start", _ar_dbg_rank())
+                    torch.cuda.synchronize()
+                    logger.info("[ar-debug] rank=%s n=0 sync_done", _ar_dbg_rank())
             assert out is not None
             return out
         if (
@@ -492,7 +536,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
+            if _dbg_here:
+                logger.info(
+                    "[ar-debug] rank=%s n=%d -> RCCL fallback", _ar_dbg_rank(), _dbg_n
+                )
             torch.distributed.all_reduce(out, group=self.device_group)
+            if _dbg_here:
+                logger.info(
+                    "[ar-debug] rank=%s n=%d RCCL returned", _ar_dbg_rank(), _dbg_n
+                )
+                if _dbg_n == 0:
+                    logger.info("[ar-debug] rank=%s n=0 sync_start", _ar_dbg_rank())
+                    torch.cuda.synchronize()
+                    logger.info("[ar-debug] rank=%s n=0 sync_done", _ar_dbg_rank())
             return out
         assert pynccl_comm is not None
         out = pynccl_comm.all_reduce(input_)

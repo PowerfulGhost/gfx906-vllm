@@ -52,6 +52,13 @@ _CAR_PUSH_LAZY = os.environ.get(
 _CAR_PUSH_DEBUG = os.environ.get(
     "VLLM_GFX906_CUSTOM_AR_PUSH_DEBUG", "0"
 ).lower() in ("1", "true", "yes", "on")
+# Round-8b: the push one-shot is a decode-sized collective. Large messages (the
+# 4096-token profile/prefill ARs, 21 MB) stay on RCCL; push only when the payload
+# is <= this cap (and the per-rank tmp-slot capacity still holds). 128 KiB is the
+# ship design: c8 decode is 40 KiB, c1 is 5 KiB. Env override for experiments.
+_CAR_PUSH_MAX_BYTES = int(
+    os.environ.get("VLLM_GFX906_CUSTOM_AR_PUSH_MAX_BYTES", str(128 * 1024))
+)
 
 _ReduceScatterBackend = Literal["legacy", "mnnvl_lamport", "mnnvl_multimem"]
 _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES = (2, 4, 8)
@@ -677,7 +684,10 @@ class CustomAllreduce:
         # Push one-shot (gfx906 PCIe, VLLM_GFX906_CUSTOM_AR_PUSH=1): one payload
         # slot per rank must fit in each rank's 8 MiB meta tmp region.
         if self._push_multi_rank:
-            return inp_size * self.world_size <= self.max_size
+            return (
+                inp_size <= _CAR_PUSH_MAX_BYTES
+                and inp_size * self.world_size <= self.max_size
+            )
         return False
 
     def all_reduce(
