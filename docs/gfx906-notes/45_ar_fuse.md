@@ -34,9 +34,14 @@ barely moved while the kernel block fell; AR is now the largest family at c1 and
 second at c8. **c4 is not re-taken**: the build#2 batch-8 corruption touched rows 5–8
 only, so the B4 (4-row) trace was coherent; the c4 AR line stays **7.23 ms** — final
 AR line = **5.93 / 7.23 / 11.22 ms @c1/c4/c8**. The push-8 e2e was never tested on that binary (the load regression was
-seen on the two-flag build `b4fe2226cb37`). **§11 (round 7, 09:50–10:30) diagnoses the
-host-load slowdown from CPU-only evidence and lands a Python-only load-safe candidate
-(lazy push init, commit `e6369740d8`); §11.6 is the exact `tp8k7ar` boot recipe.**
+seen on the two-flag build `b4fe2226cb37`). **§11 (round 7) diagnoses the
+host-load slowdown from CPU-only evidence and lands a Python-only lazy push init
+(`e6369740d8`). The `tp8k7ar` boot then **validated the load half** (PLE phase
+31–32 s vs 178–185 s eager; all 8 loads 164.8–165.3 s cold; the init ran after the
+loads) but **hung after the deferred init, before capture** — AR leg NOT MEASURED,
+not adopted; push-8 stays default-OFF; §11.7 has the result and §11.8 the round-8
+fix plan (explicit lockstep `force_ready()` after `load_model()`, inference-safe
+handle exchange, per-rank markers).**
 
 ---
 
@@ -955,21 +960,134 @@ Flags: `FINAL_FLAGS` = `--tensor-parallel-size 8 -cc.mode=none
 
 `lazy_push_init.patch` (the `030101d26e→e6369740d8` diff), `boot_recipe_tp8k7ar.sh`
 (exact env/flags/witness for QM), `analyze_load_phases.py` + `load_phase_evidence.txt`
-(the load-phase numbers in §11.2), `probe_status.md` + `ar_probe.ce77.py` +
-`probe_hook.ce77.diff` (why the probe is not recommended and what restoring it would
-take), `README.md` (index + verdict).
+(the load-phase numbers in §11.2), `analyze_tp8k7ar_boot.py` (load-witness/ordering
+reader for the AR boot), `analyze_tp8k7ar_rows.py` (three-way cell deltas:
+control/HC-only/HC+AR), `hang_analysis.md` (the §11.7 hang timeline + ranked causes),
+`probe_status.md` + `ar_probe.ce77.py` + `probe_hook.ce77.diff` (why the probe is not
+recommended and what restoring it would take), `README.md` (index + verdict).
 
-### 11.7 Plain verdict for the time box
+### 11.7 RESULT: `tp8k7ar` boot — load fix VALIDATED, lazy init HANGS before capture
 
-* The mechanism is **narrowed but not proven**: the flag has no loader plumbing, adds
-  no thread/kernel, and its only side effect is the eager **uncached-IPC setup at
-  engine start**; the 02:16 warm-cache boot shows stalls (up to 20 s) inside the host
-  load from the very first weights.
-* The **minimal load-safe candidate** is committed as `e6369740d8` (lazy push init,
-  Python-only, default-on for the push path, `..._LAZY=0` escape hatch). It is
-  **cheap to test in the one spare `tp8k7ar` slot** and does not touch the engine's
-  weight-load code, csrc or `.so`.
-* If `tp8k7ar` cannot run, the residual is: AR push-8 stays **built, default-OFF,
-  e2e NOT MEASURED**; the load regression is documented here with the exact log
-  evidence; the fix is available on the shelf (unpushed, `e6369740d8`) for any later
-  round with a warm-cache boot slot.
+**Verdict: AR leg NOT MEASURED; push-8 stays default-OFF; not adopted this round.**
+The `tp8k7ar` boot (24-var = 21-var `tp8k6f` + `HC_MIX_OUT=1` + `CUSTOM_AR_PUSH=1` +
+`..._LAZY=1`; tree `b34dc56dd8`; `.so b3 bf98202199a5`; lease/boot owned by QM) was
+killed at the 5-min budget: it never served. Full log kept in
+`logs/ab/server-tp8k7ar-8100.log*` (timeline table + ranked causes in
+`scratch/k7_ar/hang_analysis.md`).
+
+**What worked (the load half of the fix is validated):**
+| witness | eager push (02:16 boot) | flag-OFF warm (controls) | **`tp8k7ar` lazy** |
+|---|---:|---:|---:|
+| `Loading model from scratch` → first PLE `deferring 6.33 GiB` | **178 s** (last worker 185 s) | 30–31 s | **31–32 s** (02:54:41 → 02:55:12/13) |
+| all-8 `Model loading took` | none (0/8 at 5 min) | 54–78 s warm / 155–161 s cold | **164.8–165.3 s, all 8 workers** (02:57:26; cold-rate normal) |
+| lazy line | absent | n/a | `push-path buffers initialised on first use … after the weight load` at **02:57:30**, i.e. **after all 8 loads** — the deferral worked as designed |
+| `push-based one-shot` / `Using ['CUSTOM']` | yes | no | yes, 02:54:40 |
+
+**What failed (hang):** after the lazy line at 02:57:30 there is **no further worker
+line**: no `Capturing CUDA graphs`, no `GPU KV cache size`, no `Application startup
+complete`, no worker traceback. EngineCore repeats `No available shared memory
+broadcast block found in 60 seconds` at 02:58:29 / 02:59:29 / 03:00:29 / 03:01:29 (last
+log line 03:01:29 UTC = 11:01:29 local) — the frontend is waiting on a worker set that
+never reaches its next lockstep step. Boot killed by QM at the 5-min health budget.
+
+**Important correction to the first read of the log:** the lazy line is printed with
+`logger.info_once(..., scope="global")`, and vLLM's `_should_log_with_scope("global")`
+returns `is_global_first_rank()` — **only rank 0 prints it even if all 8 ranks ran
+`_ensure_push_ready()`**. Because the print happens *after* both host collectives and
+`init_custom_ar`/`register_buffer`, TP0's line implies **all ranks participated in and
+completed the deferred init** (the two `dist.all_gather_object` calls would not return
+otherwise). So the hang is **after the init**, not "only TP0 entered it". (± per-rank
+markers are the round-8 diagnostic, see 11.8.)
+
+**Ranked hypotheses for the hang (code + log):**
+1. **First-ever in-engine push-kernel execution** (prime). In every previous flag-ON
+   boot the load died, so this boot was the **first time the push kernel could run in
+   the engine**. If any rank takes a different path for the *same* all-reduce (e.g. one
+   rank's `should_custom_ar` gate fails and it falls back to RCCL for that tensor, or
+   the eager profile/dummy forward's shapes hit the size gate differently per rank),
+   the other ranks spin forever in `barrier_at_end<ngpus>` → exactly this silent,
+   no-error, engine-core-heartbeat hang. The L1 harness proved the kernel correct in a
+   *standalone* 8-rank group, not under the engine's dummy/profile forward.
+2. **Capture-context hazard if the init fires inside a capture**: lazy init runs
+   `allocate_shared_buffer_and_handle`, which does `cudaThreadExchangeStreamCaptureMode`
+   + `cudaStreamSynchronize`; that is legal at `capture()` entry (before
+   `torch.cuda.graph`) but not inside an active capture. The log cannot tell whether
+   the 02:57:30 init ran at capture entry or in the eager profile run — if it ran in
+   the profile run, this hypothesis drops; either way the **next** step is capture.
+3. **Gloo object-collective hazard**: `create_shared_buffer` uses
+   `dist.all_gather_object`, which vLLM's own code documents as **incompatible with the
+   gloo backend under inference mode** (PyTorch #126032; vLLM avoids it in
+   `register_graph_buffers` for exactly this reason). Running it lazily from the first
+   forward (inference mode) is unsafe by construction. This may be the *init* half of
+   the problem even though TP0's print suggests the collectives returned once — the
+   ordering across ranks can differ if ranks enter from different phases (mlock sweep
+   ran 02:57:27–28, KV-cache init at 02:57:28, init at 02:57:30).
+4. `cudaIpcOpenMemHandle`/`hipExtMalloc` hanging at capture time — possible, no evidence.
+
+**Why the log cannot pin it**: no per-rank markers, no worker stack dump, GPU
+utilisation not sampled, and the engine's only signal is the shm-broadcast heartbeat.
+The round-8 plan in 11.8 is designed to make the failure self-locating.
+
+### 11.8 Round-8 fix plan (do not retry in round 7)
+
+Ordered, Python-only (no csrc/rebuild), preserving `..._LAZY=0` (eager, old load
+slowdown) as the reference arm and keeping the push flag default-OFF.
+* **P1 — explicit lockstep ready-up after the load.** Add `force_ready()` to
+  `CustomAllreduce` (same body as `_ensure_push_ready`, no lazy trigger) and call it from
+  a point that runs on **all ranks, after `GPUWorker.load_model()` returns and before
+  KV-cache init / `profile_run` / `capture_model`**, e.g. at the end of
+  `vllm/v1/worker/gpu_worker.py::load_model()`:
+  ```python
+  ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
+  if ca is not None:
+      dist.barrier()          # all ranks are definitely past the load
+      ca.force_ready()        # outside inference mode, outside capture
+      dist.barrier()
+  ```
+  (`get_tp_group().device_communicator.ca_comm` is the accessor already used by
+  `vllm/models/deepseek_v41/*`.) This removes both the inference-mode context and the
+  per-rank first-use race; capture()/`should_custom_ar` keep the lazy fallback.
+* **P2 — replace the object collective in the deferred path.** In `create_shared_buffer`,
+  use `dist.broadcast_object_list` per rank (the pattern `register_graph_buffers`
+  already uses) or a filesystem handle exchange (`/tmp/…/<prefix>.<rank>` + atomic
+  rename + bounded spin) instead of `dist.all_gather_object`. This removes the
+  inference-mode/gloo hazard entirely and makes the call order-insensitive.
+* **P3 — self-locating instrumentation** behind `VLLM_GFX906_CUSTOM_AR_PUSH_DEBUG=1`:
+  plain `logger.info` (not `info_once`) markers per rank: `ensure:start`,
+  `meta_alloc_done`, `meta_exchange_done`, `buffer_alloc_done`,
+  `buffer_exchange_done`, `init_custom_ar_done`, `register_buffer_done`,
+  `capture_enter`, `capture_exit`. One boot then shows the last marker per rank.
+* **P4 — if the hang persists after P1/P2**: boot `--enforce-eager` (no graph capture;
+  push ARs still run in an eager forward) to separate "first push-kernel execution" from
+  "capture"; if eager still hangs, add one-GPU-side `py-spy dump` of a worker (or
+  `gdb -p` backtrace) at the hang; if only capture hangs, compare with the L1 standalone
+  capture case.
+* **Do not** retry the eager (`..._LAZY=0`) arm for timing: it reproduces the 6× load
+  slowdown and is not a usable path.
+* **Adoption**: none. AR stays built/default-OFF; the load-safe half is proven, the
+  hang-safe half is not; no claim that push-8 is faster or slower in-engine.
+
+### 11.9 Plain verdict for the time box
+
+* **Load-slowdown half: solved for the load, mechanism still not proven.** The eager
+  uncached-IPC setup is the only flag side effect; the lazy init restored the normal
+  load (PLE 31–32 s vs 178–185 s; all 8 loads 164.8–165.3 s cold) and its log line
+  appears exactly once, after all 8 loads. The *mechanism* (why eager IPC setup stalls
+  the host load) remains unidentified but is no longer on the critical path.
+* **Hang half: failed.** The deferred init completed cluster-wide (TP0-only log line is
+  `scope="global"` dedupe, not proof of a single-rank init), then the engine never
+  reached capture: silent hang, only EngineCore shm-broadcast heartbeats, killed at the
+  5-min budget. Ranked causes: first-ever in-engine push-kernel execution (rank
+  path asymmetry → barrier deadlock), capture-context hazard, gloo object-collective
+  under inference mode. The log cannot pin it without per-rank markers.
+* **AR verdict: NOT MEASURED, not adopted; push-8 stays built/default-OFF; no claim
+  that it is faster or slower in-engine.** Canonical round-7 row is `tp8k7hc` (HC only).
+* **Round 8**: §11.8 plan — explicit lockstep `force_ready()` from
+  `GPUWorker.load_model()` (via `get_tp_group().device_communicator.ca_comm`), replace
+  `dist.all_gather_object` in the deferred path with `broadcast_object_list`/file
+  exchange, per-rank debug markers, then an `--enforce-eager` capture-free boot to
+  separate kernel vs capture. `..._LAZY=0` remains the eager reference (old load
+  slowdown, not a usable timing arm).
+* The load-regression evidence, the lazy commit `e6369740d8` (local, unpushed; final
+  push wave handles it) and the hang log `logs/ab/server-tp8k7ar-8100.log` are the
+  artifacts for that round.
