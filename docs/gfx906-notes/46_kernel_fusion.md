@@ -841,3 +841,38 @@ dependency): can stand alone (`GDN_GROUPED_MV + QSA_QKV_MV`) and could ride in b
 **Status at writing (14:0x):** C/A/B withheld; canonical = b5 24-var `tp8k8fast2`; `tp8k8dall` decode-leg
 (−4.89 ms c8 same-binary / −4.32 vs canonical 23-var) recorded as **evidence with fault caveat, NOT adopted**;
 `tp8k8cmvf` dead boot (no row); b6 = QSA int64 only (`_C ba42c70e`, `_rocm_C 32862d76`; round-9 QSA pair).
+
+**14:04 correction — persistent-pool reuse REFUTED by probe; root cause OPEN (two candidates).**
+`scratch/k8_glue/probe_graph_pool.py` (safe mechanism probe, 2 devs, 4 s, 14:04:20–24, lease `cprobe`
+released, rocm 0%): capture g0 with `t_cu=arange(0,7)` / `t_na=ones(6)` **inside** the capture, shared
+graph-pool handle; then 4 later captures in the same pool (1M, 1M, 256k, 64k elements) + a small
+capture; host-read `t_cu`/`t_na` after each: **`CLOBBERED_cu=False, CLOBBERED_na=False`** — later
+captures do **not** reuse/overwrite the referenced capture-allocated tensors (they allocate adjacent:
+e.g. g3 `x_ptr` lands right after `t_na`, no overlap). Also: right after capture the tensors are
+**zeros** (fills execute at replay, not at capture), and after `g0.replay()` → `cu=[0..6]`,
+`na=[1..6]` → captured fills restore correctly. ⇒ **capture-created tables with captured fills are
+replay-safe; "T=2..7 dangling because later captures 7/8 reuse the table memory" is wrong as stated.**
+(The earlier "root cause certified" wording in this section is retracted.)
+
+**Remaining candidates, in order:**
+1. **Profiling throwaway pool.** `profile_cudagraph_memory()` swaps `platform_cls._global_graph_pool`
+   and `manager.pool` to a **throwaway** graph pool, captures the **2 largest FULL graphs = T=8 & T=7**
+   there (`_capture_descs[FULL]` is sorted `num_tokens` descending → `descs[:2]` = 8, 7), then discards
+   those graphs and frees the pool (`_teardown_profiling_state`) **before** the real KV cache is
+   allocated and the real capture runs. A table created **during that profiling capture** (i.e. only
+   if the profiling warmup does not reach the T=8/T=7 branch) would live in the throwaway pool → freed →
+   the real T=8/T=7 graphs keep a dangling pointer. T=8 was healthy (so tables[8] were probably created
+   eagerly in the profiling warmup), T=7 untested; a freed region later reused could hit any T.
+2. **A T<8-specific engine input anomaly** (state_indices / num_accepted / cu_seqlens / strides / out /
+   mixed_qkv at the partial batch) that the L1 repro did not model and the faulting step's debug dump
+   would reveal.
+
+**Fix is unchanged** (eager all-9 tables at the first decode call — also covers the profiling case —
++ narrow gate + debug dump). **Decisive test = the b7 debug boot**: `GDN_DEC_V2_T8=2` +
+`VLLM_GFX906_GDN_DEC_V2_T8_DEBUG=1`, staggered 8→7→6→5 stream completions: budgeted prints (T=6: 80,
+every other T: 4; `cap=1` printed during captures with no D2H; at runtime `cap=0` prints state_slots,
+state/out pointers, cu[], na[], si[] and strides); a failing D2H prints `DEBUG_D2H_FAILED` and **skips
+the launch** (debug only → the diagnostic is safe instead of faulting). Reading: cu garbage at the
+first runtime T=6 step → lifetime/dangling; cu/na/si/strides all sane and it still faults → T<8 input
+anomaly; `DEBUG_D2H_FAILED` on cu → unmapped table memory (throwaway/other pool). Root cause status:
+**open until that boot**; C/A/B remain withheld; b7 = b6 + fix = round-9.
