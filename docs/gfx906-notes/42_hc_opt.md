@@ -1001,3 +1001,187 @@ while the out-param path also removes the block=None hidden-slice cat and per-ch
 overhead). `--check` c8 band re-pinned to **49.2–50.9 ms** (was 51.0–53.5) on the canonical row.
 w1 (`MOE_W1_LOOP`) is withheld (e2e negative vs same-binary control: prefill/S2/P1 +25–31 ms /
 +837 ms); `tp8k7ar` failed at capture → AR not measured; round-7 canonical = **22 vars**.
+
+---
+
+## 14. Round 8b — HC decode kernels at c8: kill the 250 GB/s ceiling (`VLLM_QWEN4EXP_HC_MIX_FAST`), −1.4→−4.9 ms
+
+*Decode-first re-prioritization: the c8 HC block was 11.48 ms (23 % of the c8 step; ~9.7 ms after
+the P1 out-param fix) for ~1.5 GB of weights = ~150 GB/s effective vs ~440 GB/s at c1. The
+question for round 8b was the kernels themselves, not the geometry. Attribution showed the c8
+cost is the 4-row template run twice: norm launch overhead ×2, down instruction-issue bound, up
+shfl+epilogue bound; and that an 8-row single call with reworked kernels reaches 68.5 µs/mix
+(−4.9 ms projected).*
+
+### 14.1 P4 (packed Q8 8-row single call) — re-evaluated, NO-GO, kept as a documented fallback
+
+Round 7 rejected P4 on a *prefill* memory trade. Under decode-first the trade was re-priced:
+`HC_Q8=1; HC_MIX_ROWS8=1` = q8 8-row single call, −2.86 ms vs the **cat** baseline (133.1 µs/mix),
+but **P1 already banked the cats**: vs `tp8k7hc` (out-param, no cats, ~120 µs/mix) the incremental
+gain is kernel-only: q8 single 103.3 vs fp16 2×4 kernels ~120 → **≈ −1.6 ms** (c8 ~48.1–48.4,
+agg ~165–166), c1 +0.17 ms (q8 rows=1), KV 537k → ~485k (**−9.7 %**, 2.05× → ~1.85× of 262k),
+numerics non-bitwise (block_input rel 4.3e-4, injection logits 5.6e-3 — 10× worse than the fp16
+fast down chain below). **Decision: NO-GO for the boot** — +1.6 ms c8 for −9.7 % KV + non-bitwise
++ a boot slot is dominated by the kernel path; recorded as a round-8 fallback (revisit only if the
+kernel path stalls and the last +3 % agg is wanted). Comment corrected: the round-7 "−2.86 ms" was
+vs the cat baseline and must not be double-counted on top of P1.
+
+### 14.2 Attribution (method in `scratch/k8_hc/efficiency.md`)
+
+`torch.profiler` segfaults in this container (RC 139) and its graph-replay per-call numbers were
+unreliable (undercounted events, inflated small kernels; sum-of-kernels > chain) — superseded by a
+standalone HIP harness running the **shipped kernels verbatim**, which matches the engine chains
+(c1 8.5+11.4+13.6 = 33.5 vs 33.0; c8 2×(8.5+27.5+26.8) = 125.6 vs ~120 out-param).
+
+| stage | µs/mix at c8 (2×4) | finding |
+|---|---:|---|
+| norm (×2) | 17.0 | **8.5 µs flat for 4–32 CTAs**; `norm_min` (loads+writes only) 8.2 → fixed launch/latency cost; 2 chunks pay it twice |
+| down (2×down<4>) | 55.0 | **instruction-issue bound**: 2 cvt + mul + add per product (~520 instr/thread at T=4), not memory; down<8> 98.5 µs (spill); x re-read 336× from L2 |
+| up (2×up<4>) | 53.6 | loads+FMA = **10.5 µs** (6.55 MB at the 606 GB/s read floor; 772 GB/s peak) → **9.2 µs shfl butterfly** (96 wave-shfl/lane × 2560 CTAs; ~4 cycles/wave-shfl) + **8 µs lane-0 sigmoid epilogue**; up<8> 69–71 µs |
+
+c1: norm 8.5 + down<1> 11.4 (605 GB/s, at floor) + up<1> 13.6 (480 GB/s) = 33.5 µs — c1 is
+memory-floor bound; the only big c1 win would be removing norm/launch overhead, so the fix is
+scoped to rows == 8 (c1..c4 stay bitwise).
+
+### 14.3 Prototypes (µs per kernel call, T=8 unless noted)
+
+| design | shipped | prototype | verdict |
+|---|---:|---:|---|
+| down 2 rows/CTA, half2 chain, k unroll 1 | 98.5 (down<8>) / 55 (2×down<4>) | **31.2** | shipped; silu rel 3.6e-4 / logit rel 4.1e-4, 49 % bit-exact |
+| down 2 rows/CTA, fp32 (`down_r2`) | 98.5 / 55 | 54.2 | near-bitwise (7e-6, logits exact); fallback |
+| up 2 cols/CTA, 8 j-slices × 4 branches, 3-step shfl (`up_2col`, u2) | 71.3 (up<8>) / 55.6 (2×up<4>) | **28.9** | shipped; bit_exact 0.9999, rel 1.5e-6 |
+| up epilogue-parallel only (`up_epi4`) | 27.8 (T=4) | 23.5 | T=4 −15 %, T=1 −19 %; T=8 spills — not needed |
+| up 8 cols/CTA (`up_v3/v3b`) | 71.3 | 56–90 | rejected: 320 CTAs = 5.3 warps/CU → latency-bound |
+| up branch-parallel (`up_branch/up_jb`) | 71.3 | 40–52 | T=8 only; T≤4 worse |
+| up col-per-lane (`up_col`) | 71.3 | 73–137 | rejected: 160 CTAs, uncoalesced weight |
+| down 4 rows/CTA (`down_r4`), k-unrolled (`down_u`) | — | worse | spill / codegen |
+
+Lessons: (1) **occupancy dominates** — keep ~21–42 warps/CU; (2) **shfl is the up tax** (~4
+cycles/wave-instr): covering 40 halves and 4 branches per lane-pair cuts wave-shfl 4× (24·T →
+5·T) while 1280 CTAs keep ~21 warps/CU; (3) **down is conversion-instruction bound**: the half2
+`hmul2/hfma2` chain (4 ops per 8 products) replaces ~24 scalar cvt/mul/add with fp16 product
+rounding only; (4) don't unroll both k and token loops (spill).
+
+### 14.4 Shipped fix (`ad93e09ac2`, parent `30279a0e0b`)
+
+`VLLM_QWEN4EXP_HC_MIX_FAST=1` (default OFF): `_native_hc_mix` uses chunk = 8 for rows == 8 only
+(one 8-row call; no 4+4 split, no cat); `qwen4exp_hc_mix` dispatches tokens == 8 to
+`qwen4exp_hc_down_fast_kernel<8>` (2 rows/CTA, half2 chain, fp32 accumulate, injection via
+`inj_out`) and `qwen4exp_hc_up_gate_fast_kernel<8>` (2 cols/CTA, 8 j-slices × 4 branches, 3-step
+8-lane shfl, j==0 epilogue); norm is the unchanged kernel on 8 rows. Rows 1..7 keep the shipped
+kernels and chunking → **c1..c4 bitwise identical, prefill untouched**; default OFF keeps the
+shipped path byte-identical. TU-check green off-tree (`scratch/tu_check.sh`, 60 s); no ops.h /
+torch_bindings changes; only `skinny_gemms_llmm1.cu` recompiles.
+
+Projected: 8.5 + 31.2 + 28.9 = **68.5 µs/mix vs 120** → **−4.9 ms c8** (49.9 → ~45.0, agg 160.4
+→ ~180). Numerics: c1..c4/prompt_ppl/batch1 bitwise; c8 uses the fast path: down-chain rel 4e-4
+on silu/logit rows → block_input rel ~1e-4, injection logits ~4e-4 (10× better than P4-q8's
+injection); up rel 1.5e-6; gate expected GREEN.
+
+**Op-level A/B on the built b5 `.so`** (`08a1f5cf5b5c`, installed `vllm-0.1.dev12702+gcc5d4abd2`
+= HEAD `cc5d4abd27`; `grep -c qwen4exp_hc_up_gate_fast_kernel` = 5, `..._down_fast_kernel...` = 5;
+pre-patch 0/40): canonical 2×4 out-param **117.74 µs/mix** → FAST-on single-8 **58.58 µs/mix**
+(CV 0.2 %), shipped single-8 162.88 → **Δ −59.17 µs/mix = −5.68 ms c8** (in-graph the single call
+has no inter-kernel gaps, so it beats the standalone −4.9 projection). Numerics on the real ops:
+rows=1 and rows=4 **bitwise identical** on/off; rows=8 materialized bitwise, block_input
+**rel 9.9e-5** (max_abs 9.8e-4, 0.94 bit-exact), injection **rel 4.9e-4** (max_abs 3.9e-3, 0.41
+bit-exact); FAST-off single-8 vs canonical 2×4 out-param **bitwise identical** (all three) → the
+only numerics delta in the pair is the fast down chain.
+
+### 14.5 Boot A/B on the clean 23-var base: control `tp8k8df` vs treatment `tp8k8fast` (24-var)
+
+*The pair ran on b5 `.so` `b87f2ebbde25` / tree `36d62dc12c`; control = 23-var canonical env
+(`env_sha 5d997c40` — the `tp8k8w1f` env on b5); treatment = the exact same env + one var:
+`VLLM_QWEN4EXP_HC_MIX_FAST=1` (`env_sha 5d544910`). Env verified from
+`logs/ab/server-tp8k8fast-8100.log.meta.txt` (24 vars, `...VLLM_GFX906_MOE_W1_LOOP=192;VLLM_QWEN4EXP_HC_MIX_FAST=1`,
+no GDN_DEC_V2_T8 / GDN_GROUPED_MV / QSA_QKV_MV / QSA_PREFILL_HIP; `docker inspect` at boot too).
+**Witness-grep lesson:** `measure.out`'s env-witness grep lists `HC_MIX_OUT` but not
+`HC_MIX_FAST`, so the first read of the treatment log looked like it was missing the flag; the
+`logs/ab/*.meta.txt` `env_delta` + `env_sha` are the authoritative witness. `tp8k8fast`'s 13:22
+row was first mis-labelled as a 26-var run for that reason; it is the valid 24-var HC treatment.*
+
+| metric | control `tp8k8df` (23-var) | **treatment `tp8k8fast` (24-var)** | delta |
+|---|---:|---:|---:|
+| **step_c8** | 50.609 ms | **45.484 ms** | **−5.125 ms (−10.13 %)** — HC leg PASS (gate −2.5) |
+| agg c8 | 158.075 tok/s | **175.886 tok/s** | +11.26 % |
+| step_c1 | 17.903 ms | 17.896 ms | −0.007 ms (flat; rows 1–4 bitwise) |
+| prefill@4096 | 2373.181 t/s | 2372.29 t/s | −0.04 % |
+| TTFT@512 | 432.071 ms | 432.882 ms | +0.19 % |
+| S2 ttft | 1729.3 ms (1728.5/1730.1) | 1727.6 ms (1729.7/1725.5) | −0.10 % |
+| **P1 ttft** | 60 444.1 ms (60409.7/60478.4) | 66 858.7 / 60 505.4 → mean +5.36 % | **rep0 outlier** (+10.6 %; rep1 +0.10 %) — HC_FAST is inert at prefill rows (>8 never enters `_native_hc_mix`), so P1 must match; re-boot `tp8k8fast2` for a clean P1 row (see 14.6) |
+| KV | 537,151 | 537,151 | identical |
+| gate | GREEN first attempt; prompt_ppl 1.2318803027669676, batch1 [1.1195, 1.1195] | GREEN; prompt_ppl + batch1 **bitwise identical**; batch8 ppl 1.063–1.294 healthy; D [4×10, 22×6] (4–22, healthy) | — |
+
+Gate details: both boots showed the known stochastic **E-red-once → same-boot re-run GREEN**
+pattern (control `tp8k8df` at 12:45: stream 5 char-run ' '×12; treatment `tp8k8fast` first attach
+13:21: stream 1 char-run ' '×12) — E red is not a treatment effect (it occurs on the control too);
+batch-8 PPL is run-to-run nondeterministic across same-binary boots (as in round 7), so the
+bitwise probes are prompt_ppl + batch1, which are identical. rows=1/4 are bitwise identical on/off
+(see 14.4); rows=8 is the fast path: materialized bitwise, block_input rel 9.9e-5, injection rel
+4.9e-4 — the gate passed first attempt with batch-8 healthy and D in the healthy band, i.e. the
+fast down chain's fp16-product rounding is benign.
+
+**HC leg: PASS** — c8 −5.125 ms (−10.13 %) on the clean 23-var base, c1 bitwise/flat,
+prefill/S2/TTFT@512 within noise, KV identical, gate GREEN. Op-level A/B predicted −5.68 ms from
+117.74→58.58 µs/mix; the engine row gives −5.13 ms (canonical 2×4 in-graph is a bit cheaper than
+the isolated 117.74, and boot-to-boot c8 spread is ±0.3–0.5 ms).
+
+### 14.6 Clean re-run `tp8k8fast2` (same 24-var env) — P1 confirmation, canonical row
+
+`tp8k8fast2` (same 24-var env `5d544910`, b5 `.so b87f2ebbde25`, tree at boot `27442c24ce`;
+`VLLM_QWEN4EXP_HC_MIX_FAST=1` in `logs/ab/server-tp8k8fast2-8100.log.meta.txt`):
+
+| metric | control `tp8k8df` | **`tp8k8fast2`** | delta |
+|---|---:|---:|---:|
+| **step_c8** | 50.609 ms | **44.717 ms** | **−5.892 ms (−11.64 %)** — PASS (gate −2.5) |
+| agg c8 | 158.075 tok/s | **178.903 tok/s** | +13.18 % |
+| step_c1 | 17.903 ms | 17.924 ms | +0.021 ms (flat; rows 1–4 bitwise) |
+| prefill@4096 | 2373.181 t/s | 2372.242 t/s | −0.04 % |
+| TTFT@512 | 432.071 ms | 431.777 ms | −0.07 % |
+| S2 ttft | 1729.3 ms (1728.5/1730.1) | 1728.4 ms (1727.7/1729.1) | −0.05 % |
+| **P1 ttft** | 60 444.1 ms (60409.7/60478.4) | **60 473.75 ms** (60449.1/60498.4) | **+0.05 %** (clean; the `tp8k8fast` rep0 outlier was a one-off) |
+| KV | 537,151 | 537,151 | identical |
+| gate | GREEN; prompt_ppl 1.2318803027669676, batch1 [1.1195, 1.1195] | GREEN **first attempt**; prompt_ppl + batch1 **bitwise identical**; batch8 ppl 1.061–1.220 healthy; D [21×10, 22, 22, 24×4] (healthy 4–61); E all coherent | — |
+
+**HC leg verdict: PASS.** Two same-binary runs of the treatment agree within boot spread
+(`tp8k8fast2` c8 44.717 / `tp8k8fast` 45.484; control 50.609 → **−5.1…−5.9 ms, −10.1…−11.6 %**;
+agg 158.1 → 175.9–178.9, +11.3–13.2 %); op-level A/B predicted −5.68 ms. c1 flat/bitwise,
+prefill/S2/P1/TTFT@512 within ±0.1 %, KV identical, gate GREEN (prompt_ppl + batch1 bitwise;
+batch-8 healthy; D healthy; E coherent on the clean run — the E-red-once→retry-GREEN pattern
+occurred on the control `tp8k8df` too, so it is sampling noise, not a treatment effect).
+**Round-8 canonical = 24 vars** = the 23-var b5 base + `VLLM_QWEN4EXP_HC_MIX_FAST=1`
+(`tp8k8fast2`; b5 `.so b87f2ebbde25`).
+
+Provenance caveats (stated for the record; the A/B is valid): both rows run the **same binary**
+(`binary_c b87f2ebbde25`, `.so 08a1f5cf5b5c` built 12:33:08; fast symbols 5/5, checked by grep and
+exercised by op A/B). `tp8k8fast`/`tp8k8fast2` rows show `bin_stale=1` / `csrc_dirty_since_build=1`:
+`csrc/rocm/qsa_prefill_hip.cu` was touched at 13:10 by the deferred QSA-HIP probe — **content
+identical to HEAD** (`git diff 36d62dc12c..HEAD -- csrc vllm` is empty; the QSA-HIP change is not in
+the build and not in the canonical env); `tp8k8fast2`'s `dirty=1` is a docs file being written at
+boot time (HEAD `27442c24ce`; engine sources identical to the build). The control `tp8k8df` row
+(`sha 8f93355758`, clean, `bin_stale=0`) is the same binary and the same 23-var env (`5d997c40`).
+
+**`--check` band to re-pin** (bench/quick_probe.py, owner to edit): canonical c8 is now 44.717 →
+`step_c8_ms` band **43.8–45.6** (tp8k8fast 45.484 inside; control tp8k8df 50.609 fails by design),
+`agg_c8_tok_s` 8000/45.6–8000/43.8 = **175.4–182.6**; source: `tp8k8fast2` 44.717 / `tp8k8fast`
+45.484, noise ±0.4 ms.
+
+### 14.7 Round-8b close — what is left in HC
+
+- **Shipped & adopted:** `VLLM_QWEN4EXP_HC_MIX_FAST=1` (`ad93e09ac2`; c8 single-call 8-row fast
+  kernels) → c8 50.6 → 44.7 (−5.9 ms), agg +13 %; c1..c4 bitwise; prefill untouched; zero extra
+  memory. Together with round-7 P1 (`HC_MIX_OUT`) the c8 HC traffic went from 11.5 ms to ~5.7 ms
+  (97 mixes × ~59 µs) at the same weights, i.e. **~150 → ~300 GB/s effective** (still below the
+  606–772 GB/s read roof; the remaining gap is the shfl/epilogue in up and the 2-row x re-read in
+  down).
+- **P4 (packed Q8 8-row single call):** rejected/fallback (§14.1): its incremental gain over the
+  fast fp16 path is now ~zero on c8 kernels (q8 single was 103 µs/mix vs fast fp16 58.6), so it is
+  **obsolete** except as the KV-shrink option (−9.7 % KV, non-bitwise) — round-9 decision on the
+  memory trade alone, using the **q8 fast kernels** if ever pursued.
+- **c1:** memory-floor bound (norm 8.5 flat + down 11.4 at 605 GB/s + up 13.6); a c1 win needs the
+  norm kernel/launch count removed (e.g. fuse norm into down or drop the separate norm launch),
+  not the up/down kernels — c1 stayed bitwise by design in round 8b.
+- **Next kernel targets:** up_2col at other token counts (T=1..7; `up_2col T=4` 21.5 vs 28.1,
+  T=1 was worse in the 40-lane layout so it needs a per-T choice); down_r2 fp32 variant if a
+  near-bitwise path is ever needed (54.8 vs 31.2); norm fusion/removal; and a q8 fast up-gate
+  using the `up_2col` layout (the old q8 up-gate 62.8 µs at T=8 was 104 GB/s — geometry-bound).
