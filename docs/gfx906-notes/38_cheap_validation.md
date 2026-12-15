@@ -792,23 +792,15 @@ fp32-ref self-check 正是为抓这类契约错误；只看计时的 A/B 会漏�
 
 **两件事**：(1) `tp8k8fast` 的 witness grep 列表漏了 `HC_MIX_FAST`（只 grep 了旧关键词）→ hc-opt 看到 "无 HC_MIX_FAST" 误报 flag 没设；实际 env 是对的（env_sha 5d544910 + 24 vars）。**规则：env 验证只认 `quick_probe` 的 `env_sha` + 全量 `env_delta`/全量排序 `VLLM_*`，永远不要用部分关键词 grep 推断 env**；`scratch/k7_moe/tp8k7_measure.sh` 的 witness 已改为打印 **FULL sorted VLLM_*（N vars + sha256[:8]）**，与 quick_probe 的 env_sha 对账。(2) `tp8k8dall` 的 attach 行 `dirty=1` 不是 csrc 问题，是测量进行中我改了 tracked 的 `docs/gfx906-notes/38_cheap_validation.md`（notes/38 §13.12 编辑中的窗口）→ 行上出现 `dirty=1` 需要额外解释；**规则：被测量的 boot 期间不要编辑 tracked 文件（docs 先 commit 再 boot，或等测完再写）；row note 必须写明 dirty 来源（docs-only vs csrc）**。相关：`tp8k8cmvf` 的 `dirty=1` 是 prefill-attn 未提交的 `csrc/rocm/qsa_prefill_hip.cu`（未编译，flag off）——csrc dirty 必须在 row note 里区分"未编译、flag 未启用"。
 
-### 13.17 持久缓冲区必须在 capture 之外创建（L1 复现必须建模分配上下文）；同一时刻只允许一个 build driver（2026-12-15 13:1x–13:5x，round-8b）
+### 13.17 跨 graph 存活的缓冲区在非 capture 调用上创建；机制必须先探测再定根因；同一时刻只允许一个 build driver（2026-12-15 13:1x–14:1x，round-8b/9）
 
-**A. 惰性 static tensor + graph-pool 复用（GDN C T=6 fault 的根因，notes/46 §12）。** C 的 T=2..8 launcher 对每个 T
-在**首次调用**时懒创建 `cu_seqlens`/`num_accepted` 设备张量；引擎里这个"首次调用"可能落在 **CUDA graph capture 之内**
-（FULL decode 图按 T=1..8 顺序 capture，共享 `get_global_graph_pool()`；`_warmup_for_capture`/profiling 只覆盖它覆盖的 T）。
-capture 期间的分配进入 graph pool，**可被后续 capture 复用**；被 capture 的 kernel 在 replay 时仍解引用该指针 → T=2..7
-（后面还有 7/8 的 capture）表被覆盖 → replay 读 garbage `cu_seqlens` → `bos`/`token` 垃圾 → q/k/v/out/state 越界 → HSA
-fault；**T=8 因为是最后 capture 的而幸免**（dAll 只跑 T=8 → 干净；cmvf 在 8→7→6 时崩）。**L1 复现为什么没抓到**：
-`repro_c_t8.py` 在 capture 前做了 eager warmup（表落 default allocator）→ T=2..8 全部 bitwise 干净。**规则：**
-1. **跨 graph replay 存活的设备缓冲区只能在任何 capture 之外创建**（进程首个 eager decode / 首次 launcher 调用一次性建好
-   全部 T 的表），绝不做 per-T 惰性创建；更稳的做法是 `cudaStreamIsCapturing` 判定或在 capture 外预热。
-2. **L1/op harness 复现 graph 相关 bug 时必须建模分配与 capture 的时序**（warmup 是否 eager、capture 顺序、pool 共享、
-   表在何时创建），只复现 shape/strides/T 不够；同一问题的两个模型（eager 表 vs capture 内建表）要各写一个脚本
-   （`repro_c_t8.py` / `repro_c_t8b.py`），前者证明 launcher 算术，后者证明生命周期。
-3. **"一次干净 boot"不能证明安全**（§13.15）：dAll T=8 健康 ≠ T<8 安全；按 capture 顺序/最后 T 幸免解释"为什么某 boot 干净"。
-4. 修法同时加 **窄 gate**（`=1` 只开 T=8，`=2` 才开 2..8）+ **debug 环境变量**（首次 N 次 launch 打印 cu/na/state_indices/
-   strides/`cap=`，发射前 flush）——debug boot 能直接看到 fault 前一步的输入值，比事后猜快得多。
+**A. capture 生命周期（GDN C T=6 fault，notes/46 §12）：persistent-pool 复用被 probe 证伪 → 根因 OPEN。** 现象：`tp8k8cmvf`（b5 + 26-var）batch-8 gate 在 8→7→6 时 HSA fault，faulting kernel = `fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel`，HSA `grid=[1536,6,1]` = `grid.x*block.x=6*256` × `y=6` = `t8_grid(kv_heads=6, tokens=6)`；同 flags 的 `tp8k8dall` 只跑 T=8（lockstep）→ 干净；A/B 边界审计无问题（fault 行点名 mtp_v2）。初始假设：C 的 T=2..8 launcher 按 T 懒创建 `cu_seqlens`/`num_accepted`，若首次调用落在 capture 内则表进 graph pool、被后续 capture 复用 → T=2..7 dangling、T=8 最后 capture 幸免。**安全探针证伪**（`scratch/k8_glue/probe_graph_pool.py`，2 devs 4 s）：capture 内分配的 `arange`/`ones` 在后续同 pool capture 后 **CLOBBERED=False**（后续分配落在相邻地址、不重叠），且 capture 结束时值为 0（fill 在 replay 才执行）、`g0.replay()` 后恢复 `[0..6]`/`[1..6]` → capture 内建表 + 被 capture 的 fill 在 replay 是安全的；persistent graph-pool 复用机制不成立。**修订：根因 OPEN**，候选 = (1) **profiling throwaway pool**：`profile_cudagraph_memory` 把 `_global_graph_pool`/`manager.pool` 换成 throwaway pool，在其中 capture **最大的 2 个 FULL 图（T=8、T=7；`_capture_descs[FULL]` 按 num_tokens 降序）**，随后丢弃并释放该 pool、再分配真实 KV cache；若某 T 的表是在**该 profiling capture 内**创建（profiling warmup 没走到 T8 分支）→ 表随 throwaway pool 被释放 → 真实图里是 dangling 指针（先打 T=8/T=7；T=8 健康 → tables[8] 多半是 eager 建好的，T=7 未测）；或 (2) **T<8 引擎输入异常**（state_indices/na/cu/strides/out 在 partial batch 下的值/布局）未被 L1 建模。**决定性验证 = b7 debug boot**：`GDN_DEC_V2_T8=2` + `GDN_DEC_V2_T8_DEBUG=1` + staggered 8→7→6→5（`stagger_probe.py`：8 个并发请求不同 max_tokens；lockstep gate 永远测不到 T<8）。**规则：**
+1. **跨 graph replay 存活的设备缓冲区只在非 capture 的调用上创建**：`cudaStreamIsCapturing(stream)` 守卫；首次 T8 调用若在 capture 内 → 本次跳过 T8（走 generic），下个非 capture 调用（真实 capture 的 eager warmup）再建表；T8 gate 要求 `tables_ready`；若始终没有非 capture 调用则 T8 永久 off。绝不让 static buffer 落入 graph pool / throwaway pool。
+2. **机制未证实前不要写"根因"**：先写**安全探针**（不触发 fault，例如 capture 内分配→后续 capture→宿主读回）；probe 证伪就撤回并写 OPEN + candidates；round-8b 的 "certified" 措辞已撤回（46 §12 14:04 correction、33/38 同步）。
+3. **debug 环境变量 + debug boot 是决定性工具**：`*=DEBUG=1` 在 launch 前 D2H 打印关键输入（cu/na/si/strides/shapes/`cap=`/state_slots）并 flush；**D2H 失败时打印 `DEBUG_D2H_FAILED` 并跳过 launch**（debug-only）→ 把"会 fault 的复现"变成安全诊断；按 T 限流（T=6 多打、其余少量）。
+4. **L1 复现必须建模 alloc/capture 时序**：`repro_c_t8.py`（eager warmup → 表在 default allocator，T=2..8 全部 bitwise 干净）只证明 launcher 算术；`repro_c_t8b.py`（capture-only，表在 capture 内建）用来测生命周期；两者与 probe 一起留档。
+5. **"一次干净 boot"不能证明安全**（§13.15）：dAll T=8 健康 ≠ T<8 安全；按 capture 顺序/最后 T 幸免解释"为什么某 boot 干净"。
+6. 修法同时加**窄 gate**（`=1` 只开 T=8，`=2` 才开 2..8）+ 每次 kernel/flag 改动配 debug 通道；一次 memory fault 即失格，即使 probe 未证实根因。
 
 **B. 并发 build 碰撞：一个 build 同时只能有一个 driver。** 13:39:39 QM 启动 b6 build（`build_b5.sh … logs/k8_build_b6.log
 scratch/k8_glue/b6_post_build.txt`）；我在 13:40 用 `run_in_background` 也启动了同一 driver（**后台任务实际 13:44:55 才开始**，
