@@ -513,3 +513,78 @@ on that binary; FINAL bundle = 11-flag FINAL_ENV + split grid `[1..8]` (notes 29
   VOID. Credit: `profile-decode`/`reval2` isolated the corruption, `gdn-outproj`/QM ran the bisect
   boots and rebuild coordination, `lead` halted/re-issued the report; root cause, fix and note 46
   authored by `kernel-fusion`.
+
+---
+
+## 10. Round-8b addendum — c8 glue/norm/small-M census + L1 (T4, `glue8` dev 2,3)
+
+**Question (lead, round 8b):** after HC cats were removed, c8 non-AR budget shows `norm_elem 5.75 ms /
+811 calls`; find the removable part, target −2–4 ms c8. Artifacts: `scratch/k8_glue/` (`c8_census.md`,
+`result.md`, `l1.csv`, `probe_c8.py`, `grouped_mv.cu`, logs); trace base `logs/tp8final/trace` F8
+(`.so ff25938d`, 14 steady steps, 3003 kernels/step); canonical row `tp8k7hc` (`.so bf982021`,
+c8 49.889); HEAD at writing `76172037d4` (round-8 MoE w1 two-phase split — no decode trace on it yet).
+
+### 10.1 The 5.75 ms is trace time, not removable glue
+
+- Rebuild of the family from the old c8 trace: `norm_elem` = 1279 calls / 5.759 ms, where **282
+  `torch.cat` calls = 1.25 ms are the HC chunk-rejoin cats removed by round-7 `HC_MIX_OUT`** (that fix
+  also moved 282 calls out of the count: 1279 − 282 − gemma 47 = **~990 calls**, **~4.4 ms trace** on
+  b3; gemma_rms_norm 0.189 sits in `gemm_dense`). The 811-call figure is not reproduced by the trace.
+- c8 in-graph marginals (96×GEMV dense mixed graph, 25.1 µs/GEMV; same method as round-6 T4):
+  launch-bound glue = **1.3–2.1 µs/call** (quantize 2.04, silu_quant 2.00, copy 1.44, add 1.40,
+  scalar_sigmoid_mul 1.34, sigmoid 1.93, mul 1.36, fill 1.28) while the trace reports **4.0–4.1 µs**;
+  the two norm kernels are the exception — `gemma_rms_norm` 3.95 µs marginal ≈ 4.01 trace,
+  `rms_norm_gated` 3.47 ≈ 4.21 → **real work at 8 rows** (tiny grids).
+- Therefore b3 glue ≈ **2.4 ms real** (quantize 0.53, fill 0.19, copy 0.16, add 0.13, silu 0.19,
+  norms 0.31, manual elementwise ~0.33, cats 0.19, scalar-sig 0.06, count-sort ~0.12, index/gather/
+  reshape/rotary ~0.1, QSA small custom ~0.35 real work), and epilogue-able launch cost is
+  **≤ ~0.3–0.5 ms** — cat/fill/copy/AR-staging have no producer epilogue slot. **Norm/glue fusion is
+  not the −2–4 ms lever**; epilogue candidates (quantize after `hc_up_gate`/`silu_and_mul_quantize`,
+  cat+quantize) were already measured negative/small in round 6 (§9) and the trace headroom is gone.
+
+### 10.2 Where the c8 small-M time actually is (census)
+
+- **QSA attention block** = 12 × 47 kernels, **512 µs/layer → 5.79 ms/step**: big 3.34 ms (splitk 1.70,
+  qkv grouped 0.81, mqa 0.60, indexer 0.26, merge 0.10), glue 2.45 ms trace / ~0.9–1.0 ms real
+  (torch elementwise chain 20 launches/layer = 1.42 ms trace; gemma norm 4/layer = 0.19; QSA q/k
+  store/compress/select/expand/topK/reshape ≈ 0.39). Fusing the elementwise chain: est. −0.4…−0.7 ms
+  (QSA lane; overlaps k8_qsa_hip/H2).
+- **MoE** ≈ 6.7 ms footprint: `moe_q8_0<true>` w13 3.49 ms (74.3 µs × 46.9), w2 1.26 (26.8; b3
+  `MOE_W2_LOOP=16` −30 % → ~0.9), weighted_sum 0.46, routing+glue (topk 0.68, align 0.37, count 0.19,
+  fill 0.19, quantize 0.19, silu 0.19, copy 0.19) ≈ 1.8. Real GEMV/weight work; T4-fusable ≤0.2 ms.
+- **GDN** 4.38 ms trace / ~3.6 ms real: recurrence 36×110.3 trace (L1 chain 89.3 µs/call fp32 state,
+  70.1 fp16) + conv 0.25 + norm 0.12.
+- **attention** 2.67 ms: splitk 1.70, mqa 0.60, rest 0.37 (QSA lane).
+- HC chunk cats (282 calls / 1.25 ms trace) already gone on b3.
+
+### 10.3 L1 candidates (measured, engine ops, 36-layer graphs; `l1.csv`)
+
+| id | candidate | c8 Δ (L1) | c1/prefill | numerics | status |
+|---|---|---:|---|---|---|
+| **A** | GDN in-proj 4→1 **scoped grouped-multivec** at rows 5–8 (re-land ④'s kernel correctly) | **−0.987 ms** (71.1→43.6 µs/layer) | unchanged | **bitwise**, 4/4 matrices maxabs 0 | ready; csrc+Python+rebuild |
+| **B** | QSA qkv 2048-row sharded same-type group → multivec geometry | **−0.353 ms** (70.35→40.9 µs ×12) | unchanged | bitwise vs multivec | ready; same kernel (vec-major) or 15-line routing |
+| **A+B** | one rebuild + pair A/B | **−1.34 ms** | unchanged | bitwise | recommended Stage 2 if a rebuild slot is funded |
+| — | shared-q8 Python-only (subset of A) | −0.244 ms | unchanged | bitwise | fallback; below gate |
+| **C** | **GDN recurrence T=2..8**: extend DEC_V2 warp-cooperative kernel (currently `tokens == 1` gate, `gfx906_decode_kernels.cu:2867`) | **est. −2.1…−2.7 ms** (+ c2–c7) | unchanged | kernel refactor | **GDN-lane csrc; biggest c8 item found** |
+| E | `VLLM_GDN_PACKED_DECODE_THREADS=128` env | −0.15 ms fp32 / −0.02 fp16 | — | same | skip |
+
+**C evidence (cliff is kernel selection, not token scaling):** T=1 DEC_V2 `mtp_v2` **14.07 µs** (11.30
+fp16 state); generic packed decode **T=2 89.9, T=4 77.6, T=8 94.6** single-graph (chain 89.3; fp16
+70.1) — flat from T=2..8 although grid goes 6→24 blocks, i.e. a fixed latency-bound ~75–90 µs per call
+(thread-serial k-loop). Extending the warp-cooperative decomposition to T=2..8 should give c1-like
+cost: 36×(89−14) ≈ −2.7 ms c8 (fp32) / −2.1 ms (fp16), plus the c2–c7 ladder win. T=8 single vs 8×T=1
+state semantics match at relL2 1.2e-5 (fp32) / 2.0e-6 (fp16).
+
+**A/B re-land recipe (post-mortem §8 applied):** kernel writes matrix-major only from the
+grouped-same-type entry point; a vec-major variant with `dst_stride`/`dst_offset` serves sharded
+callers; **no arm in the shared grouped/sharded dispatch**. Python: GDN grouped gate
+`num_tokens == 1 or num_tokens > 4` (5..8 rows only; prefill >8 unaffected), matrix-major split in
+`try_grouped_gguf_linear_mmvq` for the same-type rows 5–8 Q8_0 arm, default-OFF flag, same-boot
+batch-8 + c1/c8/prefill A/B. Prototype `scratch/k8_glue/grouped_mv.cu` is bitwise-equal to the 4
+separate multivec outputs.
+
+**Status:** T4 round-8b closed as a census + L1 decision package. A+B is measured and ready for one
+rebuild+pair (lead's call; just under the −1.5 ms Stage-1 trigger, above the −1.0 ms adoption gate);
+C is handed to the GDN lane (or a follow-up T4 csrc task) as the larger c8 lever. No tree/csrc/`.so`
+edits were made in round 8b; only `scratch/k8_glue/` (untracked) and this addendum. Lease `glue8`
+(dev 2,3) released; rocm 0 % verified.
