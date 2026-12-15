@@ -702,3 +702,18 @@ Triton kernel（QSA `_qsa_ft_prefill_kernel`）在**进程内第一次 >512 行 
 1. 确定性检查 = **`prompt_ppl 1.2318803027669676`** + **batch1 `[1.119467, 1.119467]`**（打印 1.1195）；这两个在 control/treatment 间必须逐位相同。
 2. batch-8 **集合**只是健康检查（C: each 1.00–1.35；D: 无 <3；E: coherence 8/8），**不得**当作固定指纹或用来做归因；跨 boot 的集合差 ≠ 数值回归。
 3. 真正的数值回归看：prompt_ppl、batch1、C 是否越界、D 是否出现 1–3、E 是否崩；以及 corrupt 时 batch8 PPL 会到 2.5–93 量级。
+
+### 13.12 E-coherence 是概率性的：E red → 同 boot 重跑一次 gate；GREEN → 带注记通过；连续两次 red → 拒绝/诊断（2026-12-15 12:43，round-8b）
+
+**现象（`tp8k8df`，b5 control，首次 attach gate 12:43:40）：** A `prompt_ppl 1.2318803027669676` / B batch1 `[1.119467, 1.119467]` / C batch8 PPL 1.078–1.213（健康）/ D `[4×14, 99, 99]`（无 <3）/ G 8×128 token dump 全过，**仅 E coherence FAIL：`1/8 bad: [5] char run ' ' x12; 6-gram '      ' repeated 28x`**；**同 boot 重跑 gate（12:44:25）→ GREEN（all coherent）**；两次确定性锚点逐位相同；该 boot 的 c1 17.90 / prefill 2373.2 / S2 1729.3 / P1 60,444 与 b4 `tp8k8w1f`（17.98 / 2376 / 1728.5 / 60,489.5）一致 → 不是 build/权重回归。这是 gate 历史中**第一次 E red**（至 12:48 唯一一条 `FAIL E coherence`）。
+
+**机制：** E 检查 4 个 prompt × 8 streams 的贪心生成**文本**（`coherence[]`：char run ≤ 10、6-gram 重复 ≤ 6、same-word run ≤ 2、unique-word ratio ≥ 0.62、len ≥ 262；见 `tools/numerics_gate.py`，阈值标定于 16 条健康 stream vs 24 条 corrupted stream）；batch-8 的 arrival 顺序/批内归约顺序会改变 near-tie token 的贪心选择（同 §13.11），个别 stream 可能落入重复循环（空格 run / 6-gram 重复）；同一 prompt、同一 boot 重跑即可恢复 coherent。真正的数值 corruption 会同时打穿 C（batch8 PPL 2.5–93）、D（<3 或 1–3 签名）或 prompt_ppl/batch1；这里 C/D/锚点全健康 → E red 是**解码级概率事件**，不是 corruption。
+
+**规则：**
+1. **E red 且 A/B/C/D/F/G 全过 → 同一 boot 重跑 batch-8 gate 一次**；重跑 GREEN → **带注记通过**，row note / notes 写 `E red (stream N: …), same-boot retry GREEN`，两次 gate dir 都保留（`logs/quick_probe/gate-<ts>-<label>/`）。
+2. **C / D / prompt_ppl / batch1 是硬指标**：任一越界即 RED，**不得**用"E 重跑"规则掩盖。
+3. **E red 两次（同 boot 重跑仍 red，或跨 boot 可复现）、或伴随 C/D/PPL 异常、或换 prompt 集仍 red → 拒绝/按 corruption 诊断**（disentangle：如 `tp8k8cmvf` / `tp8k8qhipf`）。
+4. row 取 GREEN 那次 attach；red 那次 `ok=0` 不落 row，只在 row note + gate dir 记录。
+5. 报告要求：agent 报 E red 时必须同时给出 C 值、D 值、确定性锚点与同 boot 重跑结果，不能只报"E red"。
+
+**实例：** `tp8k8df`（b5 control）：12:43:40 red（`logs/quick_probe/gate-20261215T044340Z-tp8k8df/`）→ 12:44:25 green（`...044425Z-tp8k8df/`）；row note 见 `results/scoreboard.csv`；round 记录见 `notes/33 §20.3`。同规则适用于 `tp8k8dall`、HC pair（`tp8k8hc6`/`tp8k8fast`）及后续 b5+ boots。
