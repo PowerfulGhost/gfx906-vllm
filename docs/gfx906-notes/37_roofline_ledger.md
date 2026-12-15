@@ -710,8 +710,10 @@ ms = 2073.0 t/s.**
   takes the MMQ `ggml_moe_a8` path since `_gguf_moe_mmq_min_tokens()=5`; grid collapses to ~100
   programs → +34.4 µs/layer) → **fixed by `428a312ace` (gate `n_tokens ≥ 128`, prefill only;
   rebuild → `.so b2`)**; final pair c8 51.580 → 51.670 (+0.09 = noise), decode bitwise-identical.
-  Batch8-PPL set shift = QSA's 3e-5 prefill numerics on near-tie tokens (**not w2** — w2 bitwise;
-  prompt_ppl 1.231880 identical; first-div healthy; both sets healthy).
+  Batch8-PPL set differs — **not attributable** (stochastic at near-tie tokens; same 21-var env
+  `tp8k6f` vs `tp8k7fo`; round-7 withdrawal, `notes/38` §13.11 / `notes/99` §19.2); deterministic
+  anchors = prompt_ppl 1.2318803027669676 + batch1 [1.119467, 1.119467]; w2 bitwise at
+  M=8/512/4096; QSA's numeric case = kernel max abs 3.05e-5.
 * **JIT caveat**: a fresh process's first >512-token prefill pays ≈**757 ms** one-time Triton compile
   of `_qsa_ft_prefill_kernel` (first-attempt attach 1544.7 t/s polluted; warm 2267.8; final 2260.6);
   S2/P1 are warm; warm-up tooling fix queued (round 7).
