@@ -142,3 +142,63 @@ routing-gate. Full record: `notes/33` §20/§20.1; artifacts `scratch/k7_moe/`,
   adopted row is *below* the old band, a win not a violation).
 * No lever left in this round for prefill beyond w1; QSA-HIP scope / GDN / HC down+inject remain the
   big prefill items (`notes/33` §9.3, `notes/51` §3).
+
+### 5.3 Corrections, re-pin and lessons (lead, 11:06)
+
+**AR correction (from `notes/45` §11.8):** the lazy line uses `logger.info_once(..., scope="global")`
+→ **rank 0 only prints**; TP0's line at 02:57:30 therefore implies **all 8 ranks completed the
+deferred init** (it is the last step of `_ensure_push_ready`). The hang is **after** the init — during
+the profile/warmup forward or the capture step, not "7 ranks never entered". Ranked causes: (1)
+first-ever in-engine push-kernel execution with a rank-asymmetric path → `barrier_at_end` deadlock
+(prime suspect; earlier flag-ON boots never let the kernel run in-engine; L1 only proved it
+standalone); (2) capture-context hazard if the init fired inside an active capture; (3) gloo
+`all_gather_object` under inference mode; (4) IPC/alloc (no evidence). Round-8: P1 explicit lockstep
+`force_ready()` from `GPUWorker.load_model()` after the load (barrier before/after, outside inference
+mode and capture); P2 replace `all_gather_object` with `broadcast_object_list`/file exchange; P3
+per-rank debug markers; P4 `--enforce-eager` boot to separate kernel-vs-capture. The **load half of
+the lazy fix is validated** (PLE phase 31–32 s vs 178–185 s eager; cold total 165 s; lazy line after
+all loads) — keep `e6369740d8` on the shelf for round 8; push-8 stays default-OFF, no faster/slower
+claim.
+
+**Batch-8 PPL-set stochasticity — withdraw the round-6 attribution.** The gate's batch-8 decode-PPL
+set is **not a deterministic fingerprint**: same 21-var env, greedy (`temperature 0.0`), same
+`short_512` prompt, 8 concurrent streams: `tp8k6f` (b2) = [1.077, 1.188, 1.052, 1.11, 1.059, 1.064,
+1.054, 1.181] vs `tp8k7fo` (b3) = [1.222, 1.099, 1.062, 1.071, 1.222, 1.181, 1.103, 1.179] — the
+concurrent batch composition is arrival-jitter dependent → different kernel shapes/numerics → greedy
+tokens flip at different positions (D 4–61 vs 21–29). Therefore the round-6 claim **"batch-8 PPL set
+shift = QSA fulltail's 3e-5"** is **withdrawn** (not provable: `tp8k6fo` vs `tp8k6f` could be QSA or
+jitter). What IS deterministic and identical in every run: **prompt_ppl 1.2318803027669676** and
+**batch-1 [1.119467, 1.119467]** — and both are computed on the 512-row prompt → the **narrow**
+kernel in both arms (the fulltail guard is rows > 512), so they prove the decode and narrow-prefill
+paths bitwise; the fulltail's numeric delta rests on the **kernel-level maxabs 3.05e-5** and the
+healthy gate bands (batch-8 all in 1.05–1.25, D ≥ 4, coherent, every boot GREEN). The gate's C/D/E
+bands and the D-rule stand as health checks; the "set shift" is not a signal. Corrections applied in
+99 §19.2/§17.6, 49 §8.2/§9, 50 §0/§4, 33 §19 (and this note); `notes/38` §11/§12 carry the
+explanation.
+
+**`--check` re-pin → `tp8k7hc`** (11:02; `bench/quick_probe.py` + `tools/quick_probe.py` + README,
+self-test 120/120): c1 17.892 ±2.5 %, c8 band **49.2–50.9 ms** (agg 157.2–162.6), prefill_4096
+2260.342 ±2.5 %, TTFT@512 432.708 ±2.5 %. Validated on real rows: `tp8k7hc` rc=0; `tp8k7f` rc=0
+(diagnostic row inside the windows by design — its w1 regression is −1.5 % prefill, inside ±2.5 %);
+`tp8k7fo`/`tp8k6f` fail the c8 band (old configs); `tp8k6fo`/`tp8gdn`/`tp8moe`/`tp8hc`/`tp8repack`/
+`tp8final`/`tp8k6off` fail prefill by design. `notes/38` §4/§11/§12 updated by reval2.
+
+**New rules (notes/38):** **§13.9 — an op-level win must be confirmed in-forward before adoption**
+(w1: op A/B −61.8 ms/48L bitwise on the production binary → e2e +26 ms/chunk; routing and call/layout
+excluded; the in-forward context differs from an isolated op loop; the trace is the arbiter).
+**§13.10 — a deferred-init fix that removes a load regression must be validated at every phase it
+moves into** (lazy AR: load ✓ 31 s PLE vs 178 s eager, capture ✗ hang; witness = per-phase log lines
++ health budget + rank-0-only logging caveat).
+
+**Parity at close:** pp4096 **2260.34/2190 = 1.032×**; S2 2258.9/2190 = 1.031×; P1 2073/1728 =
+1.20×; pp512 1182/857 = 1.38×; **c8 agg 160.36/141.5 = 1.13×** (was 1.09×); c1 55.9/46.2 = 1.21×;
+32k 1.29×, 128k 1.42× (`tp8final` basis). vs `tp8k6f`: c1 −0.28 %, c8 −3.45 %, agg +3.57 %, prefill
+−0.01 %, S2 −0.07 %, P1 −0.07 %. vs `tp8final`: prefill +12.75 %, TTFT@4096 −231.1 ms, S2 −227.1 ms,
+P1 −7.70 s, c1 +0.14 %, c8 −4.4 %.
+
+**Round-8 order:** (1) **QSA HIP H2 prototype** (conditional GO; 1.5–2 h standalone; expected 4–6
+ms/layer, band 4–8, kill > 8.0; if ≤ 6.0 → wire = +2.5–3 h; the biggest prefill item left, −48…−72
+ms/12L); (2) w1 in-forward trace → prefetch/no-padding two-phase fix (−50…−80 ms/48L unclaimed);
+(3) AR push capture-init fix (lockstep `force_ready()`); (4) HC P4 q8 8-row (−2.86 ms c8 but +0.69
+GiB/rank → KV −9.7 % and non-bitwise) + HC epilogue GEMM fusions (~18–21 ms); (5) GDN chunk_h
+deprioritized (15 %-of-peak dot wall). No config/tile lever left.
