@@ -1762,7 +1762,7 @@ including C/A+B/QSA-HIP csrc; the w1 fix is csrc-independent of those. Artifacts
 `logs/tp8k8w1f/`, `logs/ab/server-tp8k8w1{f o,f}-8100.log*`; result copies
 `results/kernel/moe/k8-w1-fix-20261215/`.
 
-### 20.3 Round-8b: b5 rebuild (w1 + C + A+B + QSA-HIP wiring + HC_FAST); decode flags measured then WITHHELD after a GDN memory fault (root cause: graph-capture lifetime); interim canonical 23-var `tp8k8df`; QSA-HIP blocked by 32-bit token bases → b6; HC pair `tp8k8fast`/`tp8k8fast2` → canonical 24-var `tp8k8fast2`
+### 20.3 Round-8b: b5 rebuild (w1 + C + A+B + QSA-HIP wiring + HC_FAST); decode flags measured then WITHHELD after a GDN memory fault (root cause OPEN — see §20.4); interim canonical 23-var `tp8k8df`; QSA-HIP blocked by 32-bit token bases → b6; HC pair `tp8k8fast`/`tp8k8fast2` → canonical 24-var `tp8k8fast2`
 
 **b5 build** (r1 failed on the QSA TU — missing helpers — fixed by prefill-attn in `cc5d4abd27`;
 r2 `logs/k8_build_b5_r2.log`, BUILD_EXIT=0 at 12:35:21; anchor `cc5d4abd27` = b4 + C `064d73d5fa` +
@@ -1820,20 +1820,28 @@ attach `dirty=1` = docs edit in flight, docs-only, `csrc_dirty_since_build=0`).
   + clean S2/P1 → data/order-dependent fault; **one healthy boot is not safety** → **C/A/B withheld;
   canonical b5 = 23-var `tp8k8df`** (≡ `tp8k8w1f` b4: c1 −0.44 %, prefill −0.13 %, t512 −0.30 %,
   S2 +0.05 %, P1 −0.08 %; c8 +0.57 ms/+1.14 % = attach-cell boot spread 49.69–50.61; first attach
-  E-red [5] ' '×12 + 6-gram ×28 → same-boot retry GREEN). **Root cause (kernel-fusion audit, `notes/46
-  §12`) — lifetime, not indexing**: the per-T static `t8_cu_seqlens`/`t8_num_accepted` tables were
-  lazily created on first call for T, which in the engine lands **inside the FULL decode graph capture**
-  (T=1..8 captured in order into the shared global graph pool) → capture-pool memory reused by later
-  captures → **T=2..7 dangling** (garbage cu → OOB at the first T=6 step), **T=8 safe as last-captured**
-  (explains `tp8k8dall`'s one healthy gate), T=1 safe (tables from the first eager decode); HSA
-  `grid=[1536, 6, 1]` = `grid.x*block.x = 6*256` × `grid.y=6` = `t8_grid(kv_heads=6, tokens=6)`; **A/B
-  bounds audited — not implicated** (fault line names mtp_v2). Fix: eager all-9 tables before any
-  capture + narrow gate `GDN_DEC_V2_T8=1` → tokens==8 only (`=2` → 2..8 experimental) +
-  `GDN_DEC_V2_T8_DEBUG=1` per-launch dump; L1 repro `scratch/k8_glue/{repro_c_t8.py,repro_c_t8b.py,
-  probe_graph_pool.py}`; **b7 = b6 + fix** (kernel-fusion applies after the b6 pair). Round-9
-  re-adoption: capture + staggered-batch (8→7→6) stress + single-flag bisect; C's e2e gain under `=1`
-  (T=8 only) is smaller than the T=2..8 op numbers (C −2.81 ms/step was T=8; A −0.75 and B −0.36 are
-  bitwise and stand on their own).
+  E-red [5] ' '×12 + 6-gram ×28 → same-boot retry GREEN). **Root cause — OPEN (kernel-fusion audit `notes/46 §12`, amended `c969232dcd`; persistent-graph-pool
+  reuse REFUTED by the safe probe `probe_graph_pool.py`: later captures in a shared pool do NOT clobber
+  capture-allocated tensors, and captured fills restore on replay)**. Candidates: **(1) profiling
+  throwaway pool** — `profile_cudagraph_memory` swaps `_global_graph_pool`/`manager.pool` to a throwaway
+  pool and captures the 2 largest FULL graphs (T=8, T=7) there, then discards them and frees the pool
+  before real KV alloc/capture → a per-T `t8_cu_seqlens`/`t8_num_accepted` table lazily created during
+  that profiling capture would be freed/dangling in the real graphs (T=8 healthy so tables[8] probably
+  eager; T=7 untested); or **(2) a T<8-specific engine input anomaly** (state_indices/na/cu/strides/out
+  at the partial batch) not modelled by L1. Facts that stay: fault kernel `fused_sigmoid_gating_delta_
+  rule_gfx906_mtp_v2_kernel<half,float,int>`, HSA `grid=[1536, 6, 1]` = `grid.x*block.x=6*256` ×
+  `grid.y=6` = `t8_grid(kv_heads=6, tokens=6)` (T=6 launch; plain decode `tokens` = active requests
+  8→7→6), GPU idx 1/3/5, 6 running; **A/B bounds audited — not implicated** (fault line names mtp_v2).
+  **Fix (kernel untouched; capture guard)**: all-9 tables created eagerly at the first **non-capturing**
+  decode call; if the first T8 call is inside a capture → T8 skipped for that call and tables are made on
+  the next non-capturing call (real-capture warmup); T8 gate requires `tables_ready` (never graph-pool/
+  throwaway tables; if no eager call ever → generic); narrow gate `GDN_DEC_V2_T8=1` → tokens==8 only
+  (`=2` → 2..8 experimental); `GDN_DEC_V2_T8_DEBUG=1` per-T budgeted dump (`cap=`, state_slots/ptrs,
+  cu/na/si, strides; D2H failure → `DEBUG_D2H_FAILED` & skip launch = safe diagnostic); L1 repro
+  `scratch/k8_glue/{repro_c_t8.py,repro_c_t8b.py,probe_graph_pool.py}`; **b7 = b6 + fix**; **decisive =
+  b7 debug boot `=2;DEBUG=1` + staggered 8→7→6→5**; round-9 re-adoption: capture + staggered-batch
+  stress + single-flag bisect; C's e2e gain under `=1` (T=8 only) is smaller than the T=2..8 op numbers
+  (C −2.81 ms/step was T=8; A −0.75 and B −0.36 are bitwise and stand on their own).
 - **HC pair (`HC_MIX_FAST=1`; 24-var = 23-var + flag; clean 23-var base — HC_FAST not in the crashed
   boot)**:
 | row | env | c1 | c8 | agg | prefill@4096 (TTFT@4096) | TTFT@512 | S2 | P1 | gate | env_sha |
@@ -1877,9 +1885,9 @@ corroborating run (HC decode −5.13 ms; P1 rep0 transient outlier). **b4 adopti
   17.924 / 44.717 / 2372.242 / 1726.636; qhipfo 17.922 / 45.009 / 2376.481 / 1723.557; qhipf 17.947 /
   44.911 / 2436.795 / 1680.90). TTFT@4096 = 4096 / prefill_tok_s × 1000.
 - **Lessons**: `notes/38 §13.13` (`hasattr` false negative on lazily-imported extensions), §13.14
-  (limit/overflow checks + op A/B at engine-max geometry; QSA 32-bit), §13.15 (lazy per-T static
-  tensors inside graph capture → dangling T=2..7; A/B not implicated; op A/B can't catch capture
-  lifetimes — capture+staggered-batch stress; one memory fault = disqualifying; E 2/5 vs 0/6),
+  (limit/overflow checks + op A/B at engine-max geometry; QSA 32-bit), §13.15 (GDN T=6 fault: root cause OPEN — persistent-pool reuse refuted; candidates
+  profiling throwaway pool / T<8 input anomaly; A/B not implicated; fix = eager-outside-capture tables
+  + capture guard + narrow T=8 gate + debug; b7 decides; one memory fault = disqualifying; E 2/6 vs 0/6),
   §13.16 (full sorted `VLLM_*` + hash witness, never a partial grep; no tracked-file edits during
   measured boots). Witness-grep incident: `tp8k8fast`'s partial witness grep omitted `HC_MIX_FAST` →
   hc-opt false alarm; `scratch/k7_moe/tp8k7_measure.sh` now prints FULL sorted `VLLM_*` (N vars +
@@ -1953,20 +1961,26 @@ self-checks green.
   boot `92875c16ce`; clean row `dirty=0 bin_stale=0 csrc_dirty=0`; 25-var witness, local hash
   `85c44752`; KV 537,151). **b5 canonical `tp8k8fast2` (24-var) remains the b5 row; b4 `tp8k8w1f`
   (23-var).** C/A/B/QSA_QKV_MV still withheld (b7 = b6 + lifetime fix; round-9 re-adoption).
-- **GDN fault root-cause correction** (replaces the earlier "T=5/6/7 not swept" primary framing;
-  kernel-fusion audit `notes/46 §12`): per-T static `t8_cu_seqlens`/`t8_num_accepted` tables created
-  lazily on first call **inside the FULL decode graph capture** → capture-pool memory reused by later
-  captures → **T=2..7 dangling** (T=8 safe as last-captured → `tp8k8dall` survived; T=1 safe), garbage cu
-  → OOB at first T=6 step; A/B not implicated (bounds audited, fault line names mtp_v2); HSA
-  `grid=[1536,6,1]` = `grid.x*block.x=6*256` × `grid.y=6` = `t8_grid(kv_heads=6, tokens=6)`; fix =
-  eager all-9 tables before capture + narrow gate `GDN_DEC_V2_T8=1` → tokens==8 only + debug dump;
-  **b7 = b6 + fix**; round-9 re-adoption: capture + staggered-batch (8→7→6) stress + single-flag
-  bisect; C's e2e gain under `=1` (T=8 only) is smaller than the T=2..8 op numbers (A −0.75, B −0.36
-  bitwise stand alone). "op harness must sweep every T" (`notes/38 §13.15`) stays as a lesser lesson;
-  the primary new rule: **lazy static device tensors must not be created inside graph capture; eager
-  op A/B cannot catch capture/replay lifetimes — run capture+replay mixed-batch stress at engine
-  level**.
-- **E-coherence**: `tp8k8qhipfo` + `tp8k8qhipf` both E coherent first try (b6); instances so far: 2 of 6
+- **GDN fault root cause — OPEN (persistent-pool reuse REFUTED)** (kernel-fusion audit `notes/46 §12`,
+  amended `c969232dcd`): persistent-graph-pool reuse of capture-allocated tables is refuted by the safe
+  probe (later captures do not clobber; captured fills restore on replay). Candidates: **(1) profiling
+  throwaway pool** — `profile_cudagraph_memory` captures the 2 largest FULL graphs (T=8, T=7) in a
+  throwaway pool that is freed before the real KV alloc/capture → a per-T table created during that
+  profiling capture would be freed/dangling in the real graphs (T=8 healthy → tables[8] probably eager;
+  T=7 untested); **(2) T<8-specific engine input anomaly** (state_indices/na/cu/strides/out at the
+  partial batch) not modelled by L1. Facts: fault kernel `mtp_v2` `grid=[1536,6,1]` = `grid.x*block.x=
+  6*256` × `grid.y=6` = `t8_grid(kv_heads=6, tokens=6)` (T=6 launch); A/B bounds audited — not
+  implicated. Fix (kernel untouched; capture guard): all-9 tables created eagerly at the first
+  **non-capturing** decode call; if the first T8 call is inside a capture → T8 skipped for that call and
+  tables made on the next non-capturing call; T8 gate requires `tables_ready`; narrow gate
+  `GDN_DEC_V2_T8=1` → tokens==8 only (`=2` → 2..8); `GDN_DEC_V2_T8_DEBUG=1` per-T budgeted dump (D2H
+  failure → `DEBUG_D2H_FAILED` & skip launch); **b7 = b6 + fix**; **decisive = b7 debug boot
+  `=2;DEBUG=1` + staggered 8→7→6→5**; round-9 re-adoption: capture + staggered-batch stress +
+  single-flag bisect; C's e2e gain under `=1` (T=8 only) is smaller than the T=2..8 op numbers (A
+  −0.75, B −0.36 bitwise stand alone). "op harness must sweep every T" (`notes/38 §13.15`) stays as a
+  lesser lesson; the primary new rule: **lazy static device tensors must not be created inside
+  capture/profiling pools; eager op A/B cannot catch this — run capture+replay + staggered-batch stress
+  and the b7 debug boot at engine level.**- **E-coherence**: `tp8k8qhipfo` + `tp8k8qhipf` both E coherent first try (b6); instances so far: 2 of 6
   clean b5/b6 boots (`tp8k8df`, `tp8k8fast`, both b5; 0 of 2 b6) vs 0 of 6 b4/b3 boots; all `' '×12` (df
   also 6-gram ×28); retry-once rule GREEN in both; round-9 N=20 b4-vs-b5/b6 stress + recalibration.
 - **Artifacts**: `logs/tp8k8qhipfo/`, `logs/tp8k8qhipf/`, `logs/ab/server-tp8k8qhip{f o,f}-8100.log*`,

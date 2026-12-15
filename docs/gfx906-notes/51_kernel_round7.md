@@ -280,15 +280,20 @@ privilege` → `VllmWorker-3 died (exit code: None)` → `EngineDeadError`** (6 
 GPU idx 1/3/5** → C's new T=2..8 reuse (`064d73d5fa`) at **T=6** (plain decode `tokens` = active requests
 8→7→6 as 2 streams finished), not A/B; `tp8k8dall` had one healthy gate → data/order-dependent; **one healthy
 boot is not safety** → **C/A/B/QSA_QKV_MV withheld; b5 canonical = 23-var `tp8k8df`** (≡ `tp8k8w1f` b4 ±0.5 % at
-c1/prefill/S2/P1; c8 +0.57/+1.14 % attach-cell spread 49.69–50.61; E-red→retry). **Fault root cause
-(kernel-fusion audit, `notes/46 §12`) — lifetime, not indexing**: per-T static
-`t8_cu_seqlens`/`t8_num_accepted` tables created lazily on first call inside the FULL decode graph
-capture → capture-pool memory reused by later captures → T=2..7 dangling (T=8 safe as last-captured →
-`tp8k8dall` survived; T=1 safe) → garbage cu → OOB at first T=6 step; HSA `grid=[1536,6,1]` =
-`grid.x*block.x=6*256` × `grid.y=6` = `t8_grid(kv_heads=6, tokens=6)`; A/B bounds audited, not
-implicated; fix = eager all-9 tables before capture + gate `GDN_DEC_V2_T8=1` → tokens==8 only + debug
-dump; **b7 = b6 + fix**; round-9 re-adoption via capture + staggered-batch (8→7→6) stress + single-flag
-bisect.
+c1/prefill/S2/P1; c8 +0.57/+1.14 % attach-cell spread 49.69–50.61; E-red→retry). **Fault root cause — OPEN** (kernel-fusion audit `notes/46 §12`, amended `c969232dcd`; persistent-
+graph-pool reuse **refuted** by the safe probe: later captures do not clobber capture-allocated tables;
+captured fills restore on replay). Candidates: **(1) profiling throwaway pool** — the CUDA-graph memory
+profiling captures the 2 largest FULL graphs (T=8, T=7) into a throwaway pool freed before the real
+KV alloc/capture → a per-T `t8_cu_seqlens`/`t8_num_accepted` table created during that profiling capture
+would be dangling in the real graphs (T=8 healthy → tables[8] probably eager; T=7 untested); **(2) a
+T<8-specific engine input anomaly** (state_indices/na/cu/strides/out at the partial batch) not modelled
+by L1. Facts: fault kernel `mtp_v2`; HSA `grid=[1536,6,1]` = `grid.x*block.x=6*256` × `grid.y=6` =
+`t8_grid(kv_heads=6, tokens=6)` (T=6 launch; `tokens` = active requests 8→7→6); A/B bounds audited, not
+implicated. Fix (kernel untouched; capture guard): all-9 tables eagerly at the first **non-capturing**
+decode call; T8 skipped if its first call is inside a capture, tables made on the next non-capturing
+call; T8 gate requires `tables_ready`; narrow gate `GDN_DEC_V2_T8=1` → tokens==8 only (`=2` → 2..8);
+`GDN_DEC_V2_T8_DEBUG=1` budgeted dump; **b7 = b6 + fix**; **decisive = b7 debug boot `=2;DEBUG=1` +
+staggered 8→7→6→5**; round-9 capture + staggered-batch stress + single-flag bisect.
 
 **HC pair** (`HC_MIX_FAST=1`; 24-var = 23-var + flag; clean 23-var base — HC_FAST not in the crashed boot):
 
@@ -350,10 +355,14 @@ E coherent. **Verdict: QSA-HIP ADOPTED; canonical = b6 25-var `tp8k8qhipf`** = 2
 (incl. `HC_MIX_OUT=1`) + `MOE_W1_LOOP=192` + `HC_MIX_FAST=1` + `QSA_PREFILL_HIP=1` (env_sha `b5a6ec11`;
 `_C ba42c70e` / `_rocm_C 32862d76`; tree `92875c16ce`; clean row). b5 canonical `tp8k8fast2` (24-var);
 b4 `tp8k8w1f` (23-var). **C/A/B/QSA_QKV_MV withheld** (b7 = b6 + lifetime fix); round-9 audit per
-`notes/46 §12`. **GDN fault root cause**: per-T static `t8_cu_seqlens`/`t8_num_accepted` tables lazily
-created inside full decode graph capture → capture-pool reuse → T=2..7 dangling (T=8 safe as
-last-captured; T=1 safe); A/B not implicated; fix = eager all-9 tables + gate `GDN_DEC_V2_T8=1` →
-tokens==8 only + debug; **b7 = b6 + fix**; round-9 capture/staggered-batch stress + single-flag bisect.
+`notes/46 §12`. **GDN fault root cause — OPEN** (persistent-pool reuse refuted by the safe probe; `notes/46 §12` amended
+`c969232dcd`): candidates = profiling throwaway pool (T=8/T=7 captured in a discarded pool before real
+KV alloc/capture → lazily-created per-T tables dangling; T=8 healthy → tables[8] probably eager, T=7
+untested) or a T<8-specific engine input anomaly; fault kernel `mtp_v2`, `grid=[1536,6,1]` = 6*256 ×
+tokens=6; A/B not implicated. Fix (kernel untouched; capture guard): eager all-9 tables at the first
+non-capturing decode call; T8 skipped inside a capture; T8 gate requires `tables_ready`; narrow gate
+`GDN_DEC_V2_T8=1` → tokens==8 only (`=2` → 2..8); debug dump; **b7 = b6 + fix**; decisive = b7 debug
+boot `=2;DEBUG=1` + staggered 8→7→6→5; round-9 capture/staggered-batch stress + single-flag bisect.
 **E-coherence**: 2 of 5 clean b5/b6 boots (`tp8k8df`, `tp8k8fast`) vs 0/6 b4/b3; fast2/dall/qhipfo/qhipf
 clean first attempts; round-9 N=20 stress + recalibration. **Artifacts**: `logs/tp8k8qhip{f o,f}/`,
 `logs/ab/server-tp8k8qhip*-8100.log*`, `results/kernel/moe/k8-b6-20261215/`,
