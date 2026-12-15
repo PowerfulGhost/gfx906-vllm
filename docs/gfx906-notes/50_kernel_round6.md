@@ -144,9 +144,13 @@ matrix the S2/P1 cells are warm and the attach cell is warmed by a 1024-token re
 **c8 +2.08 ms is the w2 loop at M=8 — not JIT** (it reproduced at 53.643 / 53.665 on the warm
 re-attach). Op-level M=8 87.2 → 121.6 µs/layer = +34.4 µs × 48 = **+1.65 ms accounts for 79 % of the
 +2.08 ms; the residual +0.43 ms is unallocated** — routing is *not* excluded: the b1 pair is also
-control-pre-T2 vs treatment-post-T2 (T2's 3e-5 prefill numerics flip decode tokens and move the c8
-cell ±1–2 ms), while the b2 pair (+0.09, bitwise-identical decode) shows the gated config restores
-it. Fixed by the M gate.
+control-pre-T2 vs treatment-post-T2 (T2's 3e-5 prefill numerics may change the decode stream/routing
+and move the c8 cell ±1–2 ms — plausible, **not proven**), while the b2 pair (+0.09,
+bitwise-identical decode) shows the gated config restores it. Fixed by the M gate. **Round-7
+correction (`notes/38` §13.11):** the gate's batch-8 PPL set is stochastic across runs (same 21-var
+env, greedy: `tp8k6f` vs `tp8k7fo` differ), so the "batch-8 set shift = QSA 3e-5" attribution below
+is **withdrawn**; the deterministic checks are prompt_ppl + batch1, and the fulltail's numeric case
+rests on the kernel-level maxabs 3.05e-5.
 
 ---
 
@@ -168,7 +172,7 @@ db821bb446dcf082…`, `_C_stable 8ac5b949149dffae…`, `_moe_C cc3d65da65eb432d�
 | TTFT@512 ms | 438.81 | **433.31** | −5.5 (T3 at M=512: op 664.5→620.6 µs/layer = −2.1 ms/48L, rest noise) |
 | S2 4096/256 | 1897.1/1892.9 → 1895.0 | 1813.4/1813.1 → **1813.25 (2258.9 t/s)** | **−81.75 ms (−4.31 %)** |
 | P1 131072/1 | 66 009.3/66 061.7 → 66 035.5 | 63 201.7/63 258.7 → **63 230.2 (2073.0 t/s)** | **−2 805.3 ms (−4.25 %)** |
-| gate | GREEN 08:53:27 | GREEN 09:03:50 | prompt_ppl **1.2318803027669676 identical**; batch1 [1.1195,1.1195] identical; batch8 healthy (ctrl 1.072–1.251, treat 1.052–1.188); D ctrl 4–61 / treat 4–29; coherent 8/8 |
+| gate | GREEN 08:53:27 | GREEN 09:03:50 | prompt_ppl **1.2318803027669676 identical**; batch1 [1.1195,1.1195] identical; batch8 healthy (ctrl 1.072–1.251, treat 1.052–1.188 — **sets stochastic across runs**, notes/38 §13.11: ctrl/treat set difference is *not* attributable to QSA); D ctrl 4–61 / treat 4–29; coherent 8/8 |
 | env_sha / bin / sha | 17f12669 / 45e121a9 / 428a312ace | 56563a5d / 45e121a9 / 428a312ace | — |
 
 **Acceptance (pre-registered, same binary): ΔS2 ≤ −55 ms ✓ (−81.75); |Δc8| ≤ 0.3 ms ✓ (+0.09); ΔP1 ≤
@@ -225,9 +229,12 @@ unchanged within noise** — the whole round-6 gain is prefill-only, as designed
    **`--check` is re-pinned to `tp8k6f`** (09:10; c1 17.942 ±2.5 %, c8 band 50.8–53.0, prefill
    2260.634 ±2.5 %, TTFT 433.310 ±2.5 %; `notes/38` §4/§12; `tp8k6fo`/`tp8gdn`/`tp8moe`/… fail
    prefill by design; `tp8k6` passes prefill 2267.8 warm but fails the c8 band 53.64). c8 cell
-   routing sensitivity: the c8 step depends on the routed experts — a numerics change that flips
-   decode tokens shifts it ±1–2 ms (T2's 3e-5); the b2 pair's c8 +0.09 with bitwise-identical decode
-   (w2 bitwise at M=8) shows the gated config restores it (see §4).
+   routing sensitivity: the c8 step depends on the routed experts — a decode-stream change can shift
+   it ±1–2 ms (plausible, unproven for the b1 +0.43 ms residual; the b2 pair's c8 +0.09 with
+   bitwise-identical decode shows the gated config restores it — see §4). **Round-7 correction:**
+   the gate's batch-8 PPL set is stochastic across runs, so the "set shift = QSA 3e-5" reading is
+   **withdrawn** (`notes/38` §13.11); deterministic anchors = prompt_ppl 1.2318803027669676 +
+   batch1 [1.119467, 1.119467]; QSA's numeric case = kernel maxabs 3.05e-5.
 
 ---
 
