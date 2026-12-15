@@ -204,3 +204,48 @@ ms/12L); (2) w1 in-forward trace → prefetch/no-padding two-phase fix (−50…
 (3) AR push capture-init fix (lockstep `force_ready()`); (4) HC P4 q8 8-row (−2.86 ms c8 but +0.69
 GiB/rank → KV −9.7 % and non-bitwise) + HC epilogue GEMM fusions (~18–21 ms); (5) GDN chunk_h
 deprioritized (15 %-of-peak dot wall). No config/tile lever left.
+
+### 5.3 Round-8 addendum: the w1 in-forward trace + 128+64 two-phase fix — w1 flag ADOPTED; canonical re-pinned to `tp8k8w1f` (23-var, b4)
+
+Round-7 closed with w1 withheld (op-level −18…−25 % but e2e +25–29 ms/4096). Round 8 ran the decisive
+trace pair on b3 (control `tp8k8trc` 22-var vs treatment `tp8k8trw` +`MOE_W1_LOOP=8`; one traced
+4096-token prefill each, `--profiler-config`, warm-up 4096 → `/start_profile` → request → `/stop_profile`;
+`logs/k8_trace/`, analysis `scratch/k8_w1_trace/`): **the round-7 loop is 7.65 ms/layer in-forward vs
+6.85 ms/layer for the two-phase baseline** (+0.80 ms/layer = +38.8 ms/4096; the loop is +31 % slower
+than its isolated 5.82; the rest of the prefill is flat ±1–4 ms, per-layer uniform, and there is zero
+AR/NCCL overlap — single stream). So the +91 ms unaccounted was the w1 kernel itself. A single 192-row
+two-phase tile spilled (31.1 ms/layer, +349 %, bitwise) and was rejected; the fix adopted is the
+**128+64 two-phase split**: rows 0..127 via the existing `moe_q8_0_twophase<false>` (grid (1, block_num_y))
++ rows 128..191 via a new `moe_q8_0_w1_tp64` (same K-chunk register-prefetch loop; 8 rows/thread, 1
+scale/thread, LDS 10.5 KB), 0.75× dot work + 0.75× bytes (2.91 GB), **bitwise identical**, behind
+`VLLM_GFX906_MOE_W1_LOOP>=100` (`=192`; default OFF; old loop 8/12/16 kept for A/B; gate unchanged
+`ncols_y >= 2048` → M=8/512/1024 byte-for-byte old path; the M=512 split arm is +7 % but gated out).
+Commit **`76172037d4`** (`csrc/quantization/gguf/moe.cuh` only, +173/−5, before rebuild); **b4**:
+`_C.abi3.so` **`ca83e707ed7632ee…`** 131,757,272 B 11:46:31 (b3 `bf982021`), `_rocm_C 3d4374b5…`,
+version `0.1.dev12691+g76172037d.rocm714`, anchor `76172037d`; backup `scratch/_C.abi3.so.ca83e707.bak`.
+b4 op A/B (dev 7, median 8, bitwise): M=4096 uniform 6883.3→5155.1 µs/layer (**−25.1 %, −83.0 ms/48L**),
+skew64 6636.0→4991.8 (−24.8 %), M=2048 3622.2→2741.8 (−24.3 %), M=8/512/1024 gated off.
+**e2e pair (b4; both arms same `.so ca83e707`):**
+
+| row | env | c1 | c8 | agg | prefill@4096 (TTFT@4096) | TTFT@512 | S2 | P1 | gate | env_sha |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `tp8k8w1fo` control | 22-var `tp8k7hc` env only | 17.950 | 49.690 | 160.988 | 2261.0 (1811.6) | 434.26 | 1811.8 (1812.2, 1811.4) | 63,207.8 (63,169.5, 63,246.1) | GREEN | 836f9f04 |
+| `tp8k8w1f` **canonical** | 23-var = 22-var + `MOE_W1_LOOP=192` | 17.980 | 50.041 | 159.9 | **2376.0 (1723.9)** | 433.4 | **1728.5 (1730.4, 1726.6)** | **60,489.5 (60,454.2, 60,524.8)** | GREEN | 5d997c40 |
+| Δ | only `MOE_W1_LOOP=192` | +0.03 | +0.35 | −1.1 | **+115.0 t/s / −87.7 ms** | −0.9 | **−83.3 ms (−4.60 %)** | **−2,718.3 ms (−4.30 %)** | both GREEN | — |
+
+Control ≡ `tp8k7hc` ±0.4 % (no b4 drift); gates GREEN both (ppl 1.2318803027669676; batch-1 identical;
+batch-8 healthy; D ≥ 4). **Legs: ΔS2 −83.3 ms ≤ −35 PASS; ΔTTFT@4096 −87.7 ms / +115 t/s ≥ +60 PASS;
+ΔP1 −2,718.3 ms.** Guards: |Δc1| 0.03 PASS; TTFT@512 −0.9 (gated off) PASS; prefill not worse PASS;
+**Δc8 +0.35 ms is marginally over the +0.3 guard but is attach-cell noise — w1 not executed at c8
+(gate; M=8/512/1024 byte-for-byte; same `.so`; only env delta is the w1 flag); attach-cell c8 history
+51.662 / 50.247 / 49.889 / 49.690 / 50.041 (HC arm alone spread +0.36); both arms within ±0.4 % of
+`tp8k7hc`; band 49.2–50.9 both in; S2 tpot flat.** A first control attach was polluted by concurrent
+lane heavy CPU compiles (c1 18.52 / t512 456.1) and discarded; clean re-run on the same boot is the
+row (`logs/tp8k8w1fo_polluted/`). `bin_stale=1 csrc_dirty_since_build=1` on both rows: tree ahead
+with unbuilt csrc (C `064d73d5fa` GDN DEC_V2, A+B `38336d9511`, QSA-HIP `3771e5c6ab`, all default-OFF;
+not in b4); **both arms same b4 binary (anchor `76172037d4`)**. **Canonical = `tp8k8w1f` (23-var:
+`tp8k7hc` env + `VLLM_GFX906_MOE_W1_LOOP=192`, b4 `.so ca83e707`, env_sha 5d997c40).** Full record:
+`notes/33` §20.2; trace `scratch/k8_w1_trace/`; fix `scratch/k8_w1_fix/`; artifacts
+`results/kernel/moe/k8-w1-fix-20261215/`. Round-9/w1 leftovers: 30-s `W1_LOOP=8` op-level run on b4 to
+separate production-TU codegen vs forward context for the loop's in-forward penalty; M=1024 point of the
+128+64 split (gate M≥2048); b5 build incl. C/A+B/QSA-HIP csrc.

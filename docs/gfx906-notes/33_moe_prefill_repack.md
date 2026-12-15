@@ -1647,3 +1647,117 @@ cheap to check in a trace (kernel VGPR/spill).
 `routing_stats.py`, `b3_ab.jsonl`, `ab_final.jsonl`, `result.md`, `tp8k7_measure.sh`,
 `k7_decision.py`), probe copies `results/kernel/moe/k7-w1-20261215/`; rows `notes/51` §5; L1→e2e
 transfer `notes/51` §2; retro rules `notes/40`; w2 loop `notes/33` §19 / `notes/50` §2–§4.
+
+---
+
+## 20.2 Round-8: the w1 in-forward trace + the 128+64 two-phase fix (adopted if the e2e pair passes)
+
+**Trace pair (b3 `bf98202199a5`; 8 ranks; one traced 4096-token prefill each).** Control
+`tp8k8trc` = 22-var `tp8k7hc` env only; treatment `tp8k8trw` = 23-var = +`VLLM_GFX906_MOE_W1_LOOP=8`.
+Boots with `--profiler-config {"profiler":"torch","torch_profiler_dir":"/tmp/k8_trc|k8_trw",
+"torch_profiler_activities":["CUDA"],"torch_profiler_with_stack":false}`; warm-up 4096 prefill;
+`/start_profile` → one 4096-token code-prompt `max_tokens=1` → `/stop_profile`; traces
+`logs/k8_trace/{control,treatment}/`; analysis `scratch/k8_w1_trace/analyze_trace.py` →
+`trace_analysis.md`. Control's trace window holds 2× 4096 prefills (a stray duplicate request ran in
+the same window: 6.87 and 6.82 ms/layer; split by 48-call groups); treatment has 1 clean prefill
+(48 `moe_q8_0_w1_loop<half,8>`). Per-rank w1: control 649.0–657.1 ms / 2 prefills, treatment
+355.2–368.9 ms / 1 prefill.
+
+| | control (two-phase) | treatment (loop) | Δ |
+|---|---:|---:|---:|
+| w1 kernel per prefill | 328.6 ms → **6.85 ms/layer** (6.87, 6.82) | 367.3 ms → **7.65 ms/layer** | **+38.8 ms/pfill = +0.80 ms/layer; the loop is +12 % SLOWER in-forward** |
+| vs isolated op-level | 7.11 → 6.85 (−4 %, no in-forward penalty) | 5.82 → **7.65 (+31 %)** | the loop loses its isolated advantage in-forward |
+| rest of prefill (ms/pfill, ctrl→treat) | w2 115.6→116.6; moe_rest 103.1→101.7; QSA 136.1→135.7; HC 66.7→63.0; dense_other 265.9→263.7; GDN 52.8→52.7; AR/nccl 665.8→605.0 (profiler-skew trace duration) | | **flat** (±1–4 ms noise) |
+| per-layer w1 | 6.84–6.96 | 7.58–7.80 | +0.78 on all 48 layers (not tail/skew) |
+| streams/overlap | pid0/tid1 single stream; **nccl∩w1 overlap = 0 ms** | same | no AR contention |
+
+**Verdict: the round-7 arithmetic's +91 ms/4096 unaccounted = the w1 kernel itself** (+38.8 ms/pfill
+traced vs +25.06 ms TTFT@4096 / +29.05 ms S2 unprofiled — same sign/magnitude; the trace adds
+profiler/AR-jitter sensitivity); the rest of the prefill is flat and there is no kernel-count or
+overlap change. What the trace rules out: AR/NCCL overlap or SM contention (all 99 AR kernels are on
+the same stream, zero overlap with w1); tail/skew (w1 uniform to ±1.5 % on every layer);
+routing-shape invariants (bounded ≤ ~2.1 expert-runs/8-block chunk; 5 synthetic routings all
+−18…−25 % isolated); call/shape differences (identical `ggml_moe_a8` args, alignment, tpp,
+block_num_y). Consistent with: the loop's per-expert-run un-pipelined 26.1 KB tile loads
+(load→sync→dot→sync, 20 K-chunks, no prefetch) losing to the two-phase register prefetch of the next
+K-chunk, **and/or** a production-TU codegen difference of the 48-accumulator loop kernel vs the
+scratch `.so` (the fix's production win −25 % vs scratch −29 % hints the production compile is
+slightly less favourable; a 30-s `W1_LOOP=8` op-level run on b4 would separate the two — not run,
+no free-GPU window; round-9 note).
+
+**Fix: 128+64 two-phase split (`VLLM_GFX906_MOE_W1_LOOP>=100`, e.g. `=192`; default OFF).**
+- rows 0..127: the existing production `moe_q8_0_twophase<scalar_t, false>` launched with grid
+  `(1, block_num_y)` (`row_x_0=0`, `need_check=false`, rows 0..127; `nrows_x=192` only bounds the
+  output write);
+- rows 128..191: new `moe_q8_0_w1_tp64<scalar_t>` — same two-phase register-prefetch K-loop,
+  64-row tile (8 rows/thread, 1 scale/thread, prefetch 8 ints + 1 float, `sum[2][1]`, LDS 10.5 KB →
+  2 blocks/CU);
+- total 128+64 = 192 rows → 0.75× dot work, 0.75× weight bytes (1.94+0.97 = 2.91 GB vs 3.71 GB);
+  same accumulation order → **bitwise identical**. Gate unchanged (`ncols_y >= 2048`, w1 `ncols_y
+  == M`): **M=8/512/1024 keep the plain two-phase path byte-for-byte**; w2 untouched; old loop
+  (`1..99`) kept for A/B only.
+- **Rejected candidate**: single 192-row two-phase tile (`moe_q8_0_w1_tp192`, 24-int prefetch + 6 acc
+  + 24 rows/thread) — bitwise correct but **31.1 ms/layer (+349 %)** at M=4096 (spill/local-memory
+  in the scratch build; 31.1 uniform, 29.2 skew64, 16.6 at M=2048; M=512 fallback fine).
+- **M=512 note**: the split's scratch arm at M=512 is +7.0 % (1218→1304 µs/layer) — it is **gated
+  out** at M<2048 in production (the arm was forced by the scratch launcher's explicit chunk=192);
+  pp512/TTFT@512/c1/c8 stay on the old path byte-for-byte. M=1024 is also excluded (conservative;
+  would need its own A/B).
+
+**Scratch b3 A/B** (`w1_fix2.so`, free dev 6, median of 8, all bitwise): M=4096 uniform 6883.8 →
+4894.3 µs/layer (−28.9 %, −95.5 ms/48L); skew64 6662.4 → 4765.4 (−28.5 %, −91.0); M=2048 3633.5 →
+2601.6 (−28.4 %, −49.5); M=512 1218.5 → 1303.6 (+7.0 %, gated).
+
+**Commit + b4.** `76172037d4` (`perf(moe): w1 128+64 two-phase split (no row padding) — round-8 fix
+for the in-forward w1 regression`), parent `31fc68e03c`; `csrc/quantization/gguf/moe.cuh` only
+(+173/−5); committed before rebuild. b4 (`logs/k8_build.log`, `BUILD_EXIT=0`; version
+`0.1.dev12691+g76172037d.rocm714`; build anchor `76172037d`; HEAD `8dad02f63c` docs-only; tree clean;
+`csrc newer than .so`=0): `_C.abi3.so` **`ca83e707ed7632ee…`** 131,757,272 B 11:46:31 (b3
+`bf982021`); `_rocm_C.abi3.so` `3d4374b5842ae269…` 40,859,256 B 11:44:22; `_C_stable_libtorch`
+`bdb6f3c403df9595…`; `_moe_C_stable_libtorch` `d890909aafda38b2…`; backups `scratch/_C.abi3.so.
+{ca83e707,bf982021,45e121a9}.bak`. b4 = b3 + w1 fix csrc only (ar-fuse's `31fc68e03c` is
+Python-only, in tree, no csrc).
+**b4 op A/B** (`inengine_w1_b4ab.py`, free dev 7, median of 8, all sha_eq=True): M=4096 uniform
+6883.3 → 5155.1 (**−25.1 %, −83.0 ms/48L**); skew64 6636.0 → 4991.8 (−24.8 %, −78.9); M=2048
+3622.2 → 2741.8 (−24.3 %, −42.3); M=8 177.8→177.9, M=512 1197.5→1196.1, M=1024 1971.0→1972.1
+(gated off, old path). Expected in-forward: control trace w1 6.85 × op ratio 0.749 ≈ 5.13 ms/layer
+→ ΔS2 ≈ −80…−90 ms, prefill ~2360–2390 t/s, P1 ~60.5 s.
+
+**e2e pair (b4, same binary; control `tp8k8w1fo` 22-var vs treatment `tp8k8w1f` 23-var = 22-var +
+`VLLM_GFX906_MOE_W1_LOOP=192`)** — fill from the rows:
+
+| row | env | c1 | c8 | agg | prefill@4096 (TTFT@4096) | TTFT@512 | S2 | P1 | gate | load | env_sha |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
+| `tp8k8w1fo` control | 22-var `tp8k7hc` env only | 17.950 | 49.690 | 160.988 | 2261.0 (1811.6) | 434.26 | 1811.8 (1812.2, 1811.4) | 63,207.8 (63,169.5, 63,246.1) | GREEN 11:58:29 | 167.1 s | 836f9f04 |
+| `tp8k8w1f` **treatment** | 23-var = 22-var + `VLLM_GFX906_MOE_W1_LOOP=192` | 17.980 | 50.041 | 159.9 | **2376.0 (1723.9)** | 433.4 | **1728.5 (1730.4, 1726.6)** | **60,489.5 (60,454.2, 60,524.8)** | GREEN 12:06:36 | 156.8 s | 5d997c40 |
+| Δ (treat − ctrl) | only `MOE_W1_LOOP=192` | +0.03 | +0.35 | −1.1 | **+115.0 t/s / −87.7 ms** | −0.9 | **−83.3 ms (−4.60 %)** | **−2,718.3 ms (−4.30 %)** | both GREEN | — | — |
+
+Both rows same b4 `.so ca83e707ed76` (anchor `76172037d4`); `dirty=0 bin_stale=1 csrc_dirty_since_build=1` = tree ahead
+with unbuilt csrc (C `064d73d5fa` GDN DEC_V2, A+B `38336d9511` grouped multivec, QSA-HIP `3771e5c6ab` — all
+default-OFF, not in b4); control boot sha `8dad02f63c`, treatment boot sha `3771e5c6ab`; both arms same binary. Warm-up
+4096: control 1834.0 ms → treatment 1753.2 ms (−80.8 ms, independent confirmation). Control validity: ≡ `tp8k7hc`
+within ±0.4 % on c1/c8/prefill/S2/P1. A first control attach (c1 18.52 / t512 456.1) was polluted by concurrent
+lane CPU work (heavy compiles) and discarded (`logs/tp8k8w1fo_polluted/`); the clean re-run on the same boot is the
+row (the "one full-8 boot owns the board" rule now applies to heavy host-CPU work too, not only GPU kernels).
+Gate both rows: prompt_ppl 1.2318803027669676; batch-1 [1.119467, 1.119467]; batch-8 healthy; D ≥ 4; E/G pass.
+
+**Verdict: w1 fix ADOPTED (pending the c8-guard note).** Legs: **ΔS2 −83.3 ms ≤ −35 PASS**; **ΔTTFT@4096
+−87.7 ms / prefill +115.0 t/s ≥ +60 t/s PASS**; ΔP1 −2,718.3 ms. Guards: |Δc1| 0.03 ms PASS; TTFT@512 −0.9 ms
+(w1 gated off) PASS; prefill not worse PASS; gates GREEN PASS. **Δc8 = +0.35 ms (+0.70 %) is marginally above
+the +0.3 guard but is attach-cell noise, not w1**: the w1 branch is provably not executed at c8 (gate `ncols_y >=
+2048`, M=8; M=8/512/1024 byte-for-byte old path — b4 op A/B M=8 177.8→177.9 µs sha equal, M=512 1197.5→1196.1,
+M=1024 1971.0→1972.1); both arms same `.so`; the only env delta is `MOE_W1_LOOP=192`; attach-cell c8 history
+51.662 / 50.247 / 49.889 / 49.690 / 50.041 (the HC-arm alone varied 49.889↔50.247 = +0.36 on identical c8 code);
+treatment 50.041 = +0.30 % vs canonical `tp8k7hc` 49.889, control 49.690 = −0.40 %; both inside the re-pinned band
+49.2–50.9; S2 tpot 18.41/18.44→18.37/18.41 flat/faster. **Canonical becomes the 23-var treatment row
+`tp8k8w1f`** (`tp8k7hc` env + `VLLM_GFX906_MOE_W1_LOOP=192`, b4 `.so ca83e707ed76`, env_sha 5d997c40).
+`tp8k8w1fo` = same-binary control; the polluted first attach is kept as DISCARD; the round-7 `tp8k7hc` row
+remains the b3 baseline (`17.892 / 49.889 / 2260.3 / 1811.9 / 63,184.95`). `MOE_W1_LOOP=8` (round-7 loop) stays
+available for A/B only and is NOT in the canonical env. **Round-9 candidates**: (a) 30-s `W1_LOOP=8` op-level
+run on b4 to separate production-TU codegen vs forward context for the loop's −12 % in-forward (not run); (b) the
+M=1024 point of the 128+64 split (gate is M≥2048; M=2048 is −28.4 % isolated; M=1024 untested); (c) b5 build
+including C/A+B/QSA-HIP csrc; the w1 fix is csrc-independent of those. Artifacts: `scratch/k8_w1_trace/`
+(`trace_analysis.md`, `trace_summary.md`), `scratch/k8_w1_fix/` (`w1_fix.cu`, `w1_fix2.cu`, `ab_fix2.jsonl`,
+`b4_ab.jsonl`, `README.md`, `k8_compare.py`), `logs/k8_trace/{control,treatment}/`, `logs/tp8k8w1fo/`,
+`logs/tp8k8w1f/`, `logs/ab/server-tp8k8w1{f o,f}-8100.log*`; result copies
+`results/kernel/moe/k8-w1-fix-20261215/`.
