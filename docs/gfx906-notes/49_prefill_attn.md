@@ -736,3 +736,69 @@ both; projection T3 −56.6 + T2 −22.2 = −78.8 ms → S2 ≈ 1817 ms). Artif
 `scratch/k6_qsa/{result.md, integration.md, summary.csv, l1_round1..9.csv,
 probe_round1..9.log, probe.py, compile_rw.py, qsa_ft_prefill_kernel.py,
 qsa_ft_shared2.py, ...}`; round-6 verdict recorded in notes/99 §19.2.
+
+### 8.2 Round-6 e2e — treatment boots `tp8k6` / `tp8k6f` (T2 + T3), c8 attribution and the JIT caveat
+
+Round 6 ended with two boot rounds: **A** on `.so a721d9e7` (T3's w2 loop ungated,
+T2 on `f5582a8af1`), then T3's `428a312ace` ("gate w2 expert-loop to prefill
+M>=128 — restore c8 decode") + rebuild to `.so 45e121a9` (08:47), and **B** on
+that binary (control + treatment re-boot). T2's commit `f5582a8af1` is unchanged
+in both; the QSA flag is prefill-only in both.
+
+**Round A** (control `tp8k6off`: tree `807ee3a83a` = pre-T2 `qsa.py`, 19-var
+`tp8gdn` env; treatment `tp8k6`: tree `f5582a8af1`, 21-var = 19-var +
+`VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; same `.so
+a721d9e7`; pre-registered rule: treatment S2 ≤ control S2 − 55 ms → adopt both):
+* Gate on `tp8k6` (08:35:00): **GREEN**; **prompt_ppl 1.2318803027669676 =
+  control to the last digit**; batch1 [1.1195, 1.1195] identical; first-div
+  [4×8, 22, 22, 27, 27, 29, 29, 40, 40] healthy; coherence 8/8; batch8 ppl
+  [1.179, 1.103, 1.113, 1.088, 1.224, 1.153, 1.14, 1.273] healthy (median 1.1465
+  vs 1.1646 control). QSA's 3.05e-5 kernel delta is invisible at PPL level.
+* S2: control [1894.8, 1895.6] = 1895.2 → treatment [1810.2, 1812.5] =
+  **1811.35 ms** → **ΔS2 = −83.85 ms (−4.43 %)**; P1: 66,005.15 → 63,187.9 ms
+  (−4.27 %). ≤ −55 → adopt both. Additive expectation T3 −56.6 + T2 −22.2 =
+  −78.8 → measured 5 ms better; T2's −22.2 ms L1 fully transferred.
+* Warm re-attach `tp8k6` (08:39:51): prefill_4096 **2267.8 t/s / TTFT@4096
+  1806.1 ms** (control 2162.1 / 1894.4); c1 17.967 vs 17.991 (noise);
+  **c8 53.643 vs 51.559 (+2.08 ms, persisted on re-attach)** — **not QSA**
+  (fulltail requires rows > 512; c8 rows = 8 → old path; batch1 identical):
+  T3's ungated w2 loop at c8.
+
+**Round B** (`428a312ace` w2 gated to prefill M ≥ 128, rebuilt `.so 45e121a9`,
+tree clean; control `tp8k6fo` = 19-var, treatment `tp8k6f` = 21-var; both on
+`428a312ace`):
+* Control `tp8k6fo`: c1 17.971, c8 **51.580** (restored to the pre-w2 51.56),
+  prefill_4096 2158.765 (warm), TTFT@4096 1897.382, TTFT@512 438.809,
+  S2 [1897.1, 1892.9] = 1895.0, P1 66,035.5. Gate GREEN; prompt_ppl 1.2318803.
+* Treatment `tp8k6f`: gate (09:03:50) **GREEN**; prompt_ppl
+  **1.2318803027669676 identical to control**; batch1 [1.1195, 1.1195]
+  identical; batch8 ppl [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181]
+  healthy; first-div [4×10, 22×4, 29, 29] healthy; coherence 8/8.
+  Warm attach (09:04:49): **c1 17.942, c8 51.670, prefill_4096 2260.634 t/s,
+  TTFT@4096 1811.881 ms, TTFT@512 433.31 ms**; S2 [1813.4, 1813.1] =
+  **1813.25 ms**; P1 **63,230.2 ms**.
+* **Treatment − control (same binary `45e121a9`, same tree `428a312ace`)**: c1
+  **−0.03 ms**; c8 **+0.09 ms** (noise; restored → c8 regression gone); prefill_4096
+  **+101.9 t/s (+4.72 %)**, TTFT@4096 **−85.5 ms (−4.51 %)**, TTFT@512
+  **−5.5 ms (−1.25 %)**; **ΔS2 = −81.75 ms (−4.31 %)**; P1 −2805 ms (−4.25 %).
+  vs `tp8gdn`: c1 −0.09 %, c8 +0.27 % (inside the 50.8–53.0 band), prefill
+  +4.67 %, S2 −4.34 %, P1 −4.21 % → **ACCEPTANCE PASS** (S2 1813.3 ≤ 1880 and
+  prefill 2260.6 ≥ 2200).
+* **T2 e2e share**: with T3 nominal −56.6 ms, combined −81.8…−83.9 ms → T2's
+  implied e2e share ≈ **−25…−27 ms** (L1 −22.2 ms; ≥100 % transfer incl.
+  3–5 ms interaction/warm effect). QSA numerics: prompt PPL bit-identical to
+  control in both rounds; c1/c8/TTFT@512 changes attributable to T3's w2 gate,
+  not QSA (QSA inert at rows ≤ 512).
+* **JIT-pollution caveat (first attach of a fresh process)**: the first
+  >512-row prefill in a process pays a one-time Triton compile of
+  `_qsa_ft_prefill_kernel` (~757 ms). The gate's teacher-forced prompts are
+  512/384 tokens → rows ≤ 512 → narrow path, so the gate does **not** warm the
+  fulltail kernel; the first attach's 4096-token prefill cell (`tp8k6` 00:36:01:
+  prefill_4096 **1544.7 t/s / TTFT@4096 2651.66 ms** = 1894.4 + 757) is
+  JIT-polluted and is **not** a regression. Clean prefill numbers: warm re-attach
+  00:39:51 (2267.8 t/s / 1806.1 ms), and the harness now runs a `warmup_4096`
+  (4096-token prefill, max_tokens=1) before the attach probe so the
+  `prefill_4096` cell is steady: new-binary `tp8k6f` attach 2260.6 t/s /
+  1811.9 ms, S2 1813.25 ms, P1 63,230.2 ms. Future rounds: keep that warm-up (or
+  use S2/warm attach as the prefill cell) and tag first attach rows with a
+  `jit` note.
