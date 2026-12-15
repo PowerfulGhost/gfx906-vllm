@@ -848,3 +848,99 @@ prefill_4096 2118.711 (+1.34 % over `tp8repack`), S2 1927.4 ms (−30.5 ms / +1.
 two-phase loader added +0.91 % prefill on top (its attribution is in notes/33 §16). **The HC
 delta vs `tp8repack` is unchanged** — −24.9 ms L1 over 95 calls, −30.5 ms S2, −1.02 s P1,
 bit-exact — and the canonical binary for the final report is now `66b8fb13`.
+
+---
+
+## 13. Round 7 — the c8 4-row chunk-rejoin: chunks write in place (`VLLM_QWEN4EXP_HC_MIX_OUT`), −1.42 ms at c8
+
+*The last glue item in the decode HC path: at a padded width of 8 the rows 5..8 never fit the
+4-row fused template, so `_native_hc_mix` splits them into two 4-row calls and joins the three
+per-chunk outputs with `torch.cat` (T4's c8 trace: 281.8 chunk cats ~4.5 us = 1.27 ms raw).*
+
+### 13.1 L1 cost breakdown (dev 2, engine-free; `scratch/k7_hc/{l1.py,l1.json}`)
+
+The probe replicates the `_native_hc_mix` glue exactly (slice -> 2x `qwen4exp_hc_mix` -> 3 cats),
+CUDA-graph replay, 96 mixes:
+
+| arm (M=8 unless noted) | us/mix | x96 ms | vs current |
+|---|---:|---:|---:|
+| fp16 2x4 chunks + 3 cats (**current c5–c8**) | 133.1 | 12.78 | — |
+| 3 cats alone | 13.0 | **1.25** | cat cost (T4 trace 1.27 ✓) |
+| fp16 single 8-row (no cat) | 163.8 | 15.73 | **+2.95** — `down_vec<8>` spill (99.4 us vs 2x27.4) |
+| q8 2x4 + cats | 128.1 | 12.29 | −0.49 |
+| **q8 single 8-row** (`HC_Q8`+`HC_MIX_ROWS8`) | **103.3** | **9.91** | **−2.86** |
+| M1 fp16 single -> M1 q8 single | 33.0 -> 34.8 | | +0.17 ms c1 |
+
+The c8 trace's cat count matches the site count: the decode step calls `_native_hc_mix` 97 times
+(96 `combine_and_mix` = 48 layers x attn+mlp HC, plus 1 first-layer `mix` with block=None); all
+have rows=8 > chunk=4, so each runs 2 calls + 3 cats -> 96-97 x 13.0 us = 1.25 ms. `_native_hc_mix`
+never sees rows > 8 (`_use_native_decode_mix` caps at `_native_hc_mix_max_rows()` = 8), so prefill
+(512/4096 rows) never reaches this chunking and takes the combine_norm + GEMM path; rows <= 4
+(c1..c4) already take the single-call path (no cats) and are untouched.
+
+**Candidates:** (P4) q8 single 8-row is the biggest c8 win (-2.86 ms) but needs the packed Q8
+weights: +0.69 GiB/rank dual storage -> KV 536,707 -> ~485k tokens (-9.7 %) and non-bitwise
+(block_input rel 4.3e-4; injection logits rel 0.56 % at M8, 0.98 % at M1) — recorded as a
+rejected / round-8 option on the same memory-vs-gain trade that rejected the cached prefill
+transpose in §11.2. (P3) fixing the fp16 `down_vec<8>` spill would give ~-2 ms for csrc + a
+reduction-order change; not attempted. (P2) `empty`+`copy_` instead of cat is 2 kernels per cat
+(6 launches vs 3) -> worse. (P5) no-cat without an out-param is impossible: the op allocates its
+own outputs. **(P1, shipped)** out-param csrc: chunks write in place; no cat; kernels/math
+unchanged -> bitwise; zero memory; prefill untouched.
+
+### 13.2 Implementation (`5e73433462`, parent `4f16dd6f03`)
+
+- `csrc/rocm/skinny_gemms_llmm1.cu`: `qwen4exp_hc_down_vec_kernel` takes `half* inj_out`; when it
+  is non-null the rows 320..323 logits are written to `inj_out[token*4 + (row-320)]` (contiguous
+  `[tokens,4]`) instead of `out[token*rows + row]`; `qwen4exp_hc_mix` accepts optional
+  `out_materialized/out_block/out_injection` (`nullptr`/None = today's allocate path), validates
+  shape/dtype/contiguity of any provided out tensor, uses them when given and returns them.
+- `csrc/rocm/ops.h` + `csrc/rocm/torch_bindings.cpp`: the three optional `Tensor?` operands
+  (schema defaults `=None`).
+- `hyperconnection.py`: `_hc_mix_out_enabled()` (`VLLM_QWEN4EXP_HC_MIX_OUT=1`, default 0); chunked
+  `_native_hc_mix` preallocates `out_hidden/out_block/out_injection` and calls
+  `op(..., out_hidden[rows], out_block[rows], out_injection[rows])`; for block=None the
+  materialized output is the input itself (same values the old cat copied). q8 and
+  `HC_MIX_ROWS8` paths untouched; rows <= 4 early-return before the branch.
+- `envs.py`: registers `VLLM_QWEN4EXP_HC_MIX_OUT` default False.
+- TU-check: `_rocm_C` `torch_bindings.cpp.o` + `_rocm_C_skinny` `skinny_gemms_llmm1.hip.o` compiled
+  in the real build tree before the commit (47 s, rc 0). `moe.cuh` untouched.
+
+### 13.3 E2E: control `tp8k7fo` vs treatment `tp8k7f` (same binary `bf98202199a5`, tree `5e73433462`)
+
+Control = 21-var FINAL_ENV; treatment = 21-var + `VLLM_GFX906_MOE_W1_LOOP=8` + `VLLM_QWEN4EXP_HC_MIX_OUT=1`.
+Both rows: gate GREEN, `bin_stale=0`, `dirty=0`, KV 536,707 vs 537,151 (+444 tokens = boot spread,
+zero memory).
+
+| metric | control | treatment | delta |
+|---|---:|---:|---:|
+| **step_c8** | 51.662 ms | **50.247 ms** | **−1.415 ms** (agg 154.853 -> 159.213, +2.82 %) |
+| step_c1 | 17.908 ms | 17.927 ms | +0.019 ms (guard +/-0.5 ok) |
+| prefill_4096 | 2257.435 t/s | 2226.686 t/s | +30.7 ms worse — w1 leg |
+| S2 ttft | 1812.0 ms | 1841.0 ms | +29.0 ms worse — w1 leg |
+| P1 ttft | 63 149.25 ms | 63 985.8 ms | +836.6 ms (+1.3 %) worse — w1 leg |
+| TTFT@512 | 432.845 ms | 435.180 ms | +2.3 ms (noise) |
+
+**HC leg (c8): −1.415 ms, PASS** against the pre-registered Δc8 ≤ −0.8 ms (L1 predicted −1.25 ms;
+the trace's 282 cats cost 1.27 ms and there is one saved block=None hidden-slice cat as well).
+Attribution by construction: `moe.cuh:820` gates the w1 loop on `ncols_x >= 256 && ncols_y >= 2048`
+= M ≥ 2048, so the M=8 decode tier runs the two-phase kernel byte-for-byte and the c8 delta cannot
+contain w1; `_native_hc_mix` never sees rows > 8, so `HC_MIX_OUT` cannot reach prefill.
+`c1` and `batch1` are bitwise identical between rows (`prompt_ppl 1.2318803027669676` and
+`batch1 [1.119467, 1.119467]` identical to the last digit; batch-8 PPL is run-to-run
+nondeterministic even across same-binary boots, so it is not a bitwise probe). Gate GREEN both.
+
+**The prefill/S2/P1 deltas are the w1 flag and they are a same-binary regression** (+29 ms S2,
++837 ms P1 against `tp8k7fo`; port-moe's isolated L1 predicted −63…−80 ms). The measurement
+script's "ACCEPTANCE: PASS" compared against the stale `tp8k6fo` baseline (S2 1895.6, P1 66 009.6),
+not against the same-binary control `tp8k7fo` (1812.0, 63 149.25). **Decision: the HC leg is
+adopted on its own; `MOE_W1_LOOP` is withheld** (absent from the canonical env) pending port-moe's
+diagnosis of the in-engine reversal. The canonical candidate row is **`tp8k7hc` = 22 vars**
+(21-var FINAL_ENV + `VLLM_QWEN4EXP_HC_MIX_OUT=1`), expected c8 50.247 / c1 17.927 with
+prefill / S2 / P1 at the `tp8k7fo` control values (2257.4 / 1812.0 / 63 149.25); the `tp8k7f` row
+above already measures the HC leg cleanly because the w1 flag is inert at M=8 and HC is inert at
+prefill. The round-7 `tp8k7ar` arm then adds the custom push-AR flags on top of `tp8k7hc`.
+
+*Note for the round-7 report: the HC leg is a glue-only win — the c8 HC cost drops by ~1.4 ms
+without touching any kernel, memory, KV or prefill; the geometry-bound up-gate (§10.5) and the
+packed-Q8 memory trade (P4) remain the open HC items.*
