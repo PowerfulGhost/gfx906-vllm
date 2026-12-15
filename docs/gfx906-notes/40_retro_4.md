@@ -84,8 +84,10 @@ row + docs in flight). Inputs: `notes/50_kernel_round6.md` (the round-6 record),
 4. **c8 cell routing sensitivity**: the c8 step depends on the routed experts (data-dependent); a
    numerics change that flips decode tokens shifts the c8 cell by ±1–2 ms even with identical
    kernels. Attribution: compare same-binary arms, check op-level bitwise, and don't read a c8 cell
-   delta as a kernel effect without it. (b1: c8 +2.08 was real kernel; batch8-PPL set shift was
-   QSA's 3e-5 numerics on near-tie tokens — prompt_ppl identical to the last digit.)
+   delta as a kernel effect without it. (b1: c8 +2.08 was real kernel; **round-7 correction:** the
+   batch-8 PPL set is stochastic at near-tie tokens even for the same 21-var env (`tp8k6f` vs
+   `tp8k7fo`) → the round-6 "set shift = QSA's 3e-5" attribution is **withdrawn**; deterministic
+   anchors = prompt_ppl 1.2318803027669676 + batch1 [1.119467, 1.119467] — `notes/38` §13.11.)
 5. **The w2 loop probe-baseline trap did not bite this time** (the probe's two-phase replica was
    *faster* than the engine, so the ratio-anchored projection over-promised: −38.4 % probe vs −30.2 %
    in-engine; in-engine op A/B before the rebuild is what made the accounting honest).
