@@ -279,6 +279,8 @@ immediately after boot provenance and **tears down + exits 2 on RED**. Report te
 
 **Round-6 boots (4 gate dirs, all GREEN, gate-first each):** `k6off` 08:24:08 (`--tag k6off`; `gate-20261215T002409Z-tp8k6off`), `k6` 08:35:00 (`gate-20261215T003501Z-tp8k6`), `k6fo` 08:53:27 (`gate-20261215T005328Z-tp8k6fo`), **`k6f` 09:03:50** (`gate-20261215T010350Z-tp8k6f`) — prompt 1.2318803027669676 identical on control and treatment, batch1 [1.1195, 1.1195] identical, batch8 PPL sets healthy (k6f: [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181]), first-div healthy (k6f [4×10, 22×4, 29, 29]), coherence 8/8; scoreboard rows `gate=GREEN`; `tp8k6f` row 25/37. (The `tp8k6` first-attempt pair was also gate-GREEN; its prefill cell was JIT-polluted, not a numeric issue — see the round-6 addendum.)
 
+**Round-7 boots (gate-first each, warm-up 4096 prefill before gate/attach on b3 `.so bf98202199a5`):** `tp8k7fo` control GREEN 10:23:31 (D 21–29), `tp8k7f` w1+HC GREEN 10:32:35 (D 21–29), **`tp8k7hc` GREEN 10:48:49** (D 4–49, 4s also present in `tp8k6f`; batch8 16 vals 1.086–1.230; prompt_ppl 1.2318803027669676; batch1 [1.1195, 1.1195]) — scoreboard rows `gate=GREEN`; `tp8k7ar` (24-var AR) **boot failed at capture (hang) → no gate, no row** (load witness clean 165.2 s). `tp8k7hc` row 28/37.
+
 ## A. The pre-fix historical matrix — arm B (cudagraph) at `85873c9833`
 
 **Quote this section.** The only difference from the eager baseline in §0–§3 is the decode
@@ -1163,30 +1165,29 @@ that win afterwards). Open: whether `7` joins the grid (`[1..8]`) — sched chec
 
 Measured 2026-12-15 03:26:28 CST → 04:12:17 (last attach; board-free after teardown 04:12:45; planned slot end 2026-12-15 04:15:28 CST) on one boot (label `tp8final`, port 8100), all 8 GPUs exclusive. Sources: `logs/tp8final/metrics.json`, `tables.txt`, `logs/ab/server-tp8final-8100.log*`, `results/2026-12-1(4, 5)/l3/*-tp8final-*`, `results/mixed/tp8final-churn/*/results.json`, `results/scoreboard.csv`.
 
-> **Round-6 update (2026-12-15 09:2x; lead ruling after round-6 close): the canonical config now
-> adds `VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1` (**21 vars total**) and
-> runs a **new binary epoch `b2`** — `.so 45e121a97a8c4779…` (131,500,568 B, 08:47:51; `_rocm_C
-> db821bb4…`, `_C_stable 8ac5b949…`, `_moe_C cc3d65da…`), tree `428a312ace` (M-gate ← `f5582a8af1`
-> QSA ← `807ee3a83a` w2 ← `30f0771429`), env_sha **`56563a5d`**, boot HEAD `428a312ace`, KV 536,707
-> (2.05×); rebuilt once (T3 csrc) and **no rebuild drift** (same-binary control `tp8k6fo` ≡ `tp8gdn`
-> within ±0.1 %); the canonical scoreboard row is **`tp8k6f`** (round-6 addendum at the end of §Q).
-> Prior rows are kept: `tp8gdn` (19-var env, `.so 66b8fb13`: c1 17.957 / c8 51.532 / prefill
-> 2160.066), `tp8moe` (17-var: 17.915 / 51.633 / 2137.908), `tp8hc` (16-var: 17.890 / 52.476 /
-> 2118.711), `tp8repack` (15-var + REPACK: 17.956 / 52.382 / 2090.69), `tp8final` (pre-repack:
-> 17.867 / 52.195 / 2004.677), `iso-revert` (two-flag control: 21.484 / 56.642 / 1668.265); plus
-> round-6 same-binary control `tp8k6fo` (19-var, same `.so b2`: 17.971 / 51.580 / 2158.765) and the
-> diagnostic first-attempt pair (`tp8k6off` 19-var / `tp8k6` 21-var un-gated, `.so a721d9e7`) in the
-> addendum. The `tp8final` rows and tables in this section remain the pre-repack / pre-round-4
-> reference; **`tp8k6f` is canonical**.
+> **Round-7 update (2026-12-15 11:2x; lead ruling after round-7 close): the canonical config now
+> adds `VLLM_QWEN4EXP_HC_MIX_OUT=1` (**22 vars total**; HC only — w1 withheld, AR not measured) and
+> runs binary epoch **`b3`** — `.so bf98202199a5c66e…` (131,716,624 B, 10:08:37; `_rocm_C aff1dccc…`
+> 40,855,160 B, 10:06:27; `_C_stable 91d6dec6…`; `_moe_C dcf94f2b…`; `0.1.dev12670+g5e7343346.rocm714`),
+> tree `5e73433462` (HC out-param) / docs-only `b34dc56dd8` at the canonical boot, env_sha
+> **`836f9f04`**, boot HEAD `b34dc56dd8`, KV **537,151** (2.05×); no rebuild drift (same-binary
+> control `tp8k7fo` ≡ `tp8k6f` ±0.5 %); the canonical scoreboard row is **`tp8k7hc`** (round-7
+> addendum at the end of §Q). Prior rows are kept: `tp8k6f` (21-var, `.so b2 45e121a9`: 17.942 /
+> 51.670 / 2260.634), `tp8gdn` (19-var, `.so 66b8fb13`: 17.957 / 51.532 / 2160.066), `tp8moe`,
+> `tp8hc`, `tp8repack`, `tp8final`, `iso-revert`; round-7 rows `tp8k7fo` (same-binary control, 21-var
+> on `b3`: 17.908 / 51.662 / 2257.435), `tp8k7f` (diagnostic 23-var w1+HC: 17.927 / 50.247 / 2226.686;
+> w1 withheld) and aborted `tp8k7ar` (24-var AR; boot failed at capture, no row) in the addendum.
+> The `tp8final` rows and tables in this section remain the pre-repack reference; **`tp8k7hc` is
+> canonical**.
 
 ### Q. Canonical config (verbatim)
 
 ```bash
-export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8;VLLM_GFX906_Q8_REPACK_MMQ=1;VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1;VLLM_GFX906_MOE_TWO_PHASE=1;VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32;VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4;VLLM_GFX906_MOE_W2_LOOP=16;VLLM_GFX906_QSA_PREFILL_FULLTAIL=1'
+export FINAL_ENV='VLLM_DISABLE_PYNCCL=1;VLLM_GFX906_MOE_PAD_INTER=1;VLLM_GFX906_QSA_KV_REPLICATE=1;VLLM_GFX906_QSA_FUSED_PREPARE=0;VLLM_GFX906_UNMAP_CHECKPOINT=1;HSA_TOOLS_LIB=0;VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=5400;VLLM_GFX906_Q8_MULTIVEC=1;VLLM_QWEN4EXP_GDN_GROUPED_MMVQ=1;VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1;VLLM_QWEN4EXP_HC_PREFILL_LAYOUT=1;VLLM_GFX906_QSA_PREFILL_NARROW=1;VLLM_GFX906_FLA_CHUNK_H_TILE=16x4;VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M=8;VLLM_GFX906_Q8_REPACK_MMQ=1;VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1;VLLM_GFX906_MOE_TWO_PHASE=1;VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32;VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4;VLLM_GFX906_MOE_W2_LOOP=16;VLLM_GFX906_QSA_PREFILL_FULLTAIL=1;VLLM_QWEN4EXP_HC_MIX_OUT=1'
 export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY -cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]'
 ```
 
-**`tp8k6f` = this ENV/FLAGS + `.so 45e121a97a8c4779…` (round-6 canonical, epoch `b2`).** `tp8k6fo` = the same 21-var env minus `VLLM_GFX906_MOE_W2_LOOP`/`VLLM_GFX906_QSA_PREFILL_FULLTAIL` (19 vars) on the same `.so`; `tp8gdn` = 19-var env on `.so 66b8fb13…`; `tp8moe` = 17-var; `tp8hc` = 16-var on `.so ff25938d…`; `tp8repack` = 15-var on `.so ff25938d…`; `tp8final` = 14-var without REPACK on `.so ff25938d…`; `iso-revert` = two-flag control.
+**`tp8k7hc` = this ENV/FLAGS + `.so bf98202199a5c66e…` (round-7 canonical, epoch `b3`).** `tp8k7fo` = the same 22-var env minus `VLLM_QWEN4EXP_HC_MIX_OUT` (21-var `tp8k6f` env) on the same `.so`; `tp8k7f` = 23-var diagnostic (21 + `VLLM_GFX906_MOE_W1_LOOP=8` + `VLLM_QWEN4EXP_HC_MIX_OUT=1`); `tp8k6f` = 21-var env on `.so b2 45e121a9…`; `tp8k6fo` = 19-var on `b2`; `tp8gdn` = 19-var on `.so 66b8fb13…`; `tp8moe`/`tp8hc`/`tp8repack`/`tp8final` as before; `iso-revert` = two-flag control.
 
 | field | value |
 |---|---|
@@ -1214,6 +1215,9 @@ export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FU
 | **17.957** | **51.532** | **155.243** | **2160.066** | 438.257 | 539812 | `[1,2,3,4,5,6,7,8]` | `07f9ce3d1c30cdf43f86e87c2870bf6747031a24` | `17f12669` | `66b8fb133cef` | 0 |
 | **17.971** | **51.580** | **155.099** | **2158.765** | 438.809 | 536707 | `[1,2,3,4,5,6,7,8]` | `428a312ace5efa793b4615a43dd6efda7e90a24d` | `17f12669` | `45e121a97a8c` | 0 |
 | **17.942** | **51.670** | **154.829** | **2260.634** | 433.310 | 536707 | `[1,2,3,4,5,6,7,8]` | `428a312ace5efa793b4615a43dd6efda7e90a24d` | `56563a5d` | `45e121a97a8c` | 0 |
+| **17.908** | **51.662** | **154.853** | **2257.435** | 432.845 | 536707 | `[1,2,3,4,5,6,7,8]` | `5e73433462c75ccc9d30d75b9dc38e30a09a1321` | `56563a5d` | `bf98202199a5` | 0 |
+| **17.927** | **50.247** | **159.213** | **2226.686** | 435.180 | 537151 | `[1,2,3,4,5,6,7,8]` | `5e73433462c75ccc9d30d75b9dc38e30a09a1321` | `e414c066` | `bf98202199a5` | 0 |
+| **17.892** | **49.889** | **160.356** | **2260.342** | 432.708 | 537151 | `[1,2,3,4,5,6,7,8]` | `b34dc56dd8098e0d1ca0f756f00fe592c0e0d7f1` | `836f9f04` | `bf98202199a5` | 0 |
 
 Row `utc=2026-12-14T20:12:17+00:00`, mode `attach`, `ok=1`, `boot_s=`, `bin_stale=0`, `csrc_dirty_since_build=0`, `note=final TP8 matrix venue config (two-flag base + adopted wins; split [1..8] grid; 95bee55420 M=1-only grouped GDN)`.
 Row `tp8repack` (round-3 canonical): `utc=2026-12-15T05:09:45+08:00`, mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=14.03`, `note=round-3 repack boot: FINAL_ENV + VLLM_GFX906_Q8_REPACK_MMQ=1; .so ff25938d2c7d; gate first`, trace `results/quick_probe/20261214T210945518758-attach-84dc14db8076.json`.
@@ -1222,6 +1226,9 @@ Row `tp8moe` (round-4 canonical): `utc=2026-12-15T06:23:45+08:00`, mode `attach`
 Row `tp8gdn` (round-5 canonical): `utc=2026-12-15T07:22:52+08:00` (23:22:52Z), mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=13.8`, `note=round-5 GDN overrides: 19-var env (FLA_RECOMPUTE_TILE=32x32 + FLA_CHUNK_O_TILE=64x64x4); tree 07f9ce3d1c; .so 66b8fb133cef; gate: dedicated run 07:21:07 GREEN (D [4,4,4,4,4,4,24,24,27,27,27,27,27,27,61,61]); attach auto-gate attempt-1 D-only upper-bound flake (one sample 66 vs 64, min 4, no 1-3; A/B/C/E/G green) waived by lead; retry --no-strict gate GREEN 07:21:53`, trace `results/quick_probe/20261214T232252154570-attach-07f9ce3d1c30.json`.
 Row `tp8k6fo` (round-6 same-binary control): `utc=2026-12-15T08:54:26+08:00` (00:54:26Z), mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=13.79`, `note=round-6 control boot on .so b2: 19-var env; gate first`, trace `results/quick_probe/20261215T005426877311-attach-428a312ace5e.json`.
 Row `tp8k6f` (round-6 canonical): `utc=2026-12-15T09:04:49+08:00` (01:04:49Z), mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=13.64`, `note=round-6 T3+T2 boot: 21-var env; .so b2 45e121a9; tree 428a312ace; gate first`, trace `results/quick_probe/20261215T010449454797-attach-428a312ace5e.json`.
+Row `tp8k7fo` (round-7 same-binary control): `utc=2026-12-15T02:24:30+00:00`, mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=13.64`, `note=round-7 CONTROL tp8k7fo (b3): 21-var tp8k6f env ONLY (no W1/HC/AR flags); .so bf98202199a5; tree 5e73433462; warm-up 4096 before attach; gate GREEN 10:23:31; c1 17.908/c8 51.662/prefill 2257.4/S2 1811.95/P1 63,149.25; control valid (equiv tp8k6f within +-0.5%); bin_stale=0`, trace `results/quick_probe/20261215T022430357866-attach-5e73433462c7.json`.
+Row `tp8k7f` (round-7 w1+HC diagnostic): `utc=2026-12-15T02:33:33+00:00`, mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=13.49`, `note=round-7 DIAGNOSTIC tp8k7f (b3, w1+HC): 23-var = 21-var + MOE_W1_LOOP=8 + HC_MIX_OUT=1; w1 leg FAILED in e2e (prefill -1.36% / S2 +29.05 ms / P1 +836.6 ms) though the isolated w1 op is -18..-25% (op win does not transfer; w1 WITHELD); HC leg PASSED (c8 50.247, -1.415 ms); NOT canonical; .so bf982021; tree 5e73433462; gate GREEN`, trace `results/quick_probe/20261215T023333884385-attach-5e73433462c7.json`.
+Row `tp8k7hc` (round-7 canonical): `utc=2026-12-15T02:49:47+00:00`, mode `attach`, `ok=1`, `gate=GREEN`, `bin_stale=0`, `csrc_dirty_since_build=0`, `dirty=0`, `probe_s=13.41`, `note=round-7 HC-ONLY tp8k7hc (b3): 22-var = 21-var + HC_MIX_OUT=1 (no w1, no AR); .so bf982021; tree b34dc56dd8 (docs-only on 5e73433462); gate GREEN 10:48:49; c1 17.892/c8 49.889 (-1.773 ms vs control)/prefill 2260.3/S2 1811.9/P1 63,184.95; HC leg PASS -> ADOPT; bin_stale=0`, trace `results/quick_probe/20261215T024947351658-attach-b34dc56dd809.json`.
 
 **Delta vs the fixed-binary control row** (label `iso-revert`, utc 2026-12-14T19:16:12+00:00, same `.so` `ff25938d2c7d`, env = two-flag base, flags `[1..8]`): c1 **17.867 vs 21.484 (−16.8 %)**, c8 **52.195 vs 56.642 (−7.9 %)**, agg **153.27 vs 141.24 (+8.5 %)**, prefill **2004.7 vs 1668.3 (+20.2 %)**, TTFT **462.0 vs 491.3 (−6.0 %)**.
 
@@ -1442,6 +1449,41 @@ Artifacts: `logs/tp8gdn/{gate.out,numerics-gdn.json,numerics-gdn.out,quick_probe
 **`--check` re-pin:** the pin moves to **`tp8k6f`** (c1 17.942 ±2.5 %, c8 band **50.8–53.0** ms (agg 150.9–157.5), prefill_4096 **2260.634 ±2.5 % (2204.1–2317.1)**, TTFT@512 **433.31 ±2.5 %**); re-pinned in `bench/quick_probe.py` by lead at 09:10. **Rows that now fail by design:** `tp8gdn` (2160.07), `tp8k6fo` (2158.77), `tp8moe` (2137.9), `tp8hc` (2118.7), `tp8repack` (2090.7), `tp8final` (2004.7) — prefill 2–7 % low; **`tp8k6` (warm 2267.8) passes prefill but fails the c8 band (53.64)** — good separation. The archived `docs/gfx906-notes/tools/quick_probe.py` copy + self-test are synced in the same docs close-out.
 
 **Provenance / artifacts:** boot created 08:59:03 → gate GREEN 09:03:50 (`logs/quick_probe/gate-20261215T010350Z-tp8k6f`) → attach 09:04:49 → S2 09:05:10–09:05:3x → P1 09:05:10–09:07:2x → teardown after; 0 containers / 0 live leases at 09:09. Build logs `logs/k6_moe_build.log` (`BUILD_EXIT=0`, 08:09:26) + `logs/k6_moe_build2.log`; binaries/backups as above. Scoreboard **25 rows / 37 cols** (last rows `tp8k6off` / `tp8k6` cold / `tp8k6` warm / `tp8k6fo` / `tp8k6f`; `tp8k6f` row 25). Artifacts: `logs/tp8k6f/{gate.out,numerics-k6f.json,quick_probe.log,s2.log,p1.log,measure.out,venue_addendum.md}`, `logs/tp8k6fo/*`, `logs/tp8k6/*`, `logs/tp8k6off/*`, `logs/reval2/tokens-k6f-*` / `tokens-k6fo-*`, `logs/ab/server-tp8k6{f,fo,off,}-8100.log*`, `logs/quick_probe/gate-20261215T0{02409,03501,05328,10350}Z-*`, runs `results/2026-12-15/l3/20261215T010449Z-tp8k6f-s2` / `…010510Z-tp8k6f-p1`, traces `…20261215T010449454797-attach-428a312ace5e.json` / `…T005426877311-attach-428a312ace5e.json`; detail `notes/50` (round-6), `notes/49` §8.2, `notes/37` rev 5.25+.
+
+**Correction (round-7):** the round-6 suggestion that the batch-8 PPL set shift was a QSA-fulltail effect is **withdrawn**: batch-8 PPL is stochastic at near-tie tokens — the same 21-var env, greedy, same prompts differ between `tp8k6f` and `tp8k7fo` (`tp8k6f` [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181], `tp8k7hc` [1.118, 1.092, 1.096, 1.169, 1.086, 1.087, 1.138, 1.158, 1.147, 1.23, 1.199, 1.108, 1.129, 1.178, 1.094, 1.148]). Deterministic checks = **prompt_ppl 1.2318803027669676** and **batch1 [1.119467, 1.119467]** (printed 1.1195); the batch-8 *set* is a health check, not a fingerprint (notes/38 §11/§12/§13.11).
+
+### Q. Round-7 addendum — c8 HC chunk-rejoin fixed by out-param HC mix adopted; w1 withheld; AR aborted (canonical row `tp8k7hc`, 2026-12-15 10:2x–10:52)
+
+**Verdict: canonical row `tp8k7hc`** — **22-var env** = 21-var `tp8k6f` env + `VLLM_QWEN4EXP_HC_MIX_OUT=1` (HC only; **w1 withheld**, **AR not measured**); **new binary epoch `b3`**: `.so bf98202199a5c66e…` (131,716,624 B, 10:08:37), `_rocm_C aff1dccc…` (40,855,160 B, 10:06:27), `_C_stable 91d6dec6…`, `_moe_C dcf94f2b…`; installed `0.1.dev12670+g5e7343346.rocm714`; kernel commit `5e73433462` (HC out-param) on `4f16dd6f03`, docs-only `b34dc56dd8` at the canonical boot; env_sha **`836f9f04`**; boot HEAD `b34dc56dd8`; KV **537,151** (2.05×); Model loading 20.95 GiB/rank; gate GREEN **10:48:49**; `bin_stale=0`, `csrc_dirty=0`, dirty `[]`; b2 `45e121a9` backed up (`scratch/_C.abi3.so.{66b8fb13,a721d9e7,45e121a9,bf982021}.bak`).
+
+**Same-binary pair on `b3` (control 21-var `tp8k7fo` / diagnostic 23-var `tp8k7f` / canonical 22-var `tp8k7hc`):**
+
+| metric | `tp8k7fo` (control) | `tp8k7f` (w1+HC diag) | **`tp8k7hc` (canonical)** | Δ `tp8k7hc` vs control |
+|---|---:|---:|---:|---:|
+| c1 ms | 17.908 | 17.927 | **17.892** | −0.016 (flat) |
+| c8 ms | 51.662 | 50.247 | **49.889** | **−1.773 ms (−3.43 %)** |
+| agg t/s | 154.853 | 159.213 | **160.356** | **+5.503 (+3.55 %)** |
+| prefill_4096 t/s | 2257.435 | 2226.686 | **2260.342** | +0.13 % (flat) |
+| TTFT@512 ms | 432.845 | 435.18 | **432.708** | −0.14 (flat) |
+| TTFT@4096 ms | 1814.449 | 1839.505 | **1812.115** | −2.33 (flat) |
+| S2 ms | 1811.95 (1812.6/1811.3) | 1841.0 (1839.9/1842.1) | **1811.9** (1811.6/1812.2) | **−0.05 (flat)** |
+| P1 ms | 63,149.25 (63,126.8/63,171.7) | 63,985.8 (63,961.8/64,009.8) | **63,184.95** (63,154.6/63,215.3) | +35.7 (+0.06 %, noise) |
+
+Control validity: `tp8k7fo` ≡ `tp8k6f` within ±0.5 % on every cell → **no rebuild drift on b3**; KV 536,707 (control) / 537,151 (k7f, k7hc) — within boot spread ±0.6 % → HC_MIX_OUT is zero-memory.
+
+**Track B — c8 HC 4-row chunk-rejoin (ADOPTED, `5e73433462`):** at padded width 8, rows 5–8 split into two 4-row fused calls + 3 `torch.cat` per mix; 96–97 mixes/step → 1.25 ms of cats (T4 trace 1.27 ✓). **P1 out-param csrc** (`qwen4exp_hc_down_vec_kernel` takes `half* inj_out`; chunks write in place, no cat; kernels/math unchanged → **bitwise**, zero memory, prefill untouched): c8 **−1.773 ms** vs control (49.889 vs 51.662), agg +3.55 %, c1 flat; kills the 96–97×3 cats (1.25 ms) minus the out-param/sync overhead. Rejected: P4 q8 single 8-row (−2.86 ms L1 but +0.69 GiB/rank → KV ~485k / −9.7 %, non-bitwise), P3 fp16 spill fix, P2 empty+copy_; L1 breakdown `notes/42` §13.1.
+
+**Track A — MoE w1 expert-loop (WITHHELD, `a96adcbbb3`, default-OFF, NOT in canonical env):** op-level A/B **−61.8 ms/48L** at M=4096 uniform (7109→5820.8 µs/layer, −18.1 %; skew16 −25.4 %; all bitwise), **but e2e sign reversed**: `tp8k7f` vs control → prefill 2257.4→2226.7 t/s (**+25.1 ms TTFT@4096**), **S2 +29.05 ms (+1.60 %)**, P1 +836.55 ms (+1.32 %) — routing shape excluded (5 routings all −18…−25 %; expert-runs/chunk ≤ ~2.1), call/layout identity verified; not verified (needs w1-ON trace): either in-forward w1 runs 7.6–11.3 ms/layer (loses its isolated advantage) or the rest of prefill is ~7 % slower; leading hypothesis: the loop's un-pipelined 26.1 KB weight-tile loads lose the two-phase baseline's register-prefetch latency hiding in forward context (in-flight TP8 all-reduce); round-8: trace `moe_q8_0_w1_loop` in a w1-ON boot, then K-chunk prefetch or a 128+64 two-phase no-padding tile. Detail `notes/33` §20/§20.1, `notes/51` §5.1.
+
+**Track D — AR push/lazy (ABORTED, no row):** lazy push-AR init (`e6369740d8`) fixed the load regression (load witness normal **165.2 s** vs 178 s eager; PLE line once at 10:57:30) — but the boot **hung at engine startup/capture** (shm_broadcast stall 10:58:29) → `tp8k7ar` (24-var = 21 + `CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`) never served, **AR not measured**; AR data-only in `notes/45` §11.8 (round-8 plan: explicit lockstep `force_ready()` after load on all ranks before KV/capture, replace object collective with per-rank broadcast or filesystem handle exchange; push stays default-OFF). The `tp8k7ar` dir/evidence retained (`logs/tp8k7ar/`, `log` witness).
+
+**Track C — QSA HIP (scoping only):** H1 **negative**, H2 **conditional GO for round-8** (design/microbench only; no engine change in round 7; see `notes/49`/`notes/51` §3/§5.2).
+
+**Parity:** pp4096 **2260.3/2190 = 1.032×**; S2 **1.031×**; P1 **2073.0/1728 = 1.20×** (P1 prefill = 131072/63.185 = 2074.4); pp512 **1183.2/857 = 1.38×** (TTFT@512 432.708 ms); **c8 agg 160.356/141.238 = 1.13×** vs the two-flag control. Decode unchanged on `tp8k7fo`/`tp8k7hc` except the HC c8 win; prefill flat (k7hc 2260.34 vs control 2257.44). Ladder/churn not re-run in round 7.
+
+**`--check` re-pin:** pin moves to **`tp8k7hc`** (c1 17.892 ±2.5 %, c8 band **49.2–50.9 ms** = agg 157.2–162.6, prefill 2260.342 ±2.5 % = 2203.8–2316.9, TTFT@512 432.708 ±2.5 % = 421.9–443.5); `bench/quick_probe.py` re-pinned 11:01. Validated: `tp8k7hc` rc=0; **`tp8k7f` rc=0** (diagnostic row sits inside the windows by design: 17.927 / 50.247 / 159.213 / 2226.686 / 435.18); **`tp8k7fo` and `tp8k6f` fail the c8 band by design** (51.662 / 51.670 vs 49.2–50.9); `tp8k6fo`/`tp8gdn`/… fail prefill. Archived `docs/gfx906-notes/tools/quick_probe.py` copy syncs in the same docs close-out.
+
+**Provenance / artifacts:** boot created 10:44:00 → gate GREEN 10:48:49 → attach 10:49:47 → S2 → P1 (10:52) → teardown; 0 containers / 0 live leases at 11:03. Scoreboard **28 rows / 37 cols** (last rows `tp8k7fo` / `tp8k7f` / `tp8k7hc`; `tp8k7hc` row 28). Artifacts: `logs/tp8k7hc/{gate.out,numerics-k7hc.json,quick_probe.log,s2.log,p1.log,measure.out,venue_addendum.md}`, `logs/tp8k7fo/*`, `logs/tp8k7f/*`, `logs/tp8k7ar/`, `logs/ab/server-tp8k7{hc,fo,f}-8100.log*`, traces `…20261215T024947351658-attach-b34dc56dd809.json` / `…T022430357866-attach-5e73433462c7.json` / `…T023333884385-attach-5e73433462c7.json`, runs under `results/2026-12-15/l3/*tp8k7*`; `notes/51` (round-7 record), `notes/42` §13, `notes/33` §20, `notes/45` §11.8, `notes/37` rev 5.27+.
 
 ### Q. Artifacts
 
