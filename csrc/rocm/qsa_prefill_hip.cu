@@ -124,11 +124,17 @@ __global__ void __launch_bounds__(256) qsa_prefill_hip_kernel(
         int tok_t = (raw_t >= 0) ? raw_t : 0;
         int page_t = tok_t / page_size;
         int off_t = tok_t - page_t * page_size;
-        int base_t = bt[page_t] * stride_k_block + off_t * stride_k_token;
+        // Element base within the KV buffer: 64-bit (int64) like the Triton
+        // fulltail kernel (physical_page.to(tl.int64)).  The engine's pooled
+        // QSA KV cache has a block stride of ~2.9M halves (1199 blocks x
+        // 2,924,544 = 3.50e9 elements), which overflows int32; v is the
+        // +HEAD_DIM slice of the same token row (v_cache - k_cache = 512 B).
+        long base_t = (long)bt[page_t] * (long)stride_k_block +
+                      (long)off_t * (long)stride_k_token;
 
         // ---- QK: prefetch both rounds' K rows (8 x ld128), then dot ----
         int raw_r0 = __shfl(raw_t, g), raw_r1 = __shfl(raw_t, 8 + g);
-        int base_r0 = __shfl(base_t, g), base_r1 = __shfl(base_t, 8 + g);
+        long base_r0 = __shfl(base_t, g), base_r1 = __shfl(base_t, 8 + g);
         const uint4* kp0 = (const uint4*)(k_lane + base_r0);
         const uint4* kp1 = (const uint4*)(k_lane + base_r1);
         uint4 kk0[4], kk1[4];
@@ -197,8 +203,8 @@ __global__ void __launch_bounds__(256) qsa_prefill_hip_kernel(
 #pragma unroll
         for (int qq = 0; qq < 8; ++qq) {
             int t0 = 2 * qq;
-            int b0 = __shfl(base_t, t0);
-            int b1 = __shfl(base_t, t0 + 1);
+            long b0 = __shfl(base_t, t0);
+            long b1 = __shfl(base_t, t0 + 1);
             uint2 va = *(const uint2*)(v_lane + b0);
             uint2 vb = *(const uint2*)(v_lane + b1);
             uint32_t x0 = __byte_perm(va.x, vb.x, 0x5410);  // (v[t0][4l], v[t1][4l])
@@ -263,10 +269,20 @@ torch::Tensor qsa_prefill_hip(torch::Tensor q, torch::Tensor k_cache,
                       reinterpret_cast<const char*>(k_cache.data_ptr()) ==
                   256 * k_cache.element_size(),
               "qsa_prefill_hip requires v_cache to be the +HEAD_DIM slice of the k_cache row");
+  // Token bases are 64-bit element offsets (kernel: long base_t), like the
+  // Triton fulltail kernel; the engine's pooled QSA cache has a block stride
+  // of ~2.9M halves (1199 blocks x 2,924,544 = 3.50e9 elements), which
+  // overflows int32.  The block/token strides are still passed as int (the
+  // kernel adds them to the 64-bit base), so require them to fit int32 and
+  // sanity-check the 64-bit total.
   const int64_t max_base =
       (k_cache.size(0) - 1) * k_cache.stride(0) + (page_size - 1) * k_cache.stride(1);
-  TORCH_CHECK(max_base >= 0 && max_base * 2 + 1024 < (int64_t)2147483647 * 2,
-              "qsa_prefill_hip: KV cache too large for the 32-bit token bases");
+  TORCH_CHECK(k_cache.stride(0) <= std::numeric_limits<int>::max() &&
+                  k_cache.stride(1) <= std::numeric_limits<int>::max() &&
+                  max_base >= 0 && max_base + 1024 < ((int64_t)1 << 40),
+              "qsa_prefill_hip: unsupported KV cache geometry: shape=",
+              k_cache.sizes(), " strides=", k_cache.strides(),
+              " page_size=", page_size, " max_base=", max_base);
   TORCH_CHECK(indices.is_cuda() && indices.scalar_type() == at::kInt &&
                   indices.dim() == 2 && indices.size(0) == rows &&
                   indices.size(1) > 0 && indices.is_contiguous(),
