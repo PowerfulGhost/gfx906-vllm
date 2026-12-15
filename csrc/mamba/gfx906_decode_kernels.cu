@@ -2990,6 +2990,84 @@ torch::Tensor fused_recurrent_gated_delta_rule_gfx906_packed_decode(
     return out;
   }
 
+  // Warp-cooperative multi-token decode path (2 <= tokens <= 8), reusing the
+  // same MTP-v2 decomposition as the single-token DEC_V2 path above: one
+  // independent token per block (grid = (kv_heads, tokens), cu_seqlens =
+  // [0..tokens], num_accepted = [1]*tokens, max_query_len = 1, si_req = 1,
+  // si_tok = 1); each block's own slot serves as both source and destination
+  // (in-place update, matching the generic packed kernel's per-token
+  // independence). Default-OFF: VLLM_GFX906_GDN_DEC_V2_T8=1. T=1 keeps DEC_V2
+  // above; T>8 keeps the generic packed kernel.
+  static const bool dec_v2_t8_enabled = [] {
+    const char* env = std::getenv("VLLM_GFX906_GDN_DEC_V2_T8");
+    return env != nullptr && std::atoi(env) != 0;
+  }();
+  const bool dec_v2_t8_shape_ok =
+      dec_v2_t8_enabled && tokens >= 2 && tokens <= 8 && key_dim == 128 &&
+      value_dim == 128 && kv_heads % heads == 0 &&
+      mixed_qkv.stride(1) == 1 && a.stride(1) == 1 && b.stride(1) == 1 &&
+      out.stride(3) == 1 && out.stride(1) == out.stride(2) * kv_heads &&
+      state_stride_v == 1 && state_stride_k == value_dim &&
+      state_indices.stride(0) == 1;
+  if (dec_v2_t8_shape_ok) {
+    static torch::Tensor t8_cu_seqlens[9];
+    static torch::Tensor t8_num_accepted[9];
+    const int t = static_cast<int>(tokens);
+    const auto t8_opts = state_indices.options();
+    if (!t8_cu_seqlens[t].defined()) {
+      t8_cu_seqlens[t] = at::arange(0, t + 1, t8_opts);
+      t8_num_accepted[t] = at::ones({t}, t8_opts);
+    }
+    GdnMtpV2Strides st;
+    st.q_t = mixed_qkv.stride(0);
+    st.q_h = key_dim;
+    st.k_t = mixed_qkv.stride(0);
+    st.k_h = key_dim;
+    st.v_t = mixed_qkv.stride(0);
+    st.v_h = value_dim;
+    st.a_t = a.stride(0);
+    st.a_h = a.stride(1);
+    st.b_t = b.stride(0);
+    st.b_h = b.stride(1);
+    st.state_slot = state.stride(0);
+    st.state_h = state.stride(1);
+    st.out_t = out.stride(0);
+    st.out_h = out.stride(2);
+    st.si_req = 1;
+    st.si_tok = 1;
+    const dim3 t8_grid(static_cast<unsigned>(kv_heads),
+                       static_cast<unsigned>(tokens));
+#define VLLM_GFX906_DEC_V2_T8_LAUNCH(STATE_TYPE)                          \
+  VLLM_DISPATCH_FLOATING_TYPES(                                           \
+      mixed_qkv.scalar_type(),                                            \
+      "fused_recurrent_gated_delta_rule_gfx906_dec_v2_t8", [&] {          \
+        const scalar_t* q_ptr = mixed_qkv.data_ptr<scalar_t>();           \
+        const scalar_t* k_ptr = q_ptr + heads * key_dim;                  \
+        const scalar_t* v_ptr = q_ptr + 2 * heads * key_dim;              \
+        fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel<             \
+            scalar_t, STATE_TYPE, int32_t>                                \
+            <<<t8_grid, 256, 0, stream>>>(                                \
+                A_log.data_ptr<scalar_t>(), a.data_ptr<scalar_t>(),       \
+                b.data_ptr<scalar_t>(), dt_bias.data_ptr<scalar_t>(),     \
+                q_ptr, k_ptr, v_ptr, state.data_ptr<STATE_TYPE>(),        \
+                state_indices.data_ptr<int32_t>(),                        \
+                t8_cu_seqlens[t].data_ptr<int32_t>(),                     \
+                t8_num_accepted[t].data_ptr<int32_t>(),                   \
+                out.data_ptr<scalar_t>(), /*max_query_len=*/1, heads,     \
+                /*beta=*/1.0, /*threshold=*/20.0, scale,                  \
+                use_qk_l2norm_in_kernel, use_tiled_qk_head_mapping, st);  \
+      })
+    if (state.scalar_type() == at::ScalarType::Float) {
+      VLLM_GFX906_DEC_V2_T8_LAUNCH(float);
+    } else if (state.scalar_type() == at::ScalarType::Half) {
+      VLLM_GFX906_DEC_V2_T8_LAUNCH(at::Half);
+    } else {
+      VLLM_GFX906_DEC_V2_T8_LAUNCH(at::BFloat16);
+    }
+#undef VLLM_GFX906_DEC_V2_T8_LAUNCH
+    return out;
+  }
+
   const bool use_specialized_tiled128 =
       gfx906_gdn_specialized_packed_decode_enabled() &&
       use_qk_l2norm_in_kernel && use_tiled_qk_head_mapping &&
