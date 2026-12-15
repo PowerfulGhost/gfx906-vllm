@@ -718,6 +718,15 @@ Triton kernel（QSA `_qsa_ft_prefill_kernel`）在**进程内第一次 >512 行 
 
 **实例：** `tp8k8df`（b5 control）：12:43:40 red（`logs/quick_probe/gate-20261215T044340Z-tp8k8df/`）→ 12:44:25 green（`...044425Z-tp8k8df/`）；row note 见 `results/scoreboard.csv`；round 记录见 `notes/33 §20.3`。同规则适用于 `tp8k8dall`、HC pair（`tp8k8hc6`/`tp8k8fast`）及后续 b5+ boots。
 
+
+**补充（13:2x，round-8b）**：第 2 例 `tp8k8fast`（24-var HC）首 attach E-red `[1] char run ' ' x12`（**仅空格
+run，无 n-gram 重复**）→ 同 boot retry GREEN；`tp8k8fast2` 首 gate E all coherent（无 red）。两例都是「空格
+run ×12」；fast 例没有 n-gram 重复，可能是缩进/格式 → E 可能过敏感（阈值 char run > 10；健康标定 char run ≤ 4）。
+**频率**：b5 的 3 个干净 boot 里 2 个首 attach E-red（`tp8k8df`、`tp8k8fast`），b4/b3 的 6 个 boot
+（w1fo/w1f/k7hc/k7fo/k7f/k6f）0 次 → **round-9 查**：b4 vs b5 固定 prompt 的 N=20 batch-8 coherence 压力
+（比分布；tokens 因 arrival jitter 每次不同），并重标定 E（要求 n-gram/word-run 重复或更长 run；或 E 降级为
+warning + retry loop）。规则不变：同 boot 重试一次；GREEN 带注记通过；连续两次 red → 拒绝。
+
 ### 13.13 间接导入的扩展上用 `hasattr` 做开关 = 假阴性陷阱（2026-12-15 13:0x，round-8b，QSA-HIP）
 
 `vllm._rocm_C` 只在少数 RDNA/gfx906 代码路径被 import；engine worker 进程从不主动 import 它，所以

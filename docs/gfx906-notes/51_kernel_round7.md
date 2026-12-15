@@ -249,3 +249,66 @@ not in b4); **both arms same b4 binary (anchor `76172037d4`)**. **Canonical = `t
 `results/kernel/moe/k8-w1-fix-20261215/`. Round-9/w1 leftovers: 30-s `W1_LOOP=8` op-level run on b4 to
 separate production-TU codegen vs forward context for the loop's in-forward penalty; M=1024 point of the
 128+64 split (gate M≥2048); b5 build incl. C/A+B/QSA-HIP csrc.
+
+### 5.4 Round-8b addendum: b5 rebuild (w1 + C + A+B + QSA-HIP wiring + HC_FAST); decode flags WITHHELD after a GDN memory fault; QSA-HIP → b6; HC adopted; b5 canonical = 24-var `tp8k8fast2`
+
+**b5** (`cc5d4abd27` = b4 + C `064d73d5fa` + A+B `38336d9511` + QSA-HIP wiring `3771e5c6ab`/`9af60d70f2`/
+`cc5d4abd27` + hc-opt `HC_FAST` `ad93e09ac2` inert; built green 12:35:21; `_C.abi3.so` **`b87f2ebbde25…`**
+131,919,296 B 12:35:18; `_rocm_C 08a1f5cf…` 41,550,768 B 12:33:08; version `vllm-0.1.dev12702+gcc5d4abd2.rocm714`;
+csrc newer=0). In-engine op A/B: C GDN recurrence T=8 89.74→11.57 µs/layer (−2.814 ms/step; T=2 −2.30, T=4
+−2.31; T=1 flat); A GDN in-proj 4→1 rows=8 57.77→37.03 µs/layer (−0.745 ms GEMV, −0.987 full chain, bitwise);
+B QSA qkv 3-shard 66.70→36.67 µs/call (−0.360 ms/step, bitwise); QSA-HIP 10.061→5.812 ms/layer at 4096 rows
+(1.731×, maxabs 4.657e-5).
+
+**b5 pair** control `tp8k8df` (23-var canonical env) vs `tp8k8dall` (27-var = +`GDN_DEC_V2_T8=1;
+GDN_GROUPED_MV=1;QSA_QKV_MV=1;QSA_PREFILL_HIP=1`; same `.so`): **decode leg PASS** c8 50.609 → 45.719 =
+**−4.89 ms (−9.66 %)**; agg +10.69 %; c1 +0.004; t512 −0.29 %; **prefill flat** (ΔTTFT@4096 −1.87 ms; ΔS2
+−3.1 ms; P1 +46.5 ms) because **QSA-HIP was inactive** (worker never imports `vllm._rocm_C` → `hasattr` false
+negative; gate also rejected the engine's canonicalized singleton KV stride/views; fixes `64729cd7fa`/
+`f46c5e5c94`/`a93f11fa4c`, Python-only). `tp8k8hc6` (27-var + fixes) then fired (`QSA prefill: HIP kernel
+active … k_strides=(2924544, 512, 256, 1)`) but the op's **32-bit token-base `TORCH_CHECK`** crashed warm-up
+on the engine's pooled KV (1199×448; `max_base≈3.5e9` elements → ~7 GB > 4 GB): `RuntimeError: qsa_prefill_hip:
+KV cache too large for the 32-bit token bases` → engine shutdown, **failed boot/no row** → int64 fix
+`130a16aefd`; **QSA-HIP deferred to round 9 / b6** (int64 + engine-geometry op A/B + pair `tp8k8qhipfo`/
+`tp8k8qhipf`; `QSA_PREFILL_HIP` not in canonical).
+
+**Fault → 26-var withheld**: `tp8k8cmvf` (26-var = 23-var + `GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`,
+no QSA-HIP; tree `fcadb71263`; warm-up 2619 ms anomalous) → batch-8 decode gate: C only 2/16 `[1.173, 1.151]`,
+D `[4, 4]`, E 8/8 "too short"; **05:11:28 `Memory access fault by GPU node-1 … Page not present or supervisor
+privilege` → `VllmWorker-3 died (exit code: None)` → `EngineDeadError`** (6 running). **Faulting kernel:
+`fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel<c10::Half, float, int>`, grid `[1536, 6, 1]`, block 256,
+GPU idx 1/3/5** → C's new T=2..8 reuse (`064d73d5fa`) at **T=6** (plain decode `tokens` = active requests
+8→7→6 as 2 streams finished), not A/B; `tp8k8dall` had one healthy gate → data/order-dependent; **one healthy
+boot is not safety** → **C/A/B/QSA_QKV_MV withheld; b5 canonical = 23-var `tp8k8df`** (≡ `tp8k8w1f` b4 ±0.5 % at
+c1/prefill/S2/P1; c8 +0.57/+1.14 % attach-cell spread 49.69–50.61; E-red→retry). Round-9 audit: T=5/6/7 +
+engine geometry + mixed-batch stress + single-flag bisect.
+
+**HC pair** (`HC_MIX_FAST=1`; 24-var = 23-var + flag; clean 23-var base — HC_FAST not in the crashed boot):
+
+| row | env | c1 | c8 | agg | prefill@4096 (TTFT@4096) | t512 | S2 | P1 | gate | env_sha |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `tp8k8fast` (1st boot) | b5 + 24-var | 17.900 | 45.484 | 175.9 | 2372.0 (1726.8) | 432.9 | 1727.6 (1729.7, 1725.5) | 63,682.05 (**rep0 66,858.7 outlier**, rep1 60,505.4) | GREEN (E red #2 → retry) | 5d544910 |
+| `tp8k8fast2` **canonical** | b5 + 24-var (same) | 17.920 | **44.720** | **178.9** | 2372.0 (1726.8) | 431.8 | 1728.4 (1727.7, 1729.1) | **60,473.75 (60,449.1, 60,498.4)** | GREEN first try (E coherent) | 5d544910 |
+| Δ `tp8k8fast2` vs `tp8k8df` control | +`HC_MIX_FAST=1` | +0.020 | **−5.890 (−11.64 %)** | +13.16 % | −0.04 % (+0.73 ms) | −0.07 % | −0.05 % | +0.05 % (+29.7 ms) | both GREEN | — |
+
+`tp8k8fast`: c1 17.900 = control exactly, c8 −5.13 ms (−10.14 %), prefill/t512/S2 flat; P1 rep0 transient
+outlier (+6.45 s; rep1 +0.10 %) → median +5.36 %. `tp8k8fast2` clean re-boot: **P1 clean (60,449.1/60,498.4 →
+60,473.75 = +0.05 % vs control 60,444.05)** → HC row valid; **c1 +0.020 (+0.11 %), c8 −5.890 (−11.64 %), agg
++13.16 %, prefill −0.04 %, t512 −0.07 %, S2 −0.05 %, P1 +0.05 %** → **HC decode leg PASS (≤ −2.5), all flat
+guards PASS, gates GREEN; E coherent first gate**. Same-env c8 boot spread 45.484↔44.720 (0.77 ms); control
+49.69–50.61 → HC Δc8 = −5.1…−5.9 ms across boots. `tp8k8fast2` attach `dirty=1` = notes/38 §13.15/§13.16 docs
+edit in flight (docs-only; `0f218126eb`); `csrc_dirty_since_build=1` = QSA int64 `130a16aefd` tree-ahead, not
+in b5, flag off. **Canonical b5 = `tp8k8fast2`: 24-var = 22-var `tp8k7hc` env + `MOE_W1_LOOP=192` +
+`HC_MIX_OUT=1` + `HC_MIX_FAST=1`** (env_sha `5d544910`; b5 `.so b87f2ebb`; tree at boot `27442c24ce`). b4
+adoption row `tp8k8w1f` (23-var, b4 `ca83e707`) remains the b4 canonical; b5 = rebuild + HC.
+
+**E-coherence**: 2 of 3 clean b5 boots (`tp8k8df`, `tp8k8fast`) had a first-attach E-red (both `char run ' '
+x12`; df also 6-gram ×28) vs 0 in 6 b4/b3 boots; anchors bitwise identical, C/D/PPL healthy; b5 default paths
+= b4 source + flag-gated kernels → likely chance/over-sensitive E; round-9: N=20 fixed-prompt batch-8
+coherence stress b4 vs b5 + recalibrate E; rule `notes/38 §13.12` stands (2nd instance + addendum recorded).
+**Dead boots, no rows**: `tp8k8hc6` (QSA-HIP 32-bit), `tp8k8cmvf` (GDN mtp_v2 T=6 memory fault).
+**Artifacts**: `logs/tp8k8{df,dall,hc6,cmvf,fast,fast2}/`, `logs/ab/server-tp8k8*-8100.log*`,
+`scratch/k8_w1_fix/` (`b5_build.txt`, `k8x_compare.py`, `notes33_s203.md`), `results/kernel/moe/k8-b5-20261215/`;
+`notes/33 §20.3`, `notes/38 §13.13–§13.16`, `notes/49 §10`, `notes/46 §11.5`. **Round-9**: C/A/B fault audit
+(T=5/6/7 + engine geometry + mixed-batch stress + single-flag bisect); QSA-HIP int64 + b6 pair; E
+recalibration/stress; L1-harness rules; `tp8k8mtp` profile (wide-gemv) if slot.
