@@ -731,6 +731,9 @@ QSA_QKV_MV=1;QSA_PREFILL_HIP=1`; `logs/tp8k8dall/compare.out`):**
 | TTFT@512 (ms) | 432.1 | 430.8 | −1.30 (−0.30%) ✓ | −0.60% |
 | batch-8 gate | E-coherence red on first attach (stream 5, ` `×12 / 6-gram×28) → same-boot retry **GREEN** (notes/38 §13.12 probabilistic E; C/D/anchors healthy) | **GREEN** (all checks, first attach; D first-div 4..66, batch8 ppl 1.109–1.299) | — | — |
 
+Row-exact deltas (from the rows; the table above is compare-rounded): c1 +0.004 ms (+0.02 %), TTFT@4096
+−1.87 ms, prefill +0.108 %, t512 −1.245 ms. Use the row values for cross-note reconciliation (notes/33 §20.3).
+
 Control vs ref canonical: prefill/s2/p1/t512/c1 all within ±0.6%, **c8 +1.14% drift** (50.610 vs
 50.040) — control-only drift; the treatment's c8 gain is robust vs both baselines (−4.89 vs control,
 −4.32 vs ref canonical). **Decode leg PASS** (pre-reg ≤ −3.0); c1/TTFT@512 guards PASS; gates GREEN.
@@ -766,7 +769,7 @@ env. Scoreboard row after the re-boot / QM decision.
 `GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`; no QSA_HIP) died in the batch-8 decode gate at 13:11:28
 (05:11:28 UTC): 8 streams, 2 finished → 6 running (`num_running_reqs=6`), `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`
 / `Memory access fault by GPU node-*` on all 8 ranks, `VllmWorker-3 died`, `EngineDeadError`. Dead boot, no row;
-**C/A/B withheld**, canonical stays 23-var → 24-var HC (`tp8k8fast2`; notes/33 §20.3). Same boot: `C batch8 PPL`
+**C/A/B withheld**: interim canonical = 23-var `tp8k8df`; final b5 canonical = 24-var `tp8k8fast2` (HC adopted; C/A/B withheld; notes/33 §20.3). Same boot: `C batch8 PPL`
 returned only 2/16 values `[1.173, 1.151]`, `D [4,4]`, `E 8/8 too short` — those are the crash's symptoms.
 
 **Kernel identification.** HSA/core-dump: `fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel<c10::Half, float, int>`,
