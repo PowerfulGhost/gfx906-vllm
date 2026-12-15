@@ -1471,7 +1471,7 @@ kernel/L1/M-gate/c8 record.
 
 ---
 
-## 20. Round-7: MoE w1 expert-loop (T-A) — L1 win (−18…−25 %), e2e regression (+25–29 ms/4096), WITHELD; op-vs-e2e reversal + round-8 plan
+## 20. Round-7: MoE w1 expert-loop (T-A) — L1 win (−18…−25 %), e2e regression (+25–29 ms/4096), WITHHELD; op-vs-e2e reversal + round-8 plan
 
 **Target.** w1 (gate+up, Q8_0 `[E=512, N=192, K=2560]` per rank at TP8 = 80 blocks/row, 2720 B/row,
 522,240 B/expert, 267 MB/layer unique) was **7.08–7.11 ms/layer = 340 ms/48L** in-engine at M=4096
@@ -1557,10 +1557,18 @@ is clean → the prefill delta is attributable to `W1_LOOP=8`, 48 w1 calls per 4
 0 at M=512/c1/c8. `tp8k7f` stays as the w1 diagnostic row; **canonical = `tp8k7hc`** (22-var = 21-var
 + `HC_MIX_OUT=1`; c1 17.892 / c8 **49.889** (−1.773 ms vs control) / prefill 2260.3 / S2 1811.9 /
 P1 63,184.95; gates GREEN; env_sha 836f9f04; HC leg PASS → adopted; see `notes/51` §5). The
-optional `tp8k7ar` boot (24-var = 21 + HC + `CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`) **hung at
-engine startup** (load witness normal 165.2 s; lazy push-path line once at 10:57:30; then
-`shm_broadcast` stalls at 10:58:29/10:59:29; not serving at 10:59:46) → AR leg not measurable, AR
-rejected/skipped, round-8 ar-fuse item (`notes/45` §11 residual).
+optional `tp8k7ar` boot (24-var = 21 + HC + `CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`) **hung
+before capture** — load witness normal 165.2 s (the lazy/load-safe fix itself worked: no 300 s cut),
+and the 10:57:30 line `push-path buffers initialised on first use ... after the weight load` is
+`logger.info_once(scope="global")` = **rank 0 only by construction**, so it means the deferred init
+completed on all ranks (after both `all_gather_object` calls + `init_custom_ar` + `register_buffer`);
+the hang is **after** the init — prime suspect the first-ever in-engine push-kernel execution
+(rank-asymmetric all-reduce → `barrier_at_end` deadlock), then capture-context hazard, then gloo
+`all_gather_object` under inference mode; `shm_broadcast` stalls at 10:58:29/10:59:29, not serving
+at 10:59:46) → AR leg not measurable, **AR not adopted/skipped**; diagnosis and round-8 plan
+(lockstep `force_ready()` from `load_model()`, `broadcast_object_list` instead of
+`all_gather_object`, per-rank markers, `--enforce-eager` boot to separate kernel-vs-capture) in
+`notes/45` §11.7/§11.8 (`4c17c21fc2`; `scratch/k7_ar/hang_analysis.md`).
 
 ### 20.1 The op-vs-e2e reversal: what is verified vs hypothesised
 

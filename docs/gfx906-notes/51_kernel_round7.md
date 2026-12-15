@@ -101,7 +101,7 @@ same-binary pairing valid. KV: 536,707 (control) / 537,151 (`tp8k7f`, `tp8k7hc`)
 |---|---|---|---|
 | **A w1** (`MOE_W1_LOOP=8`) | ΔS2 ≤ −35 ms and/or ΔTTFT@4096 ≥ +60 t/s | **S2 +29.05 ms (worse, +1.60 %)**; prefill 2257.4 → 2226.7 t/s → TTFT@4096 +25.06 ms (worse); P1 +836.55 ms (+1.32 %) = 32 × 26.1 ms; warm-up +20.3 ms | **FAIL → WITHELD.** `a96adcbbb3` stays in the tree default-OFF; not in any boot of the canonical env. `tp8k7f` kept as the diagnostic row. |
 | **B HC** (`HC_MIX_OUT=1`) | Δc8 ≤ −0.8 ms | `tp8k7hc − tp8k7fo`: **Δc8 −1.773 ms** (49.889 vs 51.662; `tp8k7f` arm −1.415 → both pass, boot noise ±0.35); Δc1 −0.02 (guard |Δc1| ≤ 0.5 ✓); prefill +0.13 % (not worse ✓); S2 −0.05 ms; P1 +35.7 ms (+0.06 %, noise) | **PASS → ADOPTED** (`VLLM_QWEN4EXP_HC_MIX_OUT=1`). |
-| **D AR** (`CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`) | Δc1 ≤ −2.0 and/or AR-only Δc8 ≤ −4.0; |Δprefill| ≤ 1 %; load witness normal; gates GREEN | not measurable — `tp8k7ar` hung at engine startup after the lazy push-path init (load 165.2 s normal; `push-path buffers initialised on first use ... after the weight load` once, TP0 10:57:30; then `shm_broadcast: No available shared memory broadcast block found in 60 seconds` 10:58:29 and 10:59:29, no capture/progress, no worker traceback; boot killed) | **NOT ADOPTED / skipped**; lazy push-AR init is not hang-safe at first use → round-8 ar-fuse item (`notes/45` §11 residual). |
+| **D AR** (`CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`) | Δc1 ≤ −2.0 and/or AR-only Δc8 ≤ −4.0; |Δprefill| ≤ 1 %; load witness normal; gates GREEN | not measurable — `tp8k7ar` hung **before capture**, after the lazy deferred init completed on all ranks: load 165.2 s normal; the `push-path buffers initialised on first use ... after the weight load` line at 10:57:30 is `info_once(scope="global")` (rank 0 only by construction) → init done on all ranks; the hang is after it (prime suspect first-ever in-engine push-kernel execution / `barrier_at_end` deadlock; then capture hazard; then gloo `all_gather_object` under inference mode); `shm_broadcast: No available shared memory broadcast block found in 60 seconds` 10:58:29 and 10:59:29, no capture/progress, no worker traceback; boot killed (see `notes/45` §11.7/§11.8) | **NOT ADOPTED / skipped**; lazy push-AR init is not hang-safe at first use → round-8 ar-fuse item (`notes/45` §11 residual). |
 
 **Canonical row = `tp8k7hc`**: env = 21-var `tp8k6f` env + `VLLM_QWEN4EXP_HC_MIX_OUT=1` = **22 vars**,
 env_sha **836f9f04**; `.so b3 bf98202199a5`; tree `b34dc56dd8` (docs-only on `5e73433462`; kernel
@@ -135,9 +135,11 @@ routing-gate. Full record: `notes/33` §20/§20.1; artifacts `scratch/k7_moe/`,
 
 * w1: trace → prefetch/two-phase no-padding tile (above). Still the largest MoE prefill item
   (340 ms/48L; L1 −62.7…−80.4 ms/48L unclaimed).
-* AR push: lazy first-use init hangs the boot — needs a rank-synchronised init (all ranks build
-  buffers after load, before capture, with a barrier) or a push-path probe outside capture; load
-  witness itself was normal (165 s).
+* AR push: loads safely (165 s, no 300 s cut) and the deferred init completes on all ranks, but the
+  boot hangs before capture — prime suspect the first in-engine push-kernel execution; round-8 plan
+  (`notes/45` §11.8): lockstep `force_ready()` from `GPUWorker.load_model()` (barrier before/after),
+  `broadcast_object_list`/file handle exchange instead of `all_gather_object`, per-rank debug
+  markers, `--enforce-eager` boot to separate kernel-vs-capture.
 * HC: adopted; further decode rows/attach-order effect (c8 49.889 vs 51.662; band 50.8–53.0 note: the
   adopted row is *below* the old band, a win not a violation).
 * No lever left in this round for prefill beyond w1; QSA-HIP scope / GDN / HC down+inject remain the
