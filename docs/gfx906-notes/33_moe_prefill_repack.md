@@ -1468,3 +1468,171 @@ retro `notes/40` (commit-before-build, M-tier enumeration, warm-up-before-attach
 (ledger: w2 3.90 ms/45 % → 2.73 ms/layer op/66 % of the byte roof; parity 1.032×), `notes/29`
 matrix (`tp8k6f` row), `notes/38` §13.1 (probe-baseline rule). This section is the T3
 kernel/L1/M-gate/c8 record.
+
+---
+
+## 20. Round-7: MoE w1 expert-loop (T-A) — L1 win (−18…−25 %), e2e regression (+25–29 ms/4096), WITHELD; op-vs-e2e reversal + round-8 plan
+
+**Target.** w1 (gate+up, Q8_0 `[E=512, N=192, K=2560]` per rank at TP8 = 80 blocks/row, 2720 B/row,
+522,240 B/expert, 267 MB/layer unique) was **7.08–7.11 ms/layer = 340 ms/48L** in-engine at M=4096
+(`notes/33` §9.2: 48 × 7.30 = 350 ms trace; 19–20 % of the 4096-token prefill), i.e. 64 % of its byte
+roof with only 48 % useful bytes. Two wastes: the 128-row tile computes **256 rows for 192 real rows**
+(33 % wasted dot work, ×2 row-tiles) and re-loads a 128-row × 80-block tile (348 KB) per 8-token block
+— **3.71 GB/layer load volume vs 267 MB unique** (~10.9× re-read). A w1 row tile does not fit LDS
+(348 KB > 64 KB), so the w2 trick (whole-K tile in LDS) is not directly applicable.
+
+**Kernel (L1, `scratch/k7_moe/w1_loop.cu`, probe `results/kernel/moe/k7-w1-20261215/`).**
+`moe_q8_0_w1_loop<scalar_t, CHUNK>`: one block covers **all 192 rows** (6 rows/thread: `tx + 32*r`,
+r=0..5; 1 token block of 8 tokens per `ty`) × a chunk of CHUNK consecutive token blocks; **K-chunk
+outer loop** (20 chunks of 4 Q8_0 blocks = 128 values) so the per-K-chunk weight tile is **192 × 4
+blocks = 26.1 KB in LDS**, loaded once per expert-run and reused across the chunk's token blocks
+(table-free: chunk = 8 consecutive `expert_ids`; tile reloaded when `expert_ids[y]` changes; grid
+`(1, ceil(block_num_y/CHUNK))`); per-token-block accumulators `sum[6][CHUNK]` in registers; activation
+tile 8 tokens × 4 blocks = 1.15 KB per step; LDS 29.7 KB → 2 blocks/CU. Same per-output accumulation
+order as the two-phase kernel (K-chunks 0..19, k=0,8,16,24, same `vec_dot_q8_0_q8_1_mul_mat`) →
+**bitwise identical**. CHUNK ∈ {8,12,16}; `=8` recommended (CH12/CH16 within 0.5 % at M=4096 uniform;
+CH8 best under skew: hot expert = 80 blocks → 10 chunks of 8 better tail balance); **CHUNK=4 was
+pathological (155 ms/layer) and is not instantiated**; a vectorized `int4`/stride-36 LDS-dot variant
+was **+22–32 % slower** (8.8 vs 5.8 ms/layer, bitwise) → reverted (kept the scalar 8×int path).
+Env `VLLM_GFX906_MOE_W1_LOOP=<chunk>` read in C++ like W2 (default OFF; unset = current two-phase
+byte-for-byte; w2 path untouched). Gate: `nrows_x == 192 && ncols_x >= 256 && ncols_x % 128 == 0 &&
+ncols_y >= 2048` (w1 `ncols_y == M`); M=8/512/1024 must stay on the old path (ungated M=512 uniform
+was **+21.9 %**, M=1024 +13 %/−9 %: at ~2–4 blocks/expert the loop exposes the tile-load latency;
+M=2048 is the crossover).
+
+**L1 in-engine op A/B** (`torch.ops._C.ggml_moe_a8` w1 call: w13 [512,192,2560] Q8_0, x1 [M,2560],
+topk=10, block_size=0, `TWO_PHASE=1`; same tensors/process vs the scratch `.so`; median of 10;
+`scratch/k7_moe/ab_final.jsonl`; all arms **bitwise identical**, mism 0, maxabs 0.0):
+
+| M (routing) | engine µs/layer | CH8 | CH12 | CH16 | CH8 Δ | ×48L |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 uniform | 178.2 | 170.8 (fallback) | — | — | −4.2 % (run-order) | 0 |
+| 512 uniform | 1194.5 | 1192.3 (fallback) | — | — | −0.2 % | 0 |
+| 1024 uniform | 1973.9 | 1974.4 (fallback) | — | — | +0.0 % | 0 |
+| 2048 uniform | 3629.0 | 3261.8 | 3178.7 | 3466.1 | −10.1 % | −17.6 ms |
+| 2048 skew64 | 3370.7 | 2692.2 | 2643.0 | 2967.6 | −20.1 % | −32.6 ms |
+| **4096 uniform** | **7105.1** | **5799.3** | 5771.7 | 5776.6 | **−18.4 %** | **−62.7 ms** |
+| **4096 skew64** | **6708.3** | **5033.8** | 5184.4 | 5178.6 | **−25.0 %** | **−80.4 ms** |
+
+Target w1 ≤ 6.35–6.6 ms/layer → **5.80 (uniform) / 5.03 (skew)** ✓; L1 gate ≥ −40 ms/48L → **−62.7 /
+−80.4** ✓. **Commit `a96adcbbb3`** (`perf(moe): w1 expert-loop — 192-row tile, K-chunked, token-block
+batching (-18..-25 % w1, -63..-80 ms/48L)`): only `csrc/quantization/gguf/moe.cuh` (+169 lines;
+`moe_q8_0_w1_loop` + dispatch; w2 untouched; default OFF; not pushed). Committed before the rebuild
+on `e6369740d8` (lazy-AR, Python-only); isolation compile of the committed header passed
+(`scratch/k7_moe/test_w1_prod.cu`: w1 loop, w1 M=8 fallback, w2 branch).
+
+**b3 build** (`logs/k7_build.log`, `BUILD_EXIT=0` 10:09, anchor = committed HEAD `5e73433462` = w1 +
+HC csrc + docs + lazy-AR; 7 files, +363/−41 since b2): `_C.abi3.so` **`bf98202199a5c66e…`**
+131,716,624 B 10:08:37; `_rocm_C.abi3.so` `aff1dccc37c1dd13…` 40,855,160 B 10:06:27;
+`_C_stable_libtorch.abi3.so` `91d6dec6cd888b24…`; `_moe_C_stable_libtorch.abi3.so`
+`dcf94f2bbcdd67e3…`; version `0.1.dev12670+g5e7343346.rocm714`; `csrc` newer than `.so` = 0;
+`moe.cuh` 09:58:24 / HC csrc 10:00:09 < links. b2 `45e121a9` backed up (`scratch/_C.abi3.so.45e121a9.bak`).
+
+**b3 op A/B** (`scratch/k7_moe/inengine_w1_b3ab.py`, `b3_ab.jsonl`; same binary, `W1_LOOP=0` vs `8`,
+same seed, median 10, sha+sum for bitwise): M=8 178.1→178.4 (gated), M=512 1194.2→1194.7 (gated),
+M=2048 3629.0→3273.9 (−9.8 %, −17.0 ms/48L), **M=4096 uniform 7109.0→5820.8 (−18.1 %, −61.8 ms/48L)**,
+**M=4096 skew64 6692.9→5047.0 (−24.6 %, −79.0 ms/48L)** — all bitwise identical, matches L1 within
+1–2 %.
+
+**e2e (same b3 binary; control `tp8k7fo` 21-var vs `tp8k7f` 23-var = +`W1_LOOP=8` +`HC_MIX_OUT=1`).**
+`tp8k7fo` ≡ `tp8k6f` within ±0.5 % (c1 −0.18, c8 −0.02, prefill −0.16, S2 −0.07, P1 −0.13 %); gates
+GREEN both (ppl 1.2318803027669676; batch-1 identical; D 21–29).
+
+| cell | `tp8k7fo` control | `tp8k7f` (w1+HC) | Δ |
+|---|---:|---:|---:|
+| attach prefill_4k TTFT | 1814.45 ms (2257.4 t/s) | 1839.51 ms (2226.7 t/s) | **+25.06 ms (−1.36 %)** |
+| S2 TTFT (4096/256) | 1811.95 (1812.6, 1811.3) | 1841.0 (1839.9, 1842.1) | **+29.05 ms (+1.60 %)** |
+| P1 TTFT (131072/1) | 63,149.25 (63,126.8, 63,171.7) | 63,985.8 (63,961.8, 64,009.8) | **+836.55 ms (+1.32 %)** = 32 × 26.1 ms |
+| warm-up 4096 | 1843.4 ms | 1863.7 ms | +20.3 ms |
+| TTFT@512 | 432.85 ms | 435.18 ms | +2.33 ms (w1 gated off; noise) |
+| c1 | 17.908 ms | 17.927 ms | +0.019 ms (flat) |
+| c8 | 51.662 ms | 50.247 ms | **−1.415 ms → HC leg PASS** |
+
+**Verdict: w1 leg FAILED in e2e** (needs ΔS2 ≤ −35 ms and/or ΔTTFT@4096 ≥ +60 t/s; got +29.05 ms and
+−30.75 t/s) → **`VLLM_GFX906_MOE_W1_LOOP` withheld in round 7; commit `a96adcbbb3` stays in the tree
+default-OFF.** Attribution: `HC_MIX_OUT` is decode-only in code — `_hc_mix_out_enabled()` is read only
+in `_native_hc_mix`, reached only via `_native_mix` under `_use_native_decode_mix`, which rejects
+rows > `_native_hc_mix_max_rows()` (= 8); prefill rows = 4096 take the old path; the b3 control binary
+is clean → the prefill delta is attributable to `W1_LOOP=8`, 48 w1 calls per 4096-token prefill,
+0 at M=512/c1/c8. `tp8k7f` stays as the w1 diagnostic row; **canonical = `tp8k7hc`** (22-var = 21-var
++ `HC_MIX_OUT=1`; c1 17.892 / c8 **49.889** (−1.773 ms vs control) / prefill 2260.3 / S2 1811.9 /
+P1 63,184.95; gates GREEN; env_sha 836f9f04; HC leg PASS → adopted; see `notes/51` §5). The
+optional `tp8k7ar` boot (24-var = 21 + HC + `CUSTOM_AR_PUSH=1` + `CUSTOM_AR_PUSH_LAZY=1`) **hung at
+engine startup** (load witness normal 165.2 s; lazy push-path line once at 10:57:30; then
+`shm_broadcast` stalls at 10:58:29/10:59:29; not serving at 10:59:46) → AR leg not measurable, AR
+rejected/skipped, round-8 ar-fuse item (`notes/45` §11 residual).
+
+### 20.1 The op-vs-e2e reversal: what is verified vs hypothesised
+
+**Verified (positive):** the loop is faster in isolation under **every** routing shape tried, and the
+routing explanation is excluded. `routing_stats.py` + b3 A/B, M=4096:
+
+| routing | engine µs/layer | `W1_LOOP=8` | Δ | ×48L | expert-runs/8-block chunk | tile loads/layer | MB/layer |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| uniform | 7109.0 | 5820.8 | −18.1 % | −61.8 ms | 1.67 | 22,360 | 584 |
+| skew64 | 6692.9 | 5047.0 | −24.6 % | −79.0 ms | 1.08 | 13,960 | 365 |
+| skew16 | 6636.0 | 4949.8 | −25.4 % | −82.0 ms | 1.02 | 13,060 | 341 |
+| skew128 | 6720.9 | 5128.5 | −23.7 % | −75.8 ms | 1.18 | 15,220 | 397 |
+| zipf (long tail) | 6634.6 | 5167.3 | −22.1 % | −70.4 ms | 1.03 | 13,280 | 347 |
+| hot10 | — | — | — | — | 1.00 | 12,800 | 334 |
+
+All bitwise identical. `nblocks = Σ ceil(c_e/8)` is *maximised* by uniform (5343; A/B 5355–5371) and
+reduced by skew (5120–5176). Expert-runs per 8-block chunk cannot exceed ~2.1 on average: at most
+512 blocks can be one-block (≤8-token) experts = 64 chunks × 8 runs; the other ≥ 580 chunks are
+multi-block experts. Uniform is the worst realistic case (1.67 runs/chunk, 584 MB/layer) and the
+loop is **−18 %** there; skew only helps. The sign flip would need a ~8× tile-reload factor, which
+is structurally impossible with E=512 and 40,960 routes. Baseline load volume 3.71 GB/layer; loop
+reads 334–584 MB/layer (1.6–2.2× unique 267 MB).
+
+**Verified (call identity):** the engine call is `ggml_moe_a8(x, w13, sid, eid, tpp, 8, 192, 10, 4096,
+block_size=0)` → `ggml_moe_q8_0_q8_1_cuda(ncols_x=2560, nrows_x=192, ncols_y=4096, nrows_y=2560,
+nrows_dst=192, top_k=10, tokens_post_padded=44544)`; aligned block 8 (44544 = 40960 + 512×7),
+`block_num_y = 5568`, `tpp[0]` → `nblocks ≈ 5343`; `sorted_token_ids`/`expert_ids` from the same
+`_moe_C.moe_align_block_size` (ascending expert, -1 padding; same guards). The `nrows_x == 192` gate
+matches no other prefill op (w2 `nrows_x = 2560`; the shared expert is dense fp16 in the rocblas
+family, not `ggml_moe_a8`) → the loop ran exactly 48 times per prefill, 0 at M=512/c1/c8. `quant_x`:
+the A/B passes pre-quantized q, the engine lets `ggml_moe_a8` quantize before the same kernel (~20 µs
+launch, not the kernel).
+
+**Arithmetic:** prefill honest ≈ 1812 ms = w1 341 (48×7.1) + w2 175 + other 1296. At the isolated
+5.82 ms/layer the prefill would be ~1750 ms; measured 1841 → **+91 ms unaccounted (~+1.9 ms/layer
+net)**. Either (a) the w1 kernel in-forward is ~7.6–11.3 ms/layer (loses its isolated advantage, up to
++60 % if the rest is unchanged), or (b) the loop is 5.82 and the rest of the prefill is ~7 % slower.
+The data cannot yet separate (a) from (b).
+
+**Hypothesis (not verified; decisive test needs a w1-ON boot with a trace — round 8):** the loop's
+latency-hiding does not survive the forward context. The loop is load-latency exposed by
+construction: per K-chunk per expert-run, load 26.1 KB tile → `__syncthreads` → compute 24 rows × 4
+dp4a groups → `__syncthreads`, 20 K-chunks per token block, **no prefetch of the next K-chunk**; a
+single-expert chunk reloads the tile once per K-chunk. The two-phase baseline hides the load:
+register-prefetch of K-chunk n+1 while computing n, over 10,710 small blocks (2 row-tiles × 5,355)
+that overlap each other's loads. In the isolated A/B one GPU runs the kernel back-to-back with an
+idle memory system; in the forward the w1 phase sits inside a layer that also carries the previous
+layer's TP8 MoE all-reduce (trace: 560 ms raw / ~222 ms honest over 96 calls, 21 MB payload) and the
+next kernels. Second, weaker candidate: clock/power response to a more compute-dense phase (the loop
+is ALU-bound, the baseline byte-bound) — but c1 is flat and the effect is confined to M ≥ 2048, so it
+would have to be a prefill-only power phase; not favoured. A third, unexcluded possibility: the
+production-TU compilation of the kernel differs from the scratch `.so` (register allocation /
+inlining in the large `gguf_kernel.hip.o`); the scratch w2 probe matched production w2 to 0.05 % in
+round 6, and the `vec_dot`/impl source is identical in both, so this is considered unlikely but is
+cheap to check in a trace (kernel VGPR/spill).
+
+**Round-8 plan (w1 default-OFF; no new csrc this round):**
+1. **Localise**: one w1-ON boot with a trace → `moe_q8_0_w1_loop` ms/layer in the 4096-token
+   prefill. ≈5.8 → the +26 ms is outside w1 (chase interaction: AR overlap / power / next kernel);
+   ≈7.6–9 → in-forward latency of the loop, fix in the kernel.
+2. **If latency: K-chunk register prefetch** — stage the next (expert, K-chunk) tile in registers
+   (24 ints + 3 floats ≈ 27 VGPR; watch the 128-VGPR budget at `__launch_bounds__(256, 2)`; if it
+   spills use CH12/16 or 1 block/CU with LDS double buffer, 2×26.1 KB + scales ≈ 65 KB → too big for
+   2 blocks/CU, so register staging or a single-expert fast path).
+3. **Alternative**: keep the 192-row no-padding tile (the 0.75× dot work is the real win) but as a
+   *two-phase* kernel: 128-row + 64-row tiles with the baseline's register-prefetch K-loop, batching
+   token blocks only when `blocks/expert ≥ CHUNK` so weight tiles are reused without reloads. Keeps
+   the proven latency hiding and drops the row padding.
+4. **Do not** re-tune the gate by routing shape: routing is excluded; an adaptive gate would not have
+   caught this.
+
+**Pointers.** Artifacts `scratch/k7_moe/` (`w1_loop.cu`, `inengine_w1_ab.py`, `inengine_w1_b3ab.py`,
+`routing_stats.py`, `b3_ab.jsonl`, `ab_final.jsonl`, `result.md`, `tp8k7_measure.sh`,
+`k7_decision.py`), probe copies `results/kernel/moe/k7-w1-20261215/`; rows `notes/51` §5; L1→e2e
+transfer `notes/51` §2; retro rules `notes/40`; w2 loop `notes/33` §19 / `notes/50` §2–§4.
