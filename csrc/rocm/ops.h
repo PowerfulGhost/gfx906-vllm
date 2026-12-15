@@ -5,7 +5,10 @@
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,
     std::optional<torch::Tensor> injection, torch::Tensor norm,
-    torch::Tensor down, torch::Tensor up, double eps);
+    torch::Tensor down, torch::Tensor up, double eps,
+    std::optional<torch::Tensor> out_materialized,
+    std::optional<torch::Tensor> out_block,
+    std::optional<torch::Tensor> out_injection);
 
 torch::Tensor qwen4exp_hc_q8_pack(torch::Tensor weight);
 torch::Tensor qwen4exp_hc_q8_dequant(torch::Tensor q8);

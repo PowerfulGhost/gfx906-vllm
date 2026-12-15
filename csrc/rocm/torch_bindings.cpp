@@ -20,7 +20,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 // uses default/Triton GEMM for these ops on gfx1250.
 #ifndef VLLM_SKIP_SKINNY_GEMMS
   rocm_ops.def("qwen4exp_hc_mix(Tensor residual, Tensor? block, Tensor? injection, "
-               "Tensor norm, Tensor down, Tensor up, float eps) -> (Tensor, Tensor, Tensor)");
+               "Tensor norm, Tensor down, Tensor up, float eps, "
+               "Tensor? out_materialized=None, Tensor? out_block=None, "
+               "Tensor? out_injection=None) -> (Tensor, Tensor, Tensor)");
   rocm_ops.impl("qwen4exp_hc_mix", torch::kCUDA, &qwen4exp_hc_mix);
   rocm_ops.def("qwen4exp_hc_q8_pack(Tensor weight) -> Tensor");
   rocm_ops.impl("qwen4exp_hc_q8_pack", torch::kCUDA, &qwen4exp_hc_q8_pack);

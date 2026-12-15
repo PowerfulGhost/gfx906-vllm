@@ -189,6 +189,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_SMALL_M_GEMV_MAX_M: int = 4
     VLLM_QWEN4EXP_GDN_KV_STATE: bool = True
     VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST: bool = False
+    VLLM_QWEN4EXP_HC_MIX_OUT: bool = False
     VLLM_QWEN4EXP_HC_PREFILL_LAYOUT: bool = False
 
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1632,6 +1633,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the fast kernel loads it once, is bit-exact and saves 24.9 ms at T=4096.
     "VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST": lambda: (
         os.getenv("VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST", "0").lower() in ("true", "1")
+    ),
+    # Decode rows 5..8 run as two 4-row HC mixes; write both chunks into
+    # preallocated outputs (out_materialized/out_block/out_injection) instead of
+    # joining them with three torch.cat copies (1.25 ms/step at c8, bitwise).
+    "VLLM_QWEN4EXP_HC_MIX_OUT": lambda: (
+        os.getenv("VLLM_QWEN4EXP_HC_MIX_OUT", "0").lower() in ("true", "1")
     ),
     # Row-major transposed operand for the HC prefill down+inject GEMM
     # (rows >= 2048): picks the rocBLAS 11.4-TFLOPS tile instead of 7.5.

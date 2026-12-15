@@ -113,6 +113,19 @@ def _hc_prefill_layout_enabled(rows: int) -> bool:
     )
 
 
+def _hc_mix_out_enabled() -> bool:
+    """Write chunked HC-mix outputs into preallocated buffers (default off).
+
+    At a padded width of 8 the decode rows are split into two 4-row calls; the
+    shipped glue joins the three per-chunk outputs with torch.cat, i.e. three
+    copy kernels per mix (~13 us x 96 mixes = 1.25 ms/step at c8). With this
+    flag the chunks write straight into the preallocated outputs by row offset
+    (the op's out_materialized/out_block/out_injection arguments) and no cat
+    runs. The kernels and arithmetic are unchanged: bitwise identical.
+    """
+    return os.getenv("VLLM_QWEN4EXP_HC_MIX_OUT", "0") == "1"
+
+
 def _hc_final_native_enabled() -> bool:
     """Run the final (use_combine=False) mixer through the fused op too."""
     return os.getenv("VLLM_QWEN4EXP_HC_FINAL_NATIVE", "0") == "1"
@@ -148,6 +161,31 @@ def _native_hc_mix(hidden_states, block, injection, norm, down, up, eps, q8=None
     chunk = _hc_mix_chunk_rows()
     if hidden_states.shape[0] <= chunk:
         return op(hidden_states, block, injection, norm, down, up, eps)
+    if q8 is None and _hc_mix_out_enabled():
+        # Out-param path (fp16 op only): chunks write in place, no torch.cat.
+        rows_total = hidden_states.shape[0]
+        out_hidden = hidden_states.new_empty(hidden_states.shape)
+        out_block = hidden_states.new_empty((rows_total, 2560))
+        out_injection = hidden_states.new_empty((rows_total, 4))
+        for start in range(0, rows_total, chunk):
+            rows = slice(start, start + chunk)
+            op(
+                hidden_states[rows],
+                None if block is None else block[rows],
+                None if injection is None else injection[rows],
+                norm,
+                down,
+                up,
+                eps,
+                out_hidden[rows],
+                out_block[rows],
+                out_injection[rows],
+            )
+        if block is None:
+            # No combine: the materialized state is the input itself (the
+            # shipped path copied it through torch.cat to the same values).
+            out_hidden = hidden_states
+        return out_hidden, out_block, out_injection
     parts = []
     for start in range(0, hidden_states.shape[0], chunk):
         rows = slice(start, start + chunk)

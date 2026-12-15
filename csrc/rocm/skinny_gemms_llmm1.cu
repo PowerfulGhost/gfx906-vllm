@@ -8,7 +8,7 @@
 template <int Tokens>
 __global__ void qwen4exp_hc_down_vec_kernel(
     const half* __restrict__ x, const half* __restrict__ weight,
-    half* __restrict__ out, int rows) {
+    half* __restrict__ out, int rows, half* __restrict__ inj_out) {
   const int row = blockIdx.x;
   const auto* xv = reinterpret_cast<const float4*>(x);
   const auto* wv = reinterpret_cast<const float4*>(weight + row * 10240);
@@ -47,6 +47,11 @@ __global__ void qwen4exp_hc_down_vec_kernel(
         const float value = __half2float(projected) * 0.25f;
         out[token * rows + row] =
             __float2half_rn(value / (1.f + __expf(-value)));
+      } else if (inj_out != nullptr) {
+        // Out-param path: the four injection logits go straight into the
+        // caller's [tokens, 4] buffer (contiguous rows), so no torch.cat and
+        // no narrow view of the projected buffer is needed.
+        if (row < 320 + 4) inj_out[token * 4 + (row - 320)] = projected;
       } else {
         out[token * rows + row] = projected;
       }
@@ -56,13 +61,14 @@ __global__ void qwen4exp_hc_down_vec_kernel(
 
 template <int Tokens>
 static torch::Tensor qwen4exp_hc_down(torch::Tensor x, torch::Tensor weight,
-                                      int64_t rows) {
+                                      int64_t rows, half* inj_out = nullptr) {
   auto out = torch::empty({Tokens, rows}, x.options());
   qwen4exp_hc_down_vec_kernel<Tokens>
       <<<(unsigned)rows, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
           reinterpret_cast<const half*>(weight.data_ptr<at::Half>()),
-          reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)rows);
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)rows,
+          inj_out);
   return out;
 }
 
@@ -177,7 +183,10 @@ __global__ void qwen4exp_hc_up_gate_kernel(
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,
     std::optional<torch::Tensor> injection, torch::Tensor norm,
-    torch::Tensor down, torch::Tensor up, double eps) {
+    torch::Tensor down, torch::Tensor up, double eps,
+    std::optional<torch::Tensor> out_materialized,
+    std::optional<torch::Tensor> out_block,
+    std::optional<torch::Tensor> out_injection) {
   // Speculative verification reuses projection weights across its token rows.
   const int64_t tokens = residual.dim() == 2 ? residual.size(0) : 0;
   TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kHalf &&
@@ -214,7 +223,25 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
                       .find("gfx906") == 0,
               "HC decode mix requires gfx906 wave64 execution");
   const auto stream = at::cuda::getCurrentCUDAStream();
-  auto materialized = block.has_value() ? torch::empty_like(residual) : residual;
+  const auto check_out = [&](const std::optional<torch::Tensor>& out,
+                             at::IntArrayRef shape, const char* name) {
+    if (!out.has_value()) return;
+    TORCH_CHECK(out->is_cuda() && out->scalar_type() == at::kHalf &&
+                    out->is_contiguous() &&
+                    out->device() == residual.device() &&
+                    out->sizes() == shape,
+                "Invalid HC mix out tensor: ", name);
+  };
+  check_out(out_materialized, {tokens, 10240}, "out_materialized");
+  check_out(out_block, {tokens, 2560}, "out_block");
+  check_out(out_injection, {tokens, 4}, "out_injection");
+  // Out-param path: chunked callers preallocate the merged outputs and pass
+  // row slices, so the chunks land in place and no torch.cat runs afterwards.
+  auto materialized =
+      block.has_value()
+          ? (out_materialized.has_value() ? *out_materialized
+                                          : torch::empty_like(residual))
+          : residual;
   auto normalized = torch::empty_like(residual);
   const auto ptr = [](const torch::Tensor& t) {
     return reinterpret_cast<half*>(t.data_ptr<at::Half>());
@@ -230,9 +257,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
         ptr(residual), nullptr, 0, nullptr, 0, ptr(norm), ptr(materialized),
         ptr(normalized), eps, norm.numel() == 2560);
   }
-  auto output = torch::empty({tokens, 2560}, residual.options());
+  auto output = out_block.has_value()
+                    ? *out_block
+                    : torch::empty({tokens, 2560}, residual.options());
+  half* inj_out =
+      out_injection.has_value()
+          ? reinterpret_cast<half*>(out_injection->data_ptr<at::Half>())
+          : nullptr;
   const auto project = [&]<int Tokens>() {
-    auto projected = qwen4exp_hc_down<Tokens>(normalized, down, down_rows);
+    auto projected =
+        qwen4exp_hc_down<Tokens>(normalized, down, down_rows, inj_out);
     qwen4exp_hc_up_gate_kernel<Tokens><<<2560, 64, 0, stream>>>(
         ptr(normalized), ptr(projected), ptr(up), ptr(output));
     return projected;
@@ -247,6 +281,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     case 6: projected = project.template operator()<6>(); break;
     case 7: projected = project.template operator()<7>(); break;
     case 8: projected = project.template operator()<8>(); break;
+  }
+  if (out_injection.has_value()) {
+    return {materialized, output, *out_injection};
   }
   return {materialized, output,
           down_rows > 320 ? projected.narrow(1, 320, 4)
