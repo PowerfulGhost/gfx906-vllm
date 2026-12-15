@@ -818,14 +818,14 @@ removed a dispatch cliff, not the per-step kernel-count cost (§16's c4 = 34.4 m
 > c8 56.65 / agg 141.2 / prefill 1665–1668 / TTFT 491–493); the "after" is the final matrix on the
 > coherent config.** All build#2-era c8 numbers below are marked **† (void)** and are not used as
 > baselines; the old 54.5–56.5 ms c8 band and the `--check` windows pinned to `kfusion-gdn` are
-> stale. **`--check` was re-pinned to `tp8gdn` at the round-5 close-out** (2026-12-15 07:45, retro
-> rule `notes/38` §13.3-3: c1 17.957 ±2.5 %, c8 band 50.8–53.0 ms, agg 150.9–157.5, prefill
-> 2160.066 ±2.5 %, TTFT 438.257 ±2.5 %; `bench/quick_probe.py` self-test 120/120): `tp8gdn`,
-> `tp8moe`, `tp8hc` pass; `tp8repack`/`tp8final`/`iso-revert` fail prefill/TTFT by design. **The
-> round-6 canonical `tp8k6f` has NOT yet been re-pinned**: its prefill 2260.63 is **+4.66 %** over
-> the `tp8gdn` ref (2160.066) — outside the ±2.5 % prefill window — so `--check` must be re-pinned
-> to `tp8k6f` (the c1 17.942 / c8 51.67 / agg 154.83 / TTFT 433.31 values are all inside the
-> `tp8gdn` windows; only prefill moved out). Re-pinning is a tooling follow-up (§21.1/§22.1).
+> stale. **`--check` is pinned to the round-6 canonical `tp8k6f` row since the round-6 close-out**
+> (re-pinned 2026-12-15 09:10; `bench/quick_probe.py` REF + self-test 120/120 + archived
+> `tools/quick_probe.py`; `notes/38` §4/§12): c1 17.942 ±2.5 %, c8 band 50.8–53.0 ms, agg
+> 150.9–157.5, prefill **2260.634 ±2.5 %**, TTFT 433.310 ±2.5 %. Validated on real rows: `tp8k6f`
+> rc=0; `tp8k6fo`/`tp8gdn`/`tp8moe`/`tp8hc`/`tp8repack`/`tp8final`/`tp8k6off` fail prefill by
+> design; `tp8k6` (b1 un-gated loop, warm 2267.8) passes prefill but fails the c8 band (53.64).
+> (History: `tp8gdn` was the 07:45 pin; `tp8k6f`'s 2260.63 is +4.66 % over its 2160.066 ref — that
+> is why the round-6 close-out re-pinned.)
 > **Binary epochs:** `ff25938d…` = round-2/3 fixed binary (`tp8final`, `tp8repack`, `tp8hc`,
 > `tp8prof` trace, MTP boot); `66b8fb13…` = round-4/5 canonical (`tp8moe`, `tp8gdn`; round-5
 > Python-only); **`a721d9e7…` = round-6 b1** (first attempt: w2 loop un-gated; diagnostic
@@ -1839,16 +1839,14 @@ in-engine A/B, and the unit of provenance is a scoreboard row.**
   **L3-cheap** (`quick_probe`) → L3-full (`run_matrix.sh`). A change that is only L3-visible
   (scheduler, graphs, collectives, config) may skip L1; a kernel change may not skip L1
   (`notes/38` §2).
-* **`--check`** compares a no-op row against the reference windows. **The pin is still the
-  `tp8gdn` row** (re-pinned 2026-12-15 07:45 at the round-5 close-out, retro rule `notes/38`
-  §13.3-3: c1 17.957 ±2.5 %, c8 band 50.8–53.0 ms, agg 150.9–157.5, prefill 2160.066 ±2.5 %,
-  TTFT 438.257 ±2.5 %; `bench/quick_probe.py` REF + self-test 120/120). Verified: `tp8gdn`,
-  `tp8moe`, `tp8hc` pass; `tp8repack`/`tp8final`/`iso-revert` fail prefill/TTFT by design; the
-  round-6 rows (`tp8k6f`/`tp8k6fo`/`tp8k6`) are **not inside the prefill window** — `tp8k6f`
-  prefill 2260.63 is **+4.66 %** over the `tp8gdn` ref (c1 17.942 / c8 51.67 / agg 154.83 / TTFT
-  433.31 are all inside). **Tooling follow-up: re-pin `--check` to `tp8k6f`** (same ±2.5 % c1 /
-  prefill / TTFT windows, c8 band ~50.8–53.0; `tp8gdn` would then fail prefill by −4.45 % by
-  design) — the round-6 close-out did not re-pin. A dirty serving tree refuses with exit 6; every
+* **`--check`** compares a no-op row against the reference windows. **The pin is the round-6
+  canonical `tp8k6f` row** (re-pinned 2026-12-15 09:10 at the round-6 close-out, retro rule
+  `notes/38` §13.3-3: c1 17.942 ±2.5 %, c8 band 50.8–53.0 ms, agg 150.9–157.5, prefill
+  2260.634 ±2.5 % (2204–2317), TTFT 433.310 ±2.5 %; `bench/quick_probe.py` REF + self-test
+  120/120; archived `tools/quick_probe.py` identical). Verified on real rows: `tp8k6f` rc=0;
+  `tp8k6fo`/`tp8gdn`/`tp8moe`/`tp8hc`/`tp8repack`/`tp8final`/`tp8k6off` fail prefill by design;
+  `tp8k6` passes prefill (2267.8 warm) but fails the c8 band (53.64). A dirty serving tree
+  refuses with exit 6; every
   row appends to `results/scoreboard.csv` with SHA, env_sha, env_delta, flags_delta, binary hash,
   `bin_stale`, KV tokens, capture, all-reduce backends, and a `gate=` field (`notes/38`
   §4/§5/§11).
@@ -2095,12 +2093,11 @@ export FINAL_FLAGS='--tensor-parallel-size 8 -cc.mode=none -cc.cudagraph_mode=FU
   TTFT@512 491–493; batch-8 PPL median 1.151875. **The old `--check` windows pinned to
   `kfusion-gdn` (c8 band 54.5–56.5) are stale** — that band was measured on the corrupt base.
   The tooling defaults its boot to the **final config** (label `probe-final`; `--no-levers` = the
-  `iso-revert` two-flag control). **`--check` is still pinned to `tp8gdn`** (re-pinned 07:45 at
-  the round-5 close-out: c1 17.957 ±2.5 %, c8 band **50.8–53.0 ms**, agg 150.9–157.5, prefill
-  2160.066 ±2.5 %, TTFT 438.257 ±2.5 %; `notes/38` §4/§11/§13.3-3): `tp8gdn`, `tp8moe`, `tp8hc`
-  pass; `tp8repack`/`tp8final`/`iso-revert` fail prefill/TTFT by design; **the round-6 rows are
-  not inside the prefill window — `tp8k6f` 2260.63 is +4.66 % over the `tp8gdn` ref (c1/c8/agg/
-  TTFT all inside), so the pin must be re-pinned to `tp8k6f`** (tooling follow-up, §21.1). **The
+  `iso-revert` two-flag control). **`--check` is pinned to `tp8k6f`** since the round-6 close-out
+  (re-pinned 2026-12-15 09:10: c1 17.942 ±2.5 %, c8 band **50.8–53.0 ms**, agg 150.9–157.5,
+  prefill **2260.634 ±2.5 %**, TTFT 433.310 ±2.5 %; `notes/38` §4/§12/§13.3-3; self-test 120/120):
+  `tp8k6f` passes; `tp8k6fo`/`tp8gdn`/`tp8moe`/`tp8hc`/`tp8repack`/`tp8final`/`tp8k6off` fail
+  prefill by design; `tp8k6` fails the c8 band (53.64) while passing prefill (2267.8 warm). **The
   round-6 same-binary control `tp8k6fo`** (19-var env, same `.so b2`): c1 17.971 / c8 51.580 /
   agg 155.099 / prefill 2158.765 / TTFT@512 438.809 / TTFT@4096 1897.382; S2 1895.0 ms / P1
   66 035.5 ms; `env_sha 17f12669`, KV **536,707** (2.05×), model **20.95 GiB/rank**; `bin_stale=0`;
