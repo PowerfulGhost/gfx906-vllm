@@ -1142,8 +1142,8 @@ use the high blocks): Triton 7.044e-05, HIP 7.044e-05** (identical);
 Δ −4.222 ms/layer** (vs 5.81/10.06 at synthetic geometry → int64 base ≈ free).
 First probe attempt at 13:26 was invalid (my probe's ctypes call passed an
 extra `rows` arg, shifting page_size/topk → garbage + 1.59 ms); fixed & re-ran
-13:27; JSON/log hold the valid run. b6 rebuild + pair remain the round-9
-first item.
+13:27; JSON/log hold the valid run. b6 rebuild + QSA pair followed in round 8
+(§10.5 — PASS; adopted in §10.6).
 
 **b6 build (`_C = ba42c70e`, `_rocm_C = 32862d76`, 13:43–13:45; anchor
 `c2d3f60a7e`; int64 kernel) and the QSA pair — PASS, ADOPTED.** b6 = b5 +
@@ -1263,15 +1263,28 @@ engine_geom_probe.*,isa/}`; boot dirs `logs/tp8k8{df,dall,hc6,w1f}/`;
 
 ### 10.9 Round-8 results (measured; replaces the projection)
 
-On b6 (`_C ba42c70e`), control `tp8k8qhipfo` → treatment `tp8k8qhipf`:
-**TTFT@4096 1723.56 → 1680.90 ms (−42.66 ms), prefill 2376.48 → 2436.79 t/s
-(+2.54 %), S2 1727.25 → 1683.15 ms (−44.10 ms), P1 60510.1 → 58762.35 ms
-(−1.75 s); c1 17.92→17.95 ms, TTFT@512 429.71→430.47 ms, c8 45.01→44.91 ms,
-agg 177.7→178.1 t/s, c8 TTFT 1906.83→1898.56 ms; gate GREEN; prompt_ppl and
-batch1 identical.** Compare the round-7 canonical `tp8k7hc` (prefill 2260.3,
-TTFT@4096 1812.1): the round-8 stack (w1 + HC fast + QSA-HIP) lands at
-~2437 t/s / ~1681 ms. vs llama 1902 ms at 4096 → 1.13× of llama-class.
-Artifacts: `logs/tp8k8qhipfo/`, `logs/tp8k8qhipf/`,
-`scratch/k8_qsa_h2/logs/{gate_proof_b6.log,engine_geom_b6.json}`,
+On b6 (`_C ba42c70efd`, `_rocm_C 32862d7634`; build anchor `c2d3f60a7e`;
+tree at boot `92875c16ce`, dirty=0, bin_stale=0, csrc_dirty=0), control
+`tp8k8qhipfo` (row 37, 24-var env_sha `5d544910`) → treatment `tp8k8qhipf`
+(row 38, 25-var env_sha `b5a6ec11` = 24-var + `QSA_PREFILL_HIP=1`; measured
+utc 06:01:08Z; KV 537,151 tokens): **TTFT@4096 1723.557 → 1680.897 ms
+(−42.66 ms), prefill 2376.481 → 2436.795 t/s (+60.31, +2.54 %), S2 1727.25 →
+1683.15 ms (−44.10 ms, −2.55 %), P1 60,510.1 → 58,762.35 ms (−1,747.75 ms,
+−2.89 %); c1 17.922→17.947 ms (+0.025), TTFT@512 429.71→430.465 ms (+0.75 ms,
++0.18 %), c8 45.009→44.911 ms (−0.098), agg 177.742→178.130 t/s, c8 TTFT@512
+1906.83→1898.56 ms; gate GREEN first attempt on BOTH arms (single dir
+`060014Z` for treatment, E coherent; no E-red/retry); prompt_ppl
+1.2318803027669676 and batch1 [1.119467, 1.119467] identical; HIP witness
+`QSA prefill: HIP kernel active (gfx906 qsa_prefill_hip; rows=4096
+k_strides=(2924544, 512, 256, 1) v_strides=…, v_minus_k=512)` on **all 8 TP
+workers, fallback=0**; warm-up_4096 1707.15 ms / 2399.33 t/s.** Deltas vs
+the 1902 ms llama base at 4096: prefill **1.113×**, S2 **1.111×**, P1
+**1.291×**, c1 1.206×, c8 agg 1.259×, pp512 1.388×, TTFT@4096 1.132×.
+`--check` re-pin bands for the new canonical: c1 17.95 ±2.5 %, c8 43.8–45.6,
+agg 175.4–182.6, prefill 2437 ±2.0 %, t512 430.5 ±2.5 %.
+Compare the round-7 canonical `tp8k7hc` (prefill 2260.3, TTFT@4096 1812.1):
+the round-8 stack (w1 + HC fast + QSA-HIP) lands at 2436.8 t/s / 1680.9 ms
+(+7.8 % prefill, −131 ms TTFT). Artifacts: `logs/tp8k8qhipfo/`,
+`logs/tp8k8qhipf/`, `scratch/k8_qsa_h2/logs/{gate_proof_b6.log,engine_geom_b6.json}`,
 `scratch/k8_glue/inengine_qsa_hip_b6.json`; pair rows in the round-8 matrix
-(`results/2026-12-15/l3/`).
+(`results/2026-12-15/l3/`, row 37/38).
