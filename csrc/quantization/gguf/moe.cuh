@@ -609,6 +609,151 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q8_0, 2)
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// gfx906 MoE Q8_0 w1 expert loop (VLLM_GFX906_MOE_W1_LOOP=CHUNK, default OFF).
+//
+// w1 is the gate+up projection: per rank [N=192, K=2560] Q8_0 (80 blocks/row =
+// 20 K-chunks of 128 values).  The two-phase kernel computes 2 row-tiles of 128
+// rows for the 192 real rows (256 rows -> 33 % wasted dot work and duplicated
+// loads) and re-loads a 128-row x 80-block tile (348 KB) for every 8-token
+// block (~10.9x re-read per expert, 3.71 GB/layer vs 267 MB unique).  A w1 row
+// tile (348 KB) does not fit LDS, so the expert loop is K-chunked:
+//   - one block covers ALL 192 rows (6 rows/thread: tx + 32*r, r=0..5) x a
+//     chunk of CHUNK consecutive token blocks;
+//   - K-chunk outer loop (20 chunks of 4 Q8_0 blocks = 128 values); per K-chunk
+//     the 192-row x 4-block weight tile (26.1 KB) is loaded once into LDS and
+//     reused across the chunk's token blocks; the tile is reloaded when
+//     expert_ids changes inside the chunk (sorted routing -> at most once per
+//     expert boundary; table-free, only grid.y changes);
+//   - per-token-block accumulators sum[6][CHUNK] stay in registers across all
+//     20 K-chunks; activation tile 8 tokens x 4 blocks (1.15 KB) per step.
+// Same per-output accumulation order as moe_q8_0_twophase (K-chunks 0..19,
+// k=0,8,16,24 inside, same vec_dot) => output is BITWISE IDENTICAL.
+// Gate: nrows_x == 192 && ncols_x >= 256 && ncols_x % 128 == 0 && ncols_y >=
+// 2048 (ncols_y == M for the w1 call).  M >= 2048 only: at M=512 uniform the
+// loop is +22 % (blocks/expert ~2 -> weight-load latency exposed, long serial
+// K-loop per program); M=8 decode tier keeps the two-phase kernel byte-for-byte.
+// L1 (MI50, T=4096 topk=10, w1 [512,192,2560], in-engine op A/B, median of 10):
+//   engine 7105 -> CH8 5799 us/layer (-18.4 %, -62.7 ms/48L) uniform,
+//   6708 -> 5034 (-25.0 %, -80.4 ms/48L) skew64; bitwise identical; CH12/CH16
+//   within 0.5 % at M=4096 uniform, CH8 best under skew.  M=8/512/1024 fall
+//   back to two-phase (+0.0/-0.2 %) -- no decode or TTFT@512 change.
+// ---------------------------------------------------------------------------
+#define MOE_W1_Y 192
+
+template <typename scalar_t, int CHUNK>
+static __global__ void
+#if defined(USE_ROCM)
+__launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q8_0, 2)
+#endif
+    moe_q8_0_w1_loop(const void* __restrict__ vx, const void* __restrict__ vy,
+                     scalar_t* __restrict__ dst,
+                     const int* __restrict__ sorted_token_ids,
+                     const int* __restrict__ expert_ids,
+                     const int* __restrict__ num_tokens_post_padded,
+                     const int nblocks_cap, const int exp_stride,
+                     const int ncols_x, const int nrows_x, const int ncols_y,
+                     const int nrows_y, const int nrows_dst, const int top_k) {
+  constexpr int mmq_x = MOE_X_Q8_0;
+  constexpr int mmq_y = MOE_W1_Y;
+  constexpr int nwarps = NWARPS_Q8_0;
+  constexpr int qi = QI8_0;
+  constexpr int vdr = VDR_Q8_0_Q8_1_MMQ;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int blocks_per_row_x = ncols_x / QK8_0;
+  const int blocks_per_col_y = nrows_y / QK8_1;
+  const int ncols_dst = ncols_y * top_k;
+  const int nblocks = min(num_tokens_post_padded[0] / mmq_x, nblocks_cap);
+  const int y0 = (int)blockIdx.y * CHUNK;
+  const int len = min(CHUNK, nblocks - y0);
+  if (len <= 0) return;
+  (void)nrows_x;  // == MOE_W1_Y, guaranteed by the dispatch gate
+
+  __shared__ int tile_x_ql[mmq_y * (WARP_SIZE_GGUF + 1)];                 // 25.3 KB
+  __shared__ half2 tile_x_dm[mmq_y * (WARP_SIZE_GGUF / qi) + mmq_y / qi];  // 3.2 KB
+  __shared__ int tile_y_qs[mmq_x * WARP_SIZE_GGUF];                       // 1 KB
+  __shared__ half2 tile_y_ds[mmq_x * WARP_SIZE_GGUF / QI8_1];             // 128 B
+  float* x_dmf = (float*)tile_x_dm;
+  float* y_dsf = (float*)tile_y_ds;
+
+  float sum[mmq_y / WARP_SIZE_GGUF][CHUNK];
+#pragma unroll
+  for (int r = 0; r < mmq_y / WARP_SIZE_GGUF; ++r)
+#pragma unroll
+    for (int c = 0; c < CHUNK; ++c) sum[r][c] = 0.0f;
+
+  const int kchunks = blocks_per_row_x / 4;
+  for (int kc = 0; kc < kchunks; ++kc) {
+    const int ib0 = kc * 4;
+    int cur_e = -1;
+    for (int c = 0; c < len; ++c) {
+      const int y = y0 + c;
+      const int e = expert_ids[y];
+      if (e < 0) continue;
+      if (e != cur_e) {
+        const block_q8_0* bx =
+            (const block_q8_0*)((const char*)vx + (int64_t)e * exp_stride);
+        const int kbx = tx / qi, kqsx = tx % qi;
+#pragma unroll
+        for (int r = 0; r < mmq_y / nwarps; ++r) {
+          int i = r * nwarps + ty;
+          tile_x_ql[i * (WARP_SIZE_GGUF + 1) + tx] =
+              get_int_from_int8((bx + i * blocks_per_row_x + ib0 + kbx)->qs, kqsx);
+        }
+        const int blocks_per_tile_x_row = WARP_SIZE_GGUF / qi;
+        const int kbxd = tx % blocks_per_tile_x_row;
+#pragma unroll
+        for (int s = 0; s < mmq_y / (nwarps * qi); ++s) {
+          int i = s * (nwarps * qi) + ty * qi + tx / blocks_per_tile_x_row;
+          x_dmf[i * (WARP_SIZE_GGUF / qi) + i / qi + kbxd] =
+              __half2float((bx + i * blocks_per_row_x + ib0 + kbxd)->d);
+        }
+        cur_e = e;
+      }
+      const int col_dst = sorted_token_ids[y * mmq_x + ty];
+      const int col_y_eff = col_dst / top_k;
+      if (col_y_eff < ncols_y) {
+        const block_q8_1* by0 =
+            &((const block_q8_1*)vy)[col_y_eff * blocks_per_col_y + ib0 + tx / QI8_1];
+        tile_y_qs[ty * WARP_SIZE_GGUF + tx] =
+            get_int_from_int8_aligned(by0->qs, tx % QI8_1);
+        if (tx % QI8_1 == 0)
+          y_dsf[ty * (WARP_SIZE_GGUF / QI8_1) + tx / QI8_1] = __low2float(by0->ds);
+      } else {
+        tile_y_qs[ty * WARP_SIZE_GGUF + tx] = 0;
+        if (tx % QI8_1 == 0)
+          y_dsf[ty * (WARP_SIZE_GGUF / QI8_1) + tx / QI8_1] = 0.0f;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < WARP_SIZE_GGUF; k += vdr) {
+#pragma unroll
+        for (int i = 0; i < mmq_y; i += WARP_SIZE_GGUF) {
+          sum[i / WARP_SIZE_GGUF][c] +=
+              vec_dot_q8_0_q8_1_mul_mat(tile_x_ql, tile_x_dm, nullptr, nullptr,
+                                        tile_y_qs, tile_y_ds, tx + i, ty, k);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+#pragma unroll
+  for (int c = 0; c < len; ++c) {
+    const int y = y0 + c;
+    if (expert_ids[y] < 0) continue;
+    const int col_dst = sorted_token_ids[y * mmq_x + ty];
+    if (col_dst >= ncols_dst) continue;
+#pragma unroll
+    for (int r = 0; r < mmq_y / WARP_SIZE_GGUF; ++r) {
+      const int row_dst = tx + WARP_SIZE_GGUF * r;
+      if (row_dst < nrows_dst)
+        dst[(int64_t)col_dst * nrows_dst + row_dst] = sum[r][c];
+    }
+  }
+}
+
 template <typename scalar_t>
 static void ggml_moe_q8_0_q8_1_cuda(
     const void* inp, const void* w, scalar_t* dst, const int* sorted_token_ids,
@@ -661,6 +806,30 @@ static void ggml_moe_q8_0_q8_1_cuda(
       else { MOE_W2_LOOP_LAUNCH(true, 4); }
     }
 #undef MOE_W2_LOOP_LAUNCH
+    return;
+  }
+  // w1 expert loop: 192-row tile (gate+up per rank), K-chunked, token-block
+  // batching.  Only for the TP8 w1 shape (N=192, K % 128 == 0) and prefill-sized
+  // batches; the w1 call has ncols_y == M, so ncols_y >= 2048 is M >= 2048
+  // (M=512 uniform regresses +22 %; the M=8 decode tier keeps the two-phase
+  // kernel byte-for-byte).  Unset or 0 keeps today's w1 path byte-for-byte.
+  static const int w1_loop = []() {
+    const char* e = std::getenv("VLLM_GFX906_MOE_W1_LOOP");
+    return e == nullptr ? 0 : std::max(0, std::atoi(e));
+  }();
+  if (w1_loop > 0 && nrows_x == MOE_W1_Y && ncols_x >= 256 &&
+      (ncols_x % 128) == 0 && ncols_y >= 2048) {
+    const int w1_chunk = w1_loop >= 16 ? 16 : (w1_loop >= 12 ? 12 : 8);
+    const dim3 w1_nums(1, (block_num_y + w1_chunk - 1) / w1_chunk, 1);
+#define MOE_W1_LOOP_LAUNCH(CH)                                                \
+    moe_q8_0_w1_loop<scalar_t, CH><<<w1_nums, block_dims, 0, stream>>>(       \
+        w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,    \
+        block_num_y, exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, \
+        top_k)
+    if (w1_chunk == 16) { MOE_W1_LOOP_LAUNCH(16); }
+    else if (w1_chunk == 12) { MOE_W1_LOOP_LAUNCH(12); }
+    else { MOE_W1_LOOP_LAUNCH(8); }
+#undef MOE_W1_LOOP_LAUNCH
     return;
   }
   if (nrows_x % mmq_y == 0) {
