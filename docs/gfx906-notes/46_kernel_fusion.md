@@ -588,3 +588,102 @@ rebuild+pair (lead's call; just under the −1.5 ms Stage-1 trigger, above the �
 C is handed to the GDN lane (or a follow-up T4 csrc task) as the larger c8 lever. No tree/csrc/`.so`
 edits were made in round 8b; only `scratch/k8_glue/` (untracked) and this addendum. Lease `glue8`
 (dev 2,3) released; rocm 0 % verified.
+
+---
+
+## 11. Round-8b follow-up — C (GDN recurrence T=2..8) + A+B (rows 5–8 grouped multivec): L1, flags, numerics
+
+Funded by lead after §10: C first (bigger), A+B after, one b5 rebuild. Commits (before b5 build):
+`064d73d5fa` (C) and `38336d9511` (A+B) on top of `76172037d4` (w1 fix) + docs. All flags default OFF;
+treatment = control + the three `=1` flags below.
+
+### 11.1 C — multi-token DEC_V2 warp-cooperative decode for `tokens=2..8`
+
+**Insight:** the c1 DEC_V2 kernel (`fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel`,
+grid=(kv_heads, requests)) is not inherently single-token: it already takes `cu_seqlens` /
+`num_accepted` / per-request `state_indices`. Launching it with **one independent token per block**
+— grid=(kv_heads, tokens), `cu_seqlens=[0..T]`, `num_accepted=[1]*T`, `max_query_len=1`,
+`si_req=1`, `si_tok=1` — makes request `r` read/write slot `state_indices[r]` in place, which is
+exactly the per-token independence the generic packed kernel already assumes. **Launcher-only; the
+kernel is unchanged** (`gfx906_decode_kernels.cu` +78 lines, new guarded block after DEC_V2). Gate
+`2 ≤ tokens ≤ 8` + the same DEC_V2 shape/stride checks (`key_dim==value_dim==128`,
+`kv_heads % heads == 0`, contiguous packed mixed_qkv/a/b/out, transposed state `stride_v==1`,
+`stride_k==128`, `state_indices.stride(0)==1`). T=1 keeps DEC_V2; T>8 keeps generic.
+Flag: **`VLLM_GFX906_GDN_DEC_V2_T8=1`** (default OFF, csrc `getenv`; no Python change).
+
+L1 (`scratch/k8_glue/probe_gdn_t8.py`, `probe_gdn_t8.log`; engine generic =
+`fused_recurrent_gated_delta_rule_gfx906_packed_decode` current c2..c8 path; 36-call chain in one
+HIP graph, fp32 state, `glue8c` dev 2,3):
+
+| tokens | generic µs/layer | DEC_V2-T8 µs/layer | Δ/step @36 layers |
+|---:|---:|---:|---:|
+| 1 | 8.01 (DEC_V2 already) | 8.54 (not used) | +0.019 ms |
+| 2 | 72.06 | **8.60** | **−2.285 ms** |
+| 4 | 71.55 | **9.06** | **−2.250 ms** |
+| 8 | 90.44 | **11.71** | **−2.834 ms** |
+
+Single-op (non-chain) graphs: generic 77.6/77.3/95.4 µs vs DEC_V2-T8 13.0/13.5/16.1 µs at T=2/4/8.
+T=1 sanity: new launcher at T=1 is **bitwise identical** to the engine DEC_V2 path (out + state).
+
+**Numerics vs generic** (same state; 1 step and 8 steps with fresh random inputs per step;
+`probe_gdn_t8.log`):
+
+| state | T | 1-step out relL2 / maxabs | 1-step state relL2 / maxabs | 8-step worst out relL2 / maxabs | 8-step worst state relL2 / maxabs |
+|---|---:|---|---|---|---|
+| fp32 | 2 | 9.03e-7 / 9.5e-7 | 7.3e-9 / 1.2e-7 | 9.8e-6 / 7.6e-6 | 6.6e-9 / 1.2e-7 |
+| fp32 | 4 | 3.64e-6 / 3.8e-6 | 1.1e-8 / 1.2e-7 | 1.6e-5 / 7.6e-6 | 1.1e-8 / 1.2e-7 |
+| fp32 | 8 | 1.07e-5 / 1.5e-5 | 2.1e-8 / 1.2e-7 | 2.8e-5 / 1.5e-5 | 7.3e-8 / 1.8e-7 |
+| fp16 | 2 | 4.14e-6 / 3.8e-6 | 1.7e-6 / 4.9e-4 | 9.5e-5 / 3.1e-5 | 2.0e-6 / 2.4e-4 |
+| fp16 | 4 | 2.60e-6 / 3.8e-6 | 3.4e-6 / 9.8e-4 | 4.6e-5 / 3.1e-5 | 3.7e-6 / 4.9e-4 |
+| fp16 | 8 | 5.85e-6 / 7.6e-6 | 6.2e-6 / 4.9e-4 | 6.0e-5 / 3.1e-5 | 2.1e-5 / 4.9e-4 |
+
+**Non-bitwise** (float reduction order: generic sums k serially per thread; DEC_V2 sums k across
+4 warps/passes, then the delta update in registers) but tiny; fp32-state precision class unchanged.
+→ **boot gate must be GREEN** (prompt_ppl healthy, batch-8 healthy, D ≥ 4, coherent; like HC_Q8);
+PPL collapse / D fail → reject C. Ladder: c2 −2.29, c4 −2.25, c8 −2.83 ms/step (plus all c5–c7).
+
+`VLLM_GDN_PACKED_DECODE_THREADS=128` (existing env, default 256): only −4.6 % fp32 (−0.15 ms c8) /
+−0.9 % fp16 → not used. `VLLM_QWEN4EXP_GDN_KV_STATE` is already default-on (transposed state); not a
+lever.
+
+### 11.2 A — GDN in-proj 4→1 grouped multivec at rows 5..8 (bitwise; `VLLM_GFX906_GDN_GROUPED_MV=1`)
+
+Re-lands the reverted §8/§9 kernel **with the scoping fix**: `mul_mat_vec_q8_0_grouped_multivec<
+scalar_t, VEC_MAJOR>` (one weight row per 64-lane block, nvecs 5..8 in registers, reads each weight
+row once, `get_int_from_int8`/`__dp4a`/`WARP_SIZE`/`VLLM_SHFL_XOR_SYNC` as the multivec kernel) is
+armed **only** from the two dedicated entry points, never from the shared grouped/sharded dispatch:
+- `ggml_mul_mat_vec_q8_grouped_same_type[_out]` → `VEC_MAJOR=false` (**matrix-major** output
+  segments `dst[base*nvecs + v*nmat + local_row]`), gated by `VLLM_GFX906_GDN_GROUPED_MV`;
+  Python `try_grouped_gguf_linear_mmvq` splits the flat buffer matrix-major into contiguous
+  `[tokens, rows]` views (same flag/`type==8`/`5≤vecs≤8`/`col%512==0` guard), and
+  `gdn_linear_attn` extends the grouped gate to `4 < num_tokens <= 8`.
+- `ggml_mul_mat_vec_q8_sharded[_out]` same-type group branch → `VEC_MAJOR=true` (**vec-major**
+  `dst[v*dst_stride + base + local_row]` with `dst_stride=total_rows`, layout unchanged for the
+  caller), gated by `VLLM_GFX906_QSA_QKV_MV` (see B).
+L1 (`probe_c8.py` §3–4, real shapes qkv 1280/z 768/b 6/a 6, K=2560, valid Q8_0 weights, 36-layer
+chain in one graph): current 4×[quantize+multivec] **71.13 µs/layer (2.389 ms)** → grouped
+**43.58 µs/layer (1.401 ms)** = **−0.987 ms/step c8** (−27.4 µs/layer). All 4 outputs **bitwise
+equal** to the 4 separate multivec launches (qkv/z/b/a `torch.equal`, maxabs 0) = the current c8
+GDN in-proj output. Shared-q8 Python-only (1 quantize + 4 multivec) alone = −0.244 ms (subset).
+c1 (vecs=1) unchanged, M=2..4 unchanged, prefill (>8 rows) unchanged.
+
+### 11.3 B — QSA qkv sharded same-type group → multivec geometry (bitwise vs multivec; `VLLM_GFX906_QSA_QKV_MV=1`)
+
+At c8 QSA's 3 same-type Q8_0 qkv shards (2048 rows, K=2560) fall into the generic grouped kernel
+(`mul_mat_vec_q_grouped_same_type`, grid.y=vecs re-streams weights): 70.35 µs/call ×12 = 0.813 ms.
+The `VEC_MAJOR=true` arm in the sharded same-type group branch replaces it with the multivec
+geometry: 2048×2560 rows=8 → **40.93 µs/call = −0.353 ms c8** (12 layers). Output **bitwise equal to
+the multivec kernel** (ungrouped sharded geometry; `probe_c8.py` §5: my grouped-mv == multivec, bitwise; generic grouped != multivec); it differs
+from the generic grouped kernel it replaces only by float-reduction order (~1e-6 rel) → boot gate
+GREEN required (same boot as C); no Python change (vec-major layout preserved). c1 (vecs=1) and
+prefill (>8 rows) unchanged.
+
+### 11.4 b5 bundle (pre-registered)
+
+b5 = b4 (`76172037d4`) + C + A+B (+ hc-opt if its commit lands). Control `tp8k8cmvfo` = b5 with
+canonical/current env; treatment `tp8k8cmvf` = control + `VLLM_GFX906_GDN_DEC_V2_T8=1` +
+`VLLM_GFX906_GDN_GROUPED_MV=1` + `VLLM_GFX906_QSA_QKV_MV=1`. **Pre-reg:** Δc8 ≤ −2.5 ms (expect
+−3.5…−4.2; L1 sum C+A+B ≈ −4.17), c1 flat ±0.3 ms, prefill flat ±1 %, gate GREEN, batch-8 healthy;
+read c2/c4 ladder if attached. A is bitwise vs current c8; C and B are tiny-order non-bitwise →
+gate GREEN is the arbiter (A can stand alone if C/B are rejected). e2e numbers to be appended as §11.5
+after the pair.
