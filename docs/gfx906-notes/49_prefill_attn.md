@@ -753,7 +753,8 @@ a721d9e7`; pre-registered rule: treatment S2 ≤ control S2 − 55 ms → adopt 
   control to the last digit**; batch1 [1.1195, 1.1195] identical; first-div
   [4×8, 22, 22, 27, 27, 29, 29, 40, 40] healthy; coherence 8/8; batch8 ppl
   [1.179, 1.103, 1.113, 1.088, 1.224, 1.153, 1.14, 1.273] healthy (median 1.1465
-  vs 1.1646 control). QSA's 3.05e-5 kernel delta is invisible at PPL level.
+  vs 1.1646 control; **set is stochastic — see the batch-8 PPL correction
+  below**). QSA's 3.05e-5 kernel delta is invisible at PPL level.
 * S2: control [1894.8, 1895.6] = 1895.2 → treatment [1810.2, 1812.5] =
   **1811.35 ms** → **ΔS2 = −83.85 ms (−4.43 %)**; P1: 66,005.15 → 63,187.9 ms
   (−4.27 %). ≤ −55 → adopt both. Additive expectation T3 −56.6 + T2 −22.2 =
@@ -789,6 +790,20 @@ tree clean; control `tp8k6fo` = 19-var, treatment `tp8k6f` = 21-var; both on
   3–5 ms interaction/warm effect). QSA numerics: prompt PPL bit-identical to
   control in both rounds; c1/c8/TTFT@512 changes attributable to T3's w2 gate,
   not QSA (QSA inert at rows ≤ 512).
+* **Batch-8 PPL correction (round 7)**: the batch-8 gate's decode-PPL *set* is
+  **stochastic across runs**, so the round-6 "batch-8 set shift = QSA fulltail
+  3.05e-5" attribution is **withdrawn**. Evidence: same 21-var env
+  (`VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`), same
+  greedy prompt, round-7 treatment `tp8k7fo` batch8 set [1.222, 1.099, 1.062,
+  1.071, 1.222, 1.181, 1.103, 1.179] differs from round-6 `tp8k6f`
+  [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181], while the
+  **deterministic** gate checks are identical in every arm:
+  **prompt_ppl 1.2318803027669676** and **batch1 [1.119467, 1.119467]** (both
+  are 512-row teacher-forced prefill → narrow path in both control and
+  treatment). The QSA fulltail's numeric delta therefore rests on the
+  kernel-level **max abs 3.05e-5 vs the narrow tile** (mean 2e-9) plus the
+  healthy gate bands — not on any batch-8 set difference. Any earlier text that
+  read the batch-8 set shift as a QSA signature is superseded by this note.
 * **JIT-pollution caveat (first attach of a fresh process)**: the first
   >512-row prefill in a process pays a one-time Triton compile of
   `_qsa_ft_prefill_kernel` (~757 ms). The gate's teacher-forced prompts are
@@ -802,3 +817,68 @@ tree clean; control `tp8k6fo` = 19-var, treatment `tp8k6f` = 21-var; both on
   1811.9 ms, S2 1813.25 ms, P1 63,230.2 ms. Future rounds: keep that warm-up (or
   use S2/warm attach as the prefill cell) and tag first attach rows with a
   `jit` note.
+
+## 9. Round-7 T-C — hand-written HIP for the QSA sparse prefill (scoping + microbench)
+
+Round 7 (T-C, 09:50–10:30) asked what a hand-written HIP kernel for the QSA
+sparse prefill could buy and what the minimal design that beats the Triton
+`_qsa_ft_prefill_kernel` (10.03–10.10 ms/layer = T2 fulltail) looks like.
+**Scoping + one standalone microbench only — no csrc edit, no rebuild, no
+boot, no shared-tree change.** Artifacts: `scratch/k7_qsa_hip/{design.md,
+result.md, scoping.md, microbench/, logs/}`.
+
+**The op** (one layer, TP8 4096 prefill): 4096 rows × 3 q heads (M=4 pad) × 16
+tokens × 256 dims over **≈396 k tiles/layer** (dense rows ≈132 k, sparse rows
+≈264 k); useful QK+PV = 19.5 GFLOP/layer/rank (Triton dots 26.0 GFLOP with the
+M=4 pad); 16 KB K+V per tile → 3.1 FLOP/B, 6.3 GB/layer, K/V working set
+4.2 MB vs the 4 MB L2. QSA family at T=4096: **sparse attention 121 ms/12L**
+(T2 fulltail; 296 ms on the old block_n=64 trace basis) + indexer ≈17 ms/12L +
+cache/prepare few ms → **only the attention kernel is worth a HIP kernel**;
+more Triton tuning (critical-path wall), the indexer, or splitk/multi-row
+(round-3 closure 1.02×) are not.
+
+**H1 prototype (tested, negative)** — 1 warp (64 lanes) per row, one standalone
+kernel (`microbench/qsa_micro.cu`, `hipcc -O3 --offload-arch=gfx906`):
+(head,token)-per-lane full-256-dim QK dots, 16-lane `shfl_xor` online softmax,
+fp16 p in a 48-half LDS scratch, dims-per-lane PV with token-pair `v_dot2`
+(`byte_perm` pairs). In-process A/B on the engine's own kernel, alternated ×6,
+one clean sample 10:15:05–10:15:15 on dev 0: **full 4096 rows 13.231 ms vs
+Triton 10.073 ms = 0.76×**; 512 sparse rows 2.037 vs 2.346 ms = **1.15×**;
+64 sparse rows 1.035 vs 0.580 ms = 0.56× (latency). **H1 numerics bug:** HIP
+vs Triton max abs 8.03e-2 (Triton vs fp32 ref 4.66e-5) → H1 is **unvalidated**
+and must not be wired. ISA audit explains the loss: 61 VGPR / 0 spill / 96 B
+LDS, **224 `v_dot2`** (vs Triton 256 — the no-pad win is real), but **80 global
+loads/lane/tile** (32 q + 32 k + 16 v) vs Triton's 16, 99 `s_waitcnt`, 30
+`ds_bpermute` → **866 instr/tile vs 735**, ~11 % issue, L1/L2-latency-bound
+(each lane streams a full 512 B q head and 512 B k row).
+
+**H2 design (recommended, untested — the actual go/no-go target)** — 1 warp per
+row, **8 lanes/token, 8 tokens in parallel, 2 rounds**: q resident in VGPRs
+(3 × 32 halves = 48 VGPR), K row read 4×`ld128`/lane, V 16×`ld64`/lane →
+**24 global loads/tile**; QK 96 `v_dot2` + 36 shfl+add (3-step × 8-lane
+reductions), softmax 6 `exp2`/lane with 3-step cross-group reduce, fp16 p to
+LDS; PV unchanged token-pair `v_dot2` (96). Budget **~370–400 instr/tile,
+~100 VGPR, 0 spill, ~96 B LDS → 8–10 warps/CU**, 150–160 M wave-instr/layer:
+**3.7–6.3 ms/layer at 35–50 % issue**; memory floor 16 KB/tile = 6.3 GB/layer
+→ **~4 ms if K/V stays in L2**, ~12 ms if it misses to HBM. Expected
+**4–6 ms/layer (1.7–2.5× vs 10.05; −48…−72 ms/12L)**; planning band
+**4–8 ms/layer**; target ≤7–8 ms/layer (1.25–1.4×) plausible. Variants H2a
+(16 lanes/token, q 24 VGPR, ≈470 instr) / H2b (above) / H2c (q in LDS,
+2-warp blocks) are in `design.md` §3.
+
+**Verdict: conditional GO** — fund a **round-8 1.5–2 h standalone H2 prototype**
+(same harness); **kill > 8.0 ms/layer** (validated numerics ≤ ~1e-3 vs the
+engine op), **≤ 6.0 ms → wire** (csrc kernel + `VLLM_GFX906_QSA_PREFILL_HIP`
+gate wired like fulltail (fp16, rows>512, splits==1, gs∈{3,6}, default OFF) +
+rebuild + boot ≈ +2.5–3 h → **~4–5 h total**); 6–8 ms → judge against the next
+prefill item. **Do not wire H1.** Risks: L2 residency (HBM floor ~12 ms),
+shuffle/exp2/address overhead pushing instr > 500 → 6–8 ms, numerics (fp16 p +
+fp32 acc + dot2 order, expected max abs ~1e-4), integration gate. **Harness
+note:** a container restricted to `--gpus 0,1` makes the `triton._C` import
+flaky (segfault through `transformers→torchvision→torch._dynamo`); use
+`--gpus all --dev 0` (the k6-probe pattern) for in-process Triton probes. Run
+validity: the 10:07–10:12 attempts died at Python import **before any kernel
+launched** (0 GPU work, no discarded samples); the only measured sample is
+10:15:05–10:15:15 on dev 0; leases `qsa-r7`/`qsa-r7e` were released at
+10:12:59/10:16:39 with rocm 0 % on 0,1 and no overlap with port-moe's
+10:09:30–10:10:03 op A/B.
