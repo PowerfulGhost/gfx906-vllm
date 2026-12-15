@@ -675,24 +675,89 @@ in-engine op A/B = −28.4 ms, e2e `tp8moe` measured; HC `tp8hc` adopted; final 
   at 1–3 TF; hand-written QSA HIP/asm (39–78 ms/12L); MoE w2/w1 redesign; HC epilogue fusions
   (~18–21 ms each, need custom GEMMs). §0/§7④/§8/§9/A.5 updated; `tp8final` decode-basis stands.
 
+**Rev 5.26 — 2026-12-15 09:10 (FINAL: round 6 — MoE w2 expert-loop + QSA fulltail adopted;
+canonical `tp8k6f`; PREFILL PARITY CROSSED).** `tp8k6f` = 21-var env (19-var `tp8gdn` +
+`VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`); **`.so _C 45e121a9…` (b2)**
+131,500,568 B 08:47:51, `_rocm_C db821bb4…`, `_C_stable 8ac5b949…`, `_moe_C cc3d65da…`; tree
+`428a312ace` (M-gate ← `f5582a8af1` QSA ← `807ee3a83a` w2 loop); env_sha `56563a5d`; KV 536,707;
+gate GREEN 09:03:50; bin_stale=0; attach: **c1 17.942 / c8 51.670 (154.829 agg) / prefill_4096
+2260.634 t/s / TTFT@4096 1811.881 ms / TTFT@512 433.310; S2 1813.25 ms = 2258.9 t/s; P1 63 230.2
+ms = 2073.0 t/s.**
+* **Same-binary control `tp8k6fo`** (19-var, same `.so b2`): c1 17.971 / c8 51.580 / prefill
+  2158.765 / TTFT@4096 1897.382 / S2 1895.0 / P1 66 035.5; gate GREEN; ≡ `tp8gdn` within ±0.1 %
+  (**no rebuild drift**). **Δ: S2 −81.75 ms (−4.31 %), P1 −2 805.3 ms (−4.25 %), prefill +4.72 %
+  (+102.0 t/s), c1 −0.03, c8 +0.09 (PASS — noise)**; vs `tp8gdn`: prefill **+4.66 % / −84.36 ms
+  TTFT@4096**, S2 **−82.35 ms**, P1 **−2 779.4 ms**.
+* **Parity CROSSED**: pp4096 **2260.6/2190 = 1.032×** (1811.9 vs 1870.3 ms = **58.4 ms FASTER**);
+  S2 **1.031×**; **P1 2073.0/1728 = 1.20×**; pp512 **1181.6/857 = 1.38×**; decode **1.21 / 1.29 /
+  1.42×** (`tp8final` basis). Progression `tp8repack 0.955× → tp8hc 0.968× → tp8moe 0.976× →
+  tp8gdn 0.986×/0.987× → tp8k6f 1.032×/1.031×`.
+* **T3 MoE w2 expert-loop** (`notes/50`; csrc `moe.cuh` +180 lines, `807ee3a83a`): one block loads
+  the 128-row w2 tile once and walks `CHUNK` consecutive token blocks (reload only when
+  `expert_ids` changes; dot loop stops at the real 3 K-blocks instead of the padded 4th). Probe
+  3.516 → 2.166 ms/layer (−38.4 %); **op-level on b2 (same binary, `torch.ops._C.ggml_moe_a8`,
+  real w2 [512,2560,96] Q8_0, M=4096, topk=10): 3905.4 → 2726.6 µs/layer = −30.2 % = −56.6
+  ms/48L** (bitwise `29b8c144…` over 104.86M half); M=512 664.5 → 620.6 (−44 µs, −2.1 ms/48L,
+  bitwise `f9e9f804…`); M=8 88.3 → 88.0 gated off (bitwise `2aeef882…`); gate `ncols_y ≥ 1280`
+  ⇔ M≥128.
+* **T2 QSA fulltail** (`f5582a8af1`, Python-only): `_qsa_ft_prefill_kernel` (unmasked K/V loads, no
+  block-table gather, no validity clamps; 735 vs 1117 static instructions; 239 VGPR, 0 spills, 4
+  programs/CU): 11.87–11.96 → 10.03–10.10 ms/layer = **−1.85 ms/layer = −22.2 ms/12L (1.18–1.19×)**;
+  numerics max abs **3.05e-5** / mean 2e-9 (two unmasked steps bitwise).
+* **L1 → e2e transfer**: T3 100 % (op-level −56.6 ms + T2 −22.2 = −78.8 ms sum → measured e2e
+  −81.75 ms S2 / −85.5 ms prefill_4096 ≈ 104–108 % transfer); T2 ~100 %; additivity ~100 %.
+* **c8 gate story**: first attempt `tp8k6` c8 53.64 (+2.10) = **un-gated w2 loop at M=8** (c8 decode
+  takes the MMQ `ggml_moe_a8` path since `_gguf_moe_mmq_min_tokens()=5`; grid collapses to ~100
+  programs → +34.4 µs/layer) → **fixed by `428a312ace` (gate `n_tokens ≥ 128`, prefill only;
+  rebuild → `.so b2`)**; final pair c8 51.580 → 51.670 (+0.09 = noise), decode bitwise-identical.
+  Batch8-PPL set shift = QSA's 3e-5 prefill numerics on near-tie tokens (**not w2** — w2 bitwise;
+  prompt_ppl 1.231880 identical; first-div healthy; both sets healthy).
+* **JIT caveat**: a fresh process's first >512-token prefill pays ≈**757 ms** one-time Triton compile
+  of `_qsa_ft_prefill_kernel` (first-attempt attach 1544.7 t/s polluted; warm 2267.8; final 2260.6);
+  S2/P1 are warm; warm-up tooling fix queued (round 7).
+* **T1 GDN `chunk_h` — NEGATIVE, closed**: 0.557–0.569 ms/layer (×36 = 20.1–20.5; trace 0.617/22.2),
+  48 programs/60 CUs, 1 block/CU, 64 sequential chunks; every Triton config/rewrite neutral or
+  slower (single-tile +0.031 → +1.1 ms ×36 bitwise; transposed +0.281 → +10.1; fp32 +0.51–1.31 →
+  +18–47); **two dependent `tl.dot` chains ≈70 % of the kernel at ~4.1 TF = 15 % of the 26.4 TF
+  fp16 peak**; two-level scan rejected (affine recurrence, K×K transitions ≥2× work vs 1.25× fill);
+  HIP ceiling −6.5…−10.4 ms/36L → **deprioritized; GDN residual ≈74 ms kernel-redesign-only**.
+* **T4 decode glue — NEGATIVE, closed**: census 76 rows (1996 c1 / 3003 c8); **in-graph glue-launch
+  marginal 1.96 µs** (dense mixed graph; 1.81 back-to-back), NOT the 4.03–4.09 µs trace duration →
+  **corrects §7②'s "811 × 4.2 µs" arithmetic (~2× overstatement)**; real c1 glue stream ≈**1.6 ms**
+  (811 calls), epilogue-able c1 share ≈0.9 ms; best fused chain (cat2+Q8_1) 2.17 vs 5.39 µs/chain →
+  **−0.405 ms c8 / 0 c1** (bitwise cat, byte-exact q8_1); best c1 epilogue ≈ −0.16 ms → **glue
+  epilogues not funded**; only >1 ms c8 item = **4-row HC-chunk rejoin `torch.cat`** (328.9 calls,
+  1.558 ms raw) → **HC 8-row template path** (`notes/42` §9), round-7 follow-up −0.9…−1.0 c1 /
+  −1.5…−2.0 c8.
+* **Round-7 order** (`notes/50` §5): w1 expert-loop (same pattern as w2; w1 7.09 ms/layer = 340
+  ms/48L at 64 % byte roof / 48 % useful; expected −50…−77 ms/48L; needs a separate kernel — w1
+  row-tile 320 KB > LDS); QSA hand-written HIP (~121 ms/12L remaining class); HC 8-row/Q8 path (c8);
+  HC epilogue GEMM fusions (~18 + ~21 ms, need custom GEMMs beating rocBLAS 13.2/19.4 TF); GDN
+  chunk_h deprioritized; warmup tooling + re-pin `quick_probe --check` to `tp8k6f`.
+* Rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → `tp8gdn` → **`tp8k6f`** (+ same-binary
+  control `tp8k6fo`; diagnostics `tp8k6off`/`tp8k6` on b1). **Canonical `tp8k6f`.**
+
 Evidence base:
 * exact weight bytes from the GGUF headers (`scratch/_dump_q8_tensors.txt`, 1224 tensors,
   175.3 GiB; cross-checked with `scratch/gguf_inventory.json` and the real-payload TP8 check in
   `notes/23` §6);
 * HBM read roof **769 GB/s** (measured, `notes/01` §9.1; copy roof 803, add 1317);
-* **measured shipped-config latency — round-5 canonical `tp8gdn`** (`results/scoreboard.csv` row 20;
-  Python-only override commit `07f9ce3d1c`, `.so 66b8fb13` unchanged, env_sha `17f12669`, tree
-  `07f9ce3d1c`, KV 539,812, 19-var env = `tp8moe` 17 + `VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` +
-  `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4`, dedicated gate GREEN 07:21:07 (D 4–61), attach D-only upper-bound flake waived, retry GREEN 07:21:53):
-  **c1 17.957 ms · c8 51.532 ms (155.24 t/s agg) · prefill_4096 2160.066 t/s / 1896.239 ms ·
-  TTFT@512 438.257 ms · S2 1895.6 ms (2160.8 t/s) · P1 66 009.6 ms (1985.7 t/s)**. Rows chain:
-  `tp8final` 17.867 / 52.195 / 153.27 / 2004.68 / 2043.22 / 2039.0 / 462.02 → `tp8repack` 17.956 /
-  52.382 / 152.7 / 2090.69 / 1959.16 / 1957.9 / 447.91 → `tp8hc` 17.890 / 52.476 / 152.5 / 2118.71
-  / 1933.25 / 1927.4 / 445.60 → `tp8moe` 17.915 / 51.633 / 154.94 / 2137.91 / 1915.89 / 1914.15 /
-  438.73 → **`tp8gdn`** 17.957 / 51.532 / 155.24 / 2160.07 / 1896.24 / 1895.6 / 438.26. Fixed
-  control `iso-revert` 21.484 / 56.642 / 141.23 / 1668.3 / 2455.2 (`notes/47` `9af9aa1094`,
-  `notes/99`, `notes/33` §12–14/§16/§17, `notes/42` §12 `e621d34947`); `kfusion-gdn` retired (c8
-  55.580 / 143.94 void, +1.08 ms shift);
+* **measured shipped-config latency — round-6 canonical `tp8k6f`** (`results/scoreboard.csv` row
+  `tp8k6f`; 21-var env = 19-var `tp8gdn` + `VLLM_GFX906_MOE_W2_LOOP=16` +
+  `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; `.so _C 45e121a9…` (b2), tree `428a312ace`, env_sha
+  `56563a5d`, KV 536,707, gate GREEN 09:03:50, bin_stale=0): **c1 17.942 ms · c8 51.670 ms (154.83
+  t/s agg) · prefill_4096 2260.634 t/s / 1811.881 ms · TTFT@512 433.310 ms · S2 1813.25 ms (2258.9
+  t/s) · P1 63 230.2 ms (2073.0 t/s)**; same-binary control `tp8k6fo` (19 vars) 17.971 / 51.580 /
+  2158.765 / 1897.382 / S2 1895.0 / P1 66 035.5 (≡ `tp8gdn` ±0.1 %, no rebuild drift) → **S2
+  −81.75 ms, P1 −2 805.3 ms, prefill +4.72 %, c1 −0.03, c8 +0.09**; rows chain `tp8final` 17.867 /
+  52.195 / 153.27 / 2004.68 / 2043.22 / 2039.0 / 462.02 → `tp8repack` 17.956 / 52.382 / 152.7 /
+  2090.69 / 1959.16 / 1957.9 / 447.91 → `tp8hc` 17.890 / 52.476 / 152.5 / 2118.71 / 1933.25 /
+  1927.4 / 445.60 → `tp8moe` 17.915 / 51.633 / 154.94 / 2137.91 / 1915.89 / 1914.15 / 438.73 →
+  `tp8gdn` 17.957 / 51.532 / 155.24 / 2160.07 / 1896.24 / 1895.6 / 438.26 → **`tp8k6f`** 17.942 /
+  51.670 / 154.83 / 2260.63 / 1811.88 / 1813.25 / 433.31; fixed control `iso-revert` 21.484 /
+  56.642 / 141.23 / 1668.3 / 2455.2 (`notes/47` `9af9aa1094`, `notes/99`, `notes/50`, `notes/33`
+  §12–17, `notes/42` §12, `notes/49` §8.2); `kfusion-gdn` retired (c8 55.580 / 143.94 void, +1.08
+  ms shift);
 
 * earlier ladder (historical, pre-GDN-grouped)
 
@@ -749,39 +814,36 @@ Evidence base:
    in N ≤ 1536 shards at 192–384 waves). HC: `hc-opt`'s final Q8 chain is **−0.10 ms at M=4 /
    −1.91 ms at c8** (down-proj 1.98×, up-gate geometry-bound) — **below the land gate,
    default-OFF**. The committed wide-token MoE tile is a measured negative (1.11–1.43× slower).
-   **Canonical today = round-5 `tp8gdn`** (19-var env = `tp8moe` 17 + GDN overrides
-   `VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` + `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4`; **Python-only
-   commit `07f9ce3d1c`, `.so 66b8fb13` unchanged, no rebuild drift**; gate dedicated GREEN 07:21:07 (D 4–61), attach D-only flake waived, retry GREEN 07:21:53):
-   **c1 17.957 ms, c8 51.532 ms (155.24 t/s agg), prefill_4096 2160.066 t/s (attach 1896.239 ms),
-   TTFT@512 438.257 ms, S2 1895.6 ms (2160.8 t/s), P1 66 009.6 ms (1985.7 t/s)**; round-4 `tp8moe`
-   (17.915 / 51.633 / 154.94 / 2137.91 / 1915.89 / 1914.15 / 438.73 / 66 577.8 ms); `tp8hc`
-   (17.890 / 52.476 / 2118.71 / 1933.25 / 1927.4 / 67 115.1); `tp8repack` (17.956 / 52.382 /
-   2090.69 / 1959.16 / 1957.9 / 68 137.96); `tp8final` (17.867 / 52.195 / 153.27 / 2004.68 /
-   2043.22 / 2039.0 / 462.02). `tp8gdn` vs `tp8moe`: prefill **+22.16 t/s (+1.04 %) / −19.65 ms
-   TTFT@4096, S2 −18.55 ms, P1 −568.2 ms**, c1/c8 noise. `tp8final` remains the decode-basis /
-   trace env (decode unchanged across rows: c1 17.87–17.96, c8 51.53–52.48 = rebuild/run noise).
-   Control `iso-revert`: 21.484 / 56.642 / 141.24 / 1668.3 / 2455.2. Pre-fix rows (`kfusion-gdn`
-   21.433/55.58/143.9; old arm 52.31/152.9) retired.
+   **Canonical today = round-6 `tp8k6f`** (21-var env = 19-var `tp8gdn` + `VLLM_GFX906_MOE_W2_LOOP=16`
+   + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; `.so _C 45e121a9…` (b2), tree `428a312ace`, KV 536,707,
+   env_sha `56563a5d`; gate GREEN 09:03:50): **c1 17.942 ms (55.7 t/s), c8 51.670 ms (154.83 t/s
+   agg), prefill_4096 2260.634 t/s (attach 1811.881 ms), TTFT@512 433.310 ms, S2 1813.25 ms
+   (2258.9 t/s), P1 63 230.2 ms (2073.0 t/s)**; same-binary control `tp8k6fo` (19 vars): 17.971 /
+   51.580 / 154.8 / 2158.765 / 1897.382 / S2 1895.0 / 66 035.5 → **S2 −81.75 ms, P1 −2 805.3 ms,
+   prefill +4.72 %, c1 −0.03, c8 +0.09 (noise)**; vs `tp8gdn` (17.957 / 51.532 / 155.24 / 2160.066
+   / 1896.239 / 1895.6 / 66 009.6): prefill **+4.66 % / −84.36 ms**, S2 −82.35 ms, P1 −2 779.4 ms.
+   `tp8final` remains the decode-basis/trace env (decode unchanged: c1 17.87–17.97, c8 51.53–52.48 =
+   rebuild/run noise). Control `iso-revert`: 21.484 / 56.642 / 141.24 / 1668.3 / 2455.2. Pre-fix rows
+   (`kfusion-gdn` 21.433/55.58/143.9; old arm 52.31/152.9) retired.
 5. **Honest HBM-only ceiling at batch 8 = 1105 tok/s aggregate** (all dense weights read once,
    74 distinct expert routes, activations ×8), **427 tok/s** with the real-step collective line
    (build#2 trace 11.51 ms @c8; **final-config AR 11.22 → 433 ideal / 391 shipped dense /
    ~355–363 dense-floor**; the 96-chain transfer floor 7.57 ms would say 540, which is not the
    real-step cost), and **~350–360 tok/s** once the dense term is charged at its measured kernel
    floor (4.6–5.1 ms). The *weights-fully-shared* upper bound (1948 tok/s) is not physical for
-   top-10 routing. **Measured (round-5 canonical `tp8gdn`, attach row): c1 17.957 ms, c8 51.532
-   ms (155.24 t/s agg), prefill_4096 2160.066 t/s / 1896.239 ms, S2 4096/256 1895.6 ms (2160.8
-   t/s), TTFT@512 438.257 ms, P1 66 009.6 ms (1985.7 t/s).** Decode unchanged vs `tp8final`
-   (c1 17.87–17.96, c8 51.53–52.48 across rows = rebuild/run noise) and vs fixed control
-   (`iso-revert` 21.484 / 56.642 / 141.24 / 1668.3 / 2455.2): c1 −3.53 / c8 −5.11 ms, prefill
-   **+29.5 % / −559 ms**. vs `tp8moe` 17.915 / 51.633 / 154.94 / 2137.91 / 1915.89 / 1914.15 /
-   438.73 / 66 577.8: prefill **+1.04 % / −19.65 ms attach, S2 −18.55 ms, P1 −568.2 ms**; vs
-   `tp8repack`: +3.32 % / −62.9 ms attach, S2 −62.3 ms, P1 −2128 ms. **Parity: pp4096 2160.066 vs
-   2190 = 0.986×** (~30 t/s / 1.4 % attach; 1896.2 vs 1870.3 ms); S2 **2160.8 vs 2190 = 0.987×**;
-   **pp512 1168 vs 857 = 1.36×**; **pp131072 1986 vs 1728 = 1.15×**; **decode 1.21 / 1.29 / 1.42×**
-   (`tp8final` basis). **No further config/tile lever known** (autotune + pinned-tile overrides now
-   both measured; QSA multi-row 1.02×; pinned-FLA optimal): remaining = GDN chunk_h/recompute
-   residual ~74 ms at 1–3 TF, hand-written QSA, MoE w2/w1, HC epilogue fusions. **`tp8gdn`
-   adopted; canonical `tp8gdn`.** Build#2 rows (`kfusion-gdn` 55.58 / 143.9 and the old arm
+   top-10 routing. **Measured (round-6 canonical `tp8k6f`, attach row): c1 17.942 ms, c8 51.670 ms
+   (154.83 t/s agg), prefill_4096 2260.634 t/s / 1811.881 ms, S2 4096/256 1813.25 ms (2258.9
+   t/s), TTFT@512 433.310 ms, P1 63 230.2 ms (2073.0 t/s).** Decode unchanged vs `tp8final`
+   (c1 17.87–17.97, c8 51.53–52.48 across rows = rebuild/run noise) and vs fixed control
+   (`iso-revert` 21.484 / 56.642 / 141.24 / 1668.3 / 2455.2): c1 −3.54 / c8 −4.97 ms, prefill
+   **+35.5 % / −643 ms**. vs `tp8gdn`: prefill **+4.66 % / −84.36 ms attach, S2 −82.35 ms, P1
+   −2 779.4 ms**; vs `tp8moe`: +5.73 % / −104 ms, S2 −100.9 ms, P1 −3 347.6 ms; vs `tp8final`:
+   prefill **+12.77 % / −231.3 ms TTFT@4096, S2 −225.75 ms, P1 −7.66 s**, c1 +0.4 %, c8 −1.0 %.
+   **Parity CROSSED: pp4096 2260.6/2190 = 1.032×** (1811.9 vs 1870.3 ms = 58.4 ms faster); S2
+   **1.031×**; **P1 2073.0/1728 = 1.20×**; pp512 **1181.6/857 = 1.38×**; decode **1.21 / 1.29 /
+   1.42×** (`tp8final` basis). Remaining = kernel redesign only: GDN ≈74 ms; QSA hand-written
+   ~121 ms/12L; MoE w1 residual ~50–77 ms/48L; HC epilogue ~18–21 ms; **no config/tile lever**.
+   **`tp8k6f` adopted; canonical `tp8k6f`.** Build#2 rows
    52.31 / 152.9) are
    **retired** (corrupt-output base; +1.08 ms fixed-base c8 shift). 45.6 at 1 (AR-constrained
    c1 ceiling **103 / 105 tok/s** conservative / final-AR).
@@ -824,20 +886,24 @@ Evidence base:
    two-plane repack LANDED/adopted** — prefill_4096 2090.7 t/s / 1959.2 ms (attach), S2
    4096/256 1957.0 ms / 2093 t/s, TTFT@512 447.9 ms → **+4.3 % / −84.1 ms** vs `tp8final`,
    S2 −81 ms; **parity 0.955×** (2093 vs 2190), gap to the 1902 ms yardstick **~55 ms**.
-   **Final measured (rev 5.25).** **Round-5: GDN pinned-tile overrides ADOPTED (`tp8gdn`)** —
-   `recompute_w_u` BK=BV=32 + `chunk_o` 64x64x4 = **−12.06 ms L1** (bitwise identical) → e2e S2
-   **−18.55 ms**, P1 −568.2 ms, prefill +1.04 % — **a third path** beyond autotune configs
-   (ceiling ≈ −3.3 ms) and kernel redesign; the rev-5.21/5.24 "GDN config ceiling −3.3 ms /
-   kernel-redesign only" was for autotuner configs and is **narrowed** (autotune ≠ override);
-   residual **≈74 ms** at 1–3 TF remains kernel-redesign. QSA multi-row **measured 1.02×**
-   (closed, not adopted); pinned FLA measured away/optimal; GDN chunk_h/recompute remainder
-   ~74 ms, hand-written QSA 39–78 ms/12L, MoE w2 redesign (w1 ~51 % useful-byte roof 395 GB/s,
-   w2 ~47 % 358 GB/s), HC epilogue fusions (~18–21 ms) = **kernel-redesign territory**; **no
-   further config/tile lever known**. **Parity: pp4096 2160.066 = 0.986×** (~30 t/s / 1.4 % attach; 1896.2 vs 1870.3 ms); **S2 2160.8 = 0.987×** (1895.6 ms; vs older 1902 ms yardstick **1.003×**, 6.4 ms faster); pp512 **1.36×**; pp131072 **1.15×**;
-   decode **1.21 / 1.29 / 1.42×** (`tp8final` basis); rows chain `tp8final` → `tp8repack` →
-   `tp8hc` → `tp8moe` → **`tp8gdn`**. HC `combine_norm_fast` and MoE two-phase both adopted
-   (round 4); `tp8moe` 0.976×/0.977×. The old "2453 − (147+148+190+88)" / "2039 − (190+88)"
-   projections are superseded by the measured **1957.9 → 1914.15 → 1895.6 ms (S2)**.
+   **Final measured (rev 5.26).** **Round-6: MoE w2 expert-loop + QSA fulltail ADOPTED
+   (`tp8k6f`)** — T3 op-level **−56.6 ms/48L** (3905.4 → 2726.6 µs/layer, −30.2 %, bitwise) + T2
+   QSA fulltail **−22.2 ms/12L** (1.18–1.19×, 239 VGPR 0 spills, max abs 3.05e-5) = −78.8 ms
+   sum → **e2e −81.75 ms S2 / −85.5 ms prefill_4096 (104–108 % transfer)**; c8 protected by the
+   **M≥128 gate** (`428a312ace`; first attempt's +2.10 was the un-gated w2 loop at M=8, bitwise
+   decode restored). **Parity CROSSED: pp4096 1.032×** (2260.6 vs 2190; 1811.9 vs 1870.3 ms =
+   58.4 ms faster); **S2 1.031×**; **P1 1.20×**; pp512 **1.38×**; decode **1.21 / 1.29 / 1.42×**
+   (`tp8final` basis). **T1 GDN chunk_h negative/closed** (0.557–0.569 ms/layer; two dependent
+   `tl.dot` chains ≈70 % at ~4.1 TF = 15 % fp16 peak; HIP ceiling −6.5…−10.4 ms/36L → GDN ≈74 ms
+   kernel-redesign-only, deprioritized). **T4 glue negative/closed** (in-graph launch marginal
+   **1.96 µs**, not 4.1–4.5 trace → c1 glue ≈1.6 ms real; best fusion −0.405 ms c8 / 0 c1; c8 item
+   = 4-row HC-chunk rejoin `torch.cat` 328.9 calls/1.558 ms → HC 8-row path, round-7). **Remaining
+   (round-7 order):** MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC
+   8-row/Q8 c8 path; HC epilogue fusions ~18–21 ms; GDN deprioritized; warmup tooling + re-pin
+   `quick_probe --check` to `tp8k6f`. Rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` →
+   `tp8gdn` → **`tp8k6f`** (+ control `tp8k6fo`). The old "2453 − (147+148+190+88)" / "2039 −
+   (190+88)" projections are superseded by the measured **S2 1957.9 → 1914.15 → 1895.6 →
+   1813.25 ms**.
    rev-3 "59–62 tok/s" target is **withdrawn** with ①.
 
 ---
@@ -1116,7 +1182,13 @@ What the family map changes vs the eager wedge trace (§2):
   (`notes/47`); flag default-OFF, engine commit `6cf14c8377`. It was the top lever-② item and
   ~16 % of the c1 step.
 * `norm_elem` (3.42 ms over 811 calls at 4.2 µs) is the clearest *count* target left: 811
-  latency-floor nodes, no weight traffic.
+  latency-floor nodes, no weight traffic. **T4 calibration (rev 5.26; `notes/50` T4):** the
+  "811 × 4.2 µs" arithmetic is a **~2× overstatement** — the in-graph glue-launch marginal is
+  **1.96 µs** (dense mixed graph; 1.81 back-to-back), not the 4.03–4.09 µs trace duration → real
+  c1 glue stream ≈**1.6 ms** (811 calls), epilogue-able c1 share ≈**0.9 ms**; best fused chain
+  (cat2+Q8_1) 2.17 vs 5.39 µs/chain → **−0.405 ms c8 / 0 c1**; best c1 epilogue ≈ −0.16 ms →
+  **glue epilogues not funded**. The >1 ms c8 glue item is the **4-row HC-chunk rejoin
+  `torch.cat`** (328.9 calls, 1.558 ms raw) → **HC 8-row template path** (`notes/42` §9).
 * The c8 step is **not** dominated by an unknown MoE block: MoE is 7.95 ms, HC 11.50, gemm_dense
   12.44, norm_elem 5.32, gdn 4.26, attention 2.75, collective 11.51.
 
@@ -1597,12 +1669,44 @@ Corrections this table carries:
   L1 / −18.55 ms S2, bitwise identical; residual **≈86 − 12.06 ≈ 74 ms** at 1–3 TF
   (`recompute_w_u` ~20, `chunk_o` ~14, `chunk_h` ~22, rest ~17) is still kernel-redesign; no
   further config win in the swept spaces.
-* **Round-5 parity (measured):** pp4096 **2160.066 vs 2190 = 0.986×** (~30 t/s / 1.4 % attach; 1896.2 vs 1870.3 ms); S2 **2160.8 vs 2190 = 0.987×** (1895.6 ms; vs older 1902 ms yardstick **1.003×**, 6.4 ms faster); `tp8moe` 0.976×/0.977×; `tp8hc`
-  0.968×; `tp8repack` 0.955×; pp512 **1168 vs 857 = 1.36×**; pp131072 **1986 vs 1728 = 1.15×**;
-  decode **1.21 / 1.29 / 1.42×** (`tp8final` basis; c1 17.957 / c8 51.532 = noise vs `tp8moe`).
-  **Remaining prefill levers:** GDN chunk_h/recompute remainder ~74 ms at 1–3 TF; hand-written QSA
-  HIP/asm (39–78 ms/12L); MoE w2/w1 redesign; HC epilogue fusions (~18–21 ms, custom GEMMs). **No
-  further config/tile lever known.**
+* **Round-5 parity (measured):** pp4096 **2160.066 vs 2190 = 0.986×** (~30 t/s / 1.4 % attach;
+  1896.2 vs 1870.3 ms); S2 **2160.8 vs 2190 = 0.987×** (1895.6 ms; vs older 1902 ms yardstick
+  **1.003×**, 6.4 ms faster); `tp8moe` 0.976×/0.977×; `tp8hc` 0.968×; `tp8repack` 0.955×; pp512
+  **1168 vs 857 = 1.36×**; pp131072 **1986 vs 1728 = 1.15×**; decode **1.21 / 1.29 / 1.42×**
+  (`tp8final` basis).
+* **Round-6 — MoE w2 expert-loop + QSA fulltail (ADOPTED; `tp8k6f`)** (`notes/50`; 21-var env;
+  `.so _C 45e121a9…` (b2); tree `428a312ace`; KV 536,707; env_sha `56563a5d`; gate GREEN 09:03:50;
+  bin_stale=0): **c1 17.942 / c8 51.670 (154.83 agg) / prefill_4096 2260.634 t/s / TTFT@4096
+  1811.881 ms / TTFT@512 433.310 / S2 1813.25 ms (2258.9 t/s) / P1 63 230.2 ms (2073.0 t/s)**;
+  same-binary control `tp8k6fo` (19 vars) 17.971 / 51.580 / 2158.765 / 1897.382 / S2 1895.0 /
+  P1 66 035.5 (≡ `tp8gdn` ±0.1 %, no rebuild drift) → **Δ S2 −81.75 ms (−4.31 %), P1 −2 805.3 ms
+  (−4.25 %), prefill +4.72 %, c1 −0.03, c8 +0.09 (noise)**; vs `tp8gdn` prefill **+4.66 % /
+  −84.36 ms**, S2 **−82.35 ms**, P1 **−2 779.4 ms**. **T3 w2**: op-level on b2 (same binary, real
+  w2 [512,2560,96] Q8_0, M=4096, topk=10) **3905.4 → 2726.6 µs/layer = −30.2 % = −56.6 ms/48L**,
+  bitwise `29b8c144…`; M=512 664.5 → 620.6 (−2.1 ms/48L, bitwise); M=8 88.3 → 88.0 gated off
+  (bitwise); gate `ncols_y ≥ 1280` ⇔ M≥128. **T2 QSA fulltail** (`f5582a8af1`, Python-only):
+  `_qsa_ft_prefill_kernel` (735 vs 1117 static instructions; 239 VGPR, 0 spills, 4 programs/CU):
+  11.87–11.96 → 10.03–10.10 ms/layer = **−22.2 ms/12L (1.18–1.19×)**, max abs 3.05e-5 / mean 2e-9.
+  **Transfer: T3 100 % (op-level −56.6 + T2 −22.2 = −78.8 → e2e −81.75 S2 / −85.5 prefill =
+  104–108 %); T2 ~100 %; additivity ~100 %.** **c8 gate story:** first attempt `tp8k6` c8 53.64
+  (+2.10) = un-gated w2 loop at M=8 (c8 decode takes MMQ `ggml_moe_a8` since
+  `_gguf_moe_mmq_min_tokens()=5`; grid ~100 → +34.4 µs/layer) → **`428a312ace` gate `n_tokens ≥
+  128`** → rebuild `.so b2` → final c8 51.580 → 51.670 (+0.09 noise), decode bitwise-identical;
+  batch8-PPL set shift = QSA 3e-5 on near-tie tokens (**not w2**). **JIT caveat:** first >512-token
+  prefill per fresh process pays ≈757 ms one-time Triton compile (S2/P1 warm; attach warmed;
+  tooling fix queued).
+* **Round-6 parity — CROSSED:** pp4096 **2260.6/2190 = 1.032×** (1811.9 vs 1870.3 ms = **58.4 ms
+  FASTER**); S2 **1.031×**; **P1 2073.0/1728 = 1.20×**; pp512 **1181.6/857 = 1.38×**; decode
+  **1.21 / 1.29 / 1.42×** (`tp8final` basis). vs `tp8final`: prefill **+12.77 %**, TTFT@4096
+  **−231.3 ms**, S2 **−225.75 ms**, P1 **−7.66 s**, c1 +0.4 %, c8 −1.0 %. **T1 GDN chunk_h
+  negative/closed** (0.557–0.569 ms/layer; two dependent `tl.dot` chains ≈70 % at ~4.1 TF = 15 %
+  of 26.4 TF fp16 peak; single-tile +0.031, transposed +0.281, fp32 +0.51–1.31 ms/layer; two-level
+  scan rejected; HIP ceiling −6.5…−10.4 ms/36L → GDN ≈74 ms kernel-redesign-only, deprioritized).
+  **T4 glue negative/closed** (in-graph marginal 1.96 µs, not 4.1–4.5; c1 glue ≈1.6 ms real;
+  best fusion −0.405 ms c8 / 0 c1; c8 item = 4-row HC-chunk rejoin `torch.cat` 328.9/1.558 ms →
+  HC 8-row path). **Remaining (round-7):** MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP
+  ~121 ms/12L; HC 8-row/Q8 c8 path; HC epilogue fusions ~18–21 ms; GDN deprioritized; warmup
+  tooling + re-pin `quick_probe --check`. **No config/tile lever left.**
 
 ### ⑤ Memory fills — **CLOSED: 19 ms = 0.8 % of prefill (P4; L1 15 ms); the "fills dominate" trace is retracted**
 The earlier sub-budget here ("220 fills × 0.326 ms = 72 ms = 2.9 %") is **retracted**: it cited
@@ -1653,26 +1757,28 @@ the 96-chain transfer floor; the trace shows the device actually spends 6.07 / 7
 on collectives; **386 tok/s on the shipped MULTIVEC dense set**, 8/(9.22+11.51) — the row
 below);
 **~350–360 tok/s** once the dense term is charged at its measured kernel floor (4.6–5.1 ms).
-**Final measured state — round-5 canonical `tp8gdn` (HC + MoE two-phase + GDN overrides all
-adopted)**: **c1 17.957 ms, c8 51.532 ms (155.24 t/s agg), prefill_4096 2160.066 t/s / 1896.239 ms
-(attach), S2 4096/256 1895.6 ms (2160.8 t/s), TTFT@512 438.257 ms, P1 66 009.6 ms (1985.7 t/s)**
-— vs `tp8moe` 17.915 / 51.633 / 154.94 / 2137.91 / 1915.89 / 1914.15 / 438.73 / 66 577.8 →
-**prefill +1.04 % / −19.65 ms attach, S2 −18.55 ms, P1 −568.2 ms**, c1/c8 noise; vs `tp8repack`:
-**+3.32 % / −62.9 ms attach, S2 −62.3 ms, P1 −2128 ms**; vs fixed-base control (`iso-revert`)
-21.484 / 56.642 / 141.24 / 1668.3 / 2455.2 → **c1 −3.53 / c8 −5.11 ms, prefill +29.5 % / −559
-ms**; gate dedicated GREEN 07:21:07 (D 4–61), attach D-only flake waived, retry GREEN 07:21:53; decode unchanged within noise (c1 17.87–17.96, c8 51.53–52.48
-across rows). **Parity: pp4096 2160.066 vs 2190 = 0.986×** (~30 t/s / 1.4 % attach; 1896.2 vs 1870.3 ms); **S2 2160.8 vs 2190 = 0.987×** (1895.6 ms; vs older 1902 ms yardstick **1.003×**, 6.4 ms faster); `tp8moe` 0.976×/0.977×; `tp8hc` 0.968×;
-`tp8repack` 0.955×; **pp512 1168 vs 857 = 1.36×**; **pp131072 1986 vs 1728 = 1.15×**; **decode
-1.21 / 1.29 / 1.42×** (`tp8final` basis). **Round-5 L1:** `recompute_w_u` BK=BV=32 (−8.27 ms) +
-`chunk_o` 64x64x4 (−3.66 ms) = **−12.06 ms/prefill**, bitwise identical; **pinned-tile overrides
-are a third path** beside autotuner configs (−3.3 ms) and kernel redesign — the rev-5.21/5.24
-"GDN config ceiling −3.3 ms / kernel-redesign only" is narrowed accordingly; **residual ≈74 ms**
-at 1–3 TF (`recompute_w_u` ~20, `chunk_o` ~14, `chunk_h` ~22, rest ~17) is kernel-redesign
-territory. **QSA multi-row measured 1.02× — closed**, pinned-FLA measured away/optimal; **no
-further config/tile lever known**; remaining = GDN chunk_h/recompute remainder ~74 ms, hand-written
-QSA HIP/asm 39–78 ms/12L, MoE w2/w1 redesign (w1 ~51 % useful-byte roof 395 GB/s, w2 ~47 %
-358 GB/s), HC epilogue fusions (~18–21 ms, custom GEMMs). **Rows chain: `tp8final` → `tp8repack`
-→ `tp8hc` → `tp8moe` → `tp8gdn` (canonical). Open: kernel redesigns only.**
+**Final measured state — round-6 canonical `tp8k6f` (HC + MoE two-phase + GDN overrides + MoE w2
+expert-loop + QSA fulltail all adopted)**: **c1 17.942 ms (55.7 t/s), c8 51.670 ms (154.83 t/s
+agg), prefill_4096 2260.634 t/s / 1811.881 ms (attach), S2 4096/256 1813.25 ms (2258.9 t/s),
+TTFT@512 433.310 ms, P1 63 230.2 ms (2073.0 t/s)** — vs same-binary control `tp8k6fo` (19 vars)
+17.971 / 51.580 / 154.8 / 2158.765 / 1897.382 / S2 1895.0 / 66 035.5 → **S2 −81.75 ms, P1
+−2 805.3 ms, prefill +4.72 %, c1 −0.03, c8 +0.09 (noise)**; vs `tp8gdn`: prefill **+4.66 % /
+−84.36 ms**, S2 **−82.35 ms**, P1 **−2 779.4 ms**; vs fixed-base control (`iso-revert`) 21.484 /
+56.642 / 141.24 / 1668.3 / 2455.2 → **c1 −3.54 / c8 −4.97 ms, prefill +35.5 % / −643 ms**; gate
+GREEN; decode unchanged within noise. **Parity CROSSED: pp4096 2260.6/2190 = 1.032×** (1811.9 vs
+1870.3 ms = **58.4 ms faster**); **S2 1.031×**; **P1 2073.0/1728 = 1.20×**; **pp512 1181.6/857 =
+1.38×**; decode **1.21 / 1.29 / 1.42×** (`tp8final` basis). **Round-6 L1:** T3 w2 op-level −56.6
+ms/48L (bitwise) + T2 QSA −22.2 ms/12L = −78.8 ms sum → e2e −81.75/−85.5 = 104–108 % transfer;
+**c8 protected by the M≥128 gate** (`428a312ace`; first attempt +2.10 was the un-gated M=8 w2 loop;
+bitwise decode restored). **T1 GDN chunk_h negative/closed** (0.557–0.569 ms/layer; two dependent
+`tl.dot` chains ≈70 % at ~4.1 TF = 15 % of fp16 peak; HIP ceiling −6.5…−10.4 ms/36L; GDN ≈74 ms
+kernel-redesign-only, deprioritized). **T4 glue negative/closed** (in-graph marginal 1.96 µs, not
+4.1–4.5; c1 glue ≈1.6 ms real; best fusion −0.405 ms c8 / 0 c1; c8 item = 4-row HC-chunk rejoin
+`torch.cat` 328.9/1.558 ms → HC 8-row path). **Remaining (round-7 order):** MoE w1 expert-loop
+~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path; HC epilogue fusions ~18–21
+ms; GDN deprioritized; warmup tooling + re-pin `quick_probe --check` to `tp8k6f`. **No config/tile
+lever left; rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → `tp8gdn` → `tp8k6f`
+(canonical). Open: kernel redesigns only.**
 nodes + **5.95 kernel (465 GB/s)**; c8 50.47 = 11.22 AR + 9.22 HBM + 3.78 nodes + **26.24
 kernel (270 GB/s)**; build#2 map's c8 kernel block 32.05 (221 GB/s) → 26.24 (270 GB/s, −5.81);
 coherent family map: **hc 11.48, gemm_dense 9.24, norm_elem 5.75, moe 5.28 (routing-dependent),
@@ -1712,7 +1818,9 @@ c8 **52.195 ms (153.3 t/s aggregate)** — −3.62 / −4.45 ms vs the fixed con
 | HC is fp16-replicated (1.303 GB) | **high** — `ReplicatedLinear`/`disable_tp=True`, `quant_config=None`, required to make 20.15 GiB add up | HC could already be Q8 (then 0.65 GB and the step 0.8 ms faster) | worker-log param dtype/shape (`notes/30` "FP16 HC GEMV"; `notes/42` §7) |
 | **`tp8hc` — round-4 intermediate (HC only)** = c1 17.890 / c8 52.476 / agg 152.5 / prefill 2118.71 (attach 1933.25 ms) / S2 1927.4 ms (2125 t/s) / TTFT@512 445.60 / P1 67 115.1 ms (1953 t/s) — **HC combine_norm_fast adopted** | **high** — `results/scoreboard.csv` row `tp8hc` (gate GREEN, utc 2026-12-14T22:09:55Z = 06:09:55 +08), env_sha `a9c70667`, `.so ff25938d`, tree `8ff8970557`, KV 536,707; FINAL_ENV 15 vars + `VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST=1`; vs `tp8repack`: prefill **+1.34 % / −25.9 ms**, S2 **−30.5 ms**, P1 **−1022.9 ms (−1.50 %)**, c1 −0.07 / c8 +0.09 (noise); vs `iso-revert`: c1 −3.59 / c8 −4.17, prefill +27.0 % / −522 ms; **parity 0.968×** | **decode/c8 unchanged** (HC flag is prefill-only M≥128, bit-exact; c8 52.476 ≈ 52.382 noise); c8 52.195/52.382/52.476, AR 11.22, kernel 26.24, ceilings 433/391/~355–363; **P1 67 115.1 ms / 1953 t/s (pp131072 1.13×)**; **`tp8moe` measured, decision pending**; **B closed negative** | `hc-opt` `e621d34947`; `notes/42` §12; `lead` 06:10 |
 | **round-4 `tp8moe` (HC + MoE two-phase)** = c1 17.915 (55.8 t/s) / c8 51.633 (154.94 agg) / prefill **2137.908** (attach 1915.892 ms) / S2 **1914.15 ms** (2140.0 t/s) / TTFT@512 438.727 / P1 **66 577.8 ms** (1969.3 t/s) | **high** — `results/scoreboard.csv` row `tp8moe`, attach 06:23:45, gate GREEN, 17-var env, `.so _C 66b8fb133cef…` / `_rocm_C ff928eb5…` built from `a1b7c9e9da`,`d83cfd6d74`; vs `tp8hc`: prefill **+0.91 % (+19.2 t/s)**, TTFT@4096 **−17.36 ms**, S2 **−13.25 ms**, P1 **−537.3 ms (−0.80 %)**; c1 +0.02 / c8 −0.84 (rebuild noise); vs `tp8repack`: +2.26 % / −43.3 ms, S2 −43.8 ms, P1 −1560 ms | round-4 canonical; **superseded by `tp8gdn`** for prefill (decode basis unchanged); parity **0.977× S2 / 0.976× attach**; hairline miss waived; caveat old-vs-rebuilt `.so` | `moerepack` 06:30; `notes/33` §16.1–16.2; `notes/42` §12; `lead` 06:35 |
-| **round-5 canonical `tp8gdn`** = c1 17.957 / c8 51.532 (155.24 agg) / prefill **2160.066** (attach 1896.239 ms) / S2 **1895.6 ms** (2160.8 t/s) / TTFT@512 438.257 / P1 **66 009.6 ms** (1985.7 t/s) — **ADOPTED; canonical** | **high** — `results/scoreboard.csv` row 20; **Python-only override commit `07f9ce3d1c`, `.so 66b8fb13` unchanged (no rebuild drift)**; 19-var env = `tp8moe` 17 + `VLLM_GFX906_FLA_RECOMPUTE_TILE=32x32` + `VLLM_GFX906_FLA_CHUNK_O_TILE=64x64x4`; env_sha `17f12669`; tree `07f9ce3d1c`; KV 539,812; gate dedicated GREEN 07:21:07 (D 4–61), attach D-only flake waived, retry GREEN 07:21:53; vs `tp8moe`: prefill **+22.16 t/s (+1.04 %) / −19.65 ms TTFT@4096**, S2 **−18.55 ms**, P1 **−568.2 ms**; c1/c8 noise; vs `tp8repack`: +3.32 % / −62.9 ms attach, S2 −62.3 ms, P1 −2128 ms | **L1**: `recompute_w_u` BK=BV=32 (−8.27 ms) + `chunk_o` 64x64x4 (−3.66 ms) = **−12.06 ms/prefill**, **bitwise identical**; **pinned-tile overrides = third path** beside autotune configs (−3.3 ms) and kernel redesign — rev-5.21/5.24 "GDN config ceiling −3.3 ms" narrowed; residual ≈74 ms at 1–3 TF = kernel redesign; **parity 0.986× attach / 0.987× S2** (~23 t/s ≈ 22 ms wall); pp512 1.36×; pp131072 1.15×; decode 1.21/1.29/1.42× (`tp8final` basis); **no further config/tile lever known** | `moerepack` 07:20; `notes/33` §17; `logs/tp8gdn/`; `lead` 07:26; QM 07:26 |
+| **round-6 canonical `tp8k6f`** = c1 17.942 / c8 51.670 (154.83 agg) / prefill **2260.634** (attach 1811.881 ms) / S2 **1813.25 ms** (2258.9 t/s) / TTFT@512 433.310 / P1 **63 230.2 ms** (2073.0 t/s) — **ADOPTED; canonical** | **high** — `results/scoreboard.csv` row `tp8k6f`, gate GREEN 09:03:50, bin_stale=0; 21-var env = 19-var `tp8gdn` + `VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; `.so _C 45e121a9…` (b2) 131,500,568 B 08:47:51, `_rocm_C db821bb4…`, `_C_stable 8ac5b949…`, `_moe_C cc3d65da…`; tree `428a312ace` (M-gate ← `f5582a8af1` QSA ← `807ee3a83a` w2 loop); env_sha `56563a5d`; KV 536,707; vs control `tp8k6fo`: **S2 −81.75 ms (−4.31 %), P1 −2 805.3 ms (−4.25 %), prefill +4.72 %, c1 −0.03, c8 +0.09**; vs `tp8gdn`: prefill **+4.66 % / −84.36 ms**, S2 −82.35 ms, P1 −2 779.4 ms | **T3 w2 op-level −56.6 ms/48L** (3905.4→2726.6 µs/layer, bitwise `29b8c144…`; gate `ncols_y ≥ 1280` ⇔ M≥128); **T2 QSA fulltail −22.2 ms/12L** (1.18–1.19×, max abs 3.05e-5); transfer 104–108 %; c8 protected by M gate (first attempt +2.10 = un-gated M=8 loop; bitwise decode restored); JIT caveat ≈757 ms first >512-row prefill (warmup queued); **parity 1.032× attach / 1.031× S2 / P1 1.20× / pp512 1.38× / decode 1.21-1.29-1.42×**; no config/tile lever left | `notes/50`; `lead` 09:08; QM 09:12; scoreboard row `tp8k6f` |
+| **`tp8k6fo` — same-binary control (19 vars)** = c1 17.971 / c8 51.580 / prefill 2158.765 / TTFT@4096 1897.382 / S2 1895.0 / P1 66 035.5 — **control, gate GREEN** | **high** — same `.so b2`, 19-var `tp8gdn` env; ≡ `tp8gdn` within ±0.1 % → **no rebuild drift**; used for the clean same-binary Δ (above) | **control row**; not adopted (19-var env) | `notes/50` §3–§4; QM 09:12 |
+| **round-5 `tp8gdn`** = c1 17.957 / c8 51.532 (155.24 agg) / prefill **2160.066** (attach 1896.239 ms) / S2 **1895.6 ms** (2160.8 t/s) / TTFT@512 438.257 / P1 **66 009.6 ms** (1985.7 t/s) — **round-5 canonical; superseded** | **high** — `results/scoreboard.csv` row 20; Python-only `07f9ce3d1c`, `.so 66b8fb13` unchanged; env_sha `17f12669`; KV 539,812; gate dedicated GREEN 07:21:07, attach D-only flake waived, retry GREEN 07:21:53; GDN pinned-tile overrides −12.06 ms L1 / −18.55 ms S2 (bitwise); vs `tp8moe`: prefill **+22.16 t/s (+1.04 %) / −19.65 ms TTFT@4096**, S2 −18.55 ms, P1 −568.2 ms | **decode/c8 unchanged**; c8 52.195/52.382/52.476/51.532/51.670 across rows = rebuild/run noise; **parity 0.986×/0.987×**; superseded by `tp8k6f` for prefill | `moerepack` 07:20; `notes/33` §17; `notes/29` §Q; `lead` 07:26 |
 | **round-5 L1 — GDN pinned-tile overrides** | `recompute_w_u` BK=BV=32,w4,s2 **−8.27 ms** + `chunk_o` BK=64,BV=64,w4,s2 **−3.66 ms** = **−12.06 ms/×36 GDN layers** (additive −11.93 ≈ −12.06; round-CV 1 %), **bitwise identical** (0/3.15M, 0/98k); direct recompute 0.357 → 0.191 ms/layer; config space swept — w2/w8, BK/BV 128×64…32×64, chunk_o 128/w8/s1/3, chunk_h BV8/32/w2/w8/s1 all worse; kkt/merge64/solve16 no win | **high** — paired A/B 8 rounds × 3 reps (`scratch/gdn_r5/`), raw `results/kernel/moe/gdn-r5-20261215-0720/`; `notes/33` §17 (`07f9ce3d1c`); Python-only (`wy_fast.py` + `gfx906_pin.py` `_OVERRIDES`, startup witness "gfx906: FLA pin overrides active"); unset = byte-for-byte current | **adopted via `tp8gdn`**; mechanism = hardcoded call-arg BK/BV + pinned-first-config override, not autotuner search | `moerepack` 07:20; `notes/33` §17 |
 | dense weight-sharing is exhausted | **high** — `wide-gemv` L1 on the real shard mix: 9.38 → 5.07 ms (MULTIVEC), best wide 4.78, fork 4.60; e2e ≤0.5 ms after masking (`notes/43` §9) | a fused *grouped* GEMV could beat the read-once single-shape floor by raising waves (that is lever ②, not ①) | grouped-GEMV L1 then one e2e boot |
 | HC Q8 lever is closed (below gate, default-OFF) | **high** — `hc-opt` measured down 1.98×, up geometry-bound, chain −0.10 ms M=4 / −1.91 ms c8; below the 1.5/2 ms gates (`notes/42` §0/§10.5) | a fix path (split down/up + 8-row template, one more build) could reach −2.5…−4.5 ms; not attempted | `notes/42` §10.5 build + e2e |
@@ -2154,7 +2262,7 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | prefill | **prefill_4096 2090.69 t/s / 1959.16 ms** (attach), **S2 4096/256 1957.0 / 1958.8 ms (2093 t/s)**, TTFT@512 447.91 ms — vs `tp8final` 2004.68 / 2043.22 / 2039.0 / 462.02 → **+4.3 % / −84.1 ms (attach), S2 −81 ms, TTFT@512 −14.1 ms**; vs `iso-revert` 1668.27 / 2455.25 → **+25.3 % / −496 ms** | same |
 | decode | c1 **17.956** / c8 **52.382** / agg **152.7** vs `tp8final` 17.867 / 52.195 / 153.27 → **+0.09 / +0.19 ms = noise**; S2 decode 54.8/54.6 vs 54.53 unchanged | same |
 | parity | **pp4096 2093 vs llama.cpp 2190 = 0.955×** (was 0.92×); gap to 1902 ms yardstick **~55 ms** (S2 1957) / ~57 ms (attach 1959.2); old "2453 − (147+148+190+88)" and "2039 − (190+88)" arithmetic **superseded** | same; `notes/99` §18.3 |
-| remaining levers | *(rev 5.25 final: no config/tile-class lever left; pinned-tile overrides now measured too)* **round 5**: GDN overrides adopted (−12.06 ms L1 → −18.55 ms S2 / −568 ms P1); **round 4**: HC combine_norm + MoE two-phase adopted; **QSA multi-row** 1.02× closed; pinned FLA optimal; **remaining = kernel redesigns**: GDN chunk_h/recompute remainder ~74 ms at 1–3 TF, QSA hand-written HIP/asm 39–78 ms/12L, MoE w2/w1 redesign (w1 ~51 % useful-byte roof 395 GB/s, w2 ~47 % 358 GB/s), HC epilogue fusions ~18–21 ms; parity **0.986× attach / 0.987× S2** | `lead` 07:26; `notes/33` §15–§17; `notes/49` §7.1; `notes/42` §12; `notes/29` §Q |
+| remaining levers | *(rev 5.26 final: prefill parity crossed 1.032×/1.031×; no config/tile lever left)* **round 6 adopted**: MoE w2 expert-loop (op −56.6 ms/48L, bitwise; M≥128 gate) + QSA fulltail (−22.2 ms/12L); **round 5**: GDN pinned-tile overrides; **round 4**: HC combine_norm + MoE two-phase; **QSA multi-row** 1.02× closed; pinned FLA optimal; **remaining = kernel redesigns**: MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path (4-row HC-chunk rejoin cat 328.9/1.558 ms); HC epilogue fusions ~18–21 ms; GDN chunk_h deprioritized (HIP ceiling −6.5…−10.4 ms/36L; ≈74 ms at 1–3 TF); warmup tooling + re-pin `quick_probe --check` to `tp8k6f`; **parity 1.032× attach / 1.031× S2; P1 1.20×; pp512 1.38×; decode 1.21/1.29/1.42×** | `lead` 09:08; `notes/50` §5; `notes/33` §15–§17; `notes/49` §7.1/§8.2; `notes/42` §9/§12; `notes/29` §R |
 | c8 side | **unchanged** — repack is dense prefill only; decode keeps canonical layout: c8 52.195/52.382, AR 11.22, kernel 26.24, ceilings 433/391/~355–363; c1 unchanged | same; §5.2 |
 | B (QSA multi-row) | **open with bound unchanged** in this rev; L1 shot running; e2e boot if ≥1.25× → row for rev 5.20 | `lead` 05:20 |
 | pending | **P1 row** (reval2 confirm) | `lead` 05:20 |
@@ -2234,3 +2342,24 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | rows chain | `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → **`tp8gdn`** (canonical) | report; §1/§9 |
 | remaining | GDN chunk_h/recompute remainder ~74 ms at 1–3 TF; hand-written QSA HIP/asm (39–78 ms/12L); MoE w2/w1 redesign; HC epilogue fusions (~18–21 ms, custom GEMMs); **no config/tile path left** | this note §7④/§8 |
 | edits | rev-5.25 header; §0 items 4/5/6④; §7④ GDN clause + round-4/5 parity bullets; §8 final measured block; §9 `tp8gdn` canonical + `tp8moe` round-4 + round-5 L1 row + remaining row; evidence-base bullet (rows chain); A.5 rev-5.25; reproducer ROUND 5 + remaining. `tp8final` decode-basis stands; canonical → `tp8gdn` | — |
+
+
+
+#### Rev 5.26 (2026-12-15 09:10) — FINAL round 6: MoE w2 expert-loop + QSA fulltail adopted; canonical `tp8k6f`; prefill parity CROSSED
+
+| item | value | source |
+|---|---|---|
+| `tp8k6f` boot | 21-var env = 19-var `tp8gdn` + `VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; `.so _C 45e121a9…` (b2) 131,500,568 B 08:47:51, `_rocm_C db821bb4…`, `_C_stable 8ac5b949…`, `_moe_C cc3d65da…`; tree `428a312ace` (M-gate ← `f5582a8af1` QSA ← `807ee3a83a` w2 loop); env_sha `56563a5d`; KV 536,707; gate GREEN 09:03:50; bin_stale=0 | `lead` 09:08; QM 09:12; `notes/50` |
+| attach row | **c1 17.942 (55.7 t/s) / c8 51.670 (154.83 agg) / prefill_4096 2260.634 t/s / TTFT@4096 1811.881 ms / TTFT@512 433.310; S2 1813.25 ms = 2258.9 t/s; P1 63 230.2 ms = 2073.0 t/s** | same; scoreboard row `tp8k6f` |
+| control + Δ | `tp8k6fo` (same `.so b2`, 19 vars): 17.971 / 51.580 / 154.8 / 2158.765 / 1897.382 / S2 1895.0 / P1 66 035.5; gate GREEN; ≡ `tp8gdn` ±0.1 % (no rebuild drift) → **Δ S2 −81.75 ms (−4.31 %), P1 −2 805.3 ms (−4.25 %), prefill +4.72 %, c1 −0.03, c8 +0.09 (noise)**; vs `tp8gdn`: prefill +4.66 % / −84.36 ms, S2 −82.35 ms, P1 −2 779.4 ms | same |
+| T3 MoE w2 expert-loop | one block loads the 128-row w2 tile once and walks `CHUNK` token blocks (reload on `expert_ids` change; dot loop stops at real 3 K-blocks); probe 3.516 → 2.166 ms/layer; **op-level b2 M=4096: 3905.4 → 2726.6 µs/layer = −30.2 % = −56.6 ms/48L** (bitwise `29b8c144…` over 104.86M half); M=512 664.5 → 620.6 (−2.1 ms/48L, bitwise); M=8 88.3 → 88.0 gated off (bitwise `2aeef882…`); gate `ncols_y ≥ 1280` ⇔ M≥128; csrc `moe.cuh` +180 lines `807ee3a83a` | `notes/50` §0/§2; QM 09:12 |
+| T2 QSA fulltail | `_qsa_ft_prefill_kernel` (unmasked K/V loads, no block-table gather, no validity clamps; 735 vs 1117 static instructions; 239 VGPR, 0 spills, 4 programs/CU): 11.87–11.96 → 10.03–10.10 ms/layer = **−1.85 ms/layer = −22.2 ms/12L (1.18–1.19×)**; numerics max abs 3.05e-5 / mean 2e-9 (two unmasked steps bitwise); Python-only `f5582a8af1` | `notes/50` §0/§2; `notes/49` §8.2 |
+| L1 → e2e transfer | T3 100 % (op-level −56.6) + T2 −22.2 = −78.8 ms sum → e2e **−81.75 ms (S2) / −85.5 ms (prefill_4096) = 104–108 % transfer**; additivity ~100 %; T2 ~100 % | `notes/50`; this note §7④/§8 |
+| c8 gate story | first attempt `tp8k6` c8 53.64 (+2.10) = un-gated w2 loop at M=8 (c8 decode takes MMQ `ggml_moe_a8` since `_gguf_moe_mmq_min_tokens()=5`; grid ~100 → +34.4 µs/layer) → **fixed by `428a312ace` gate `n_tokens ≥ 128` (prefill only)**; rebuild → `.so b2`; final c8 51.580 → 51.670 (+0.09 noise), decode bitwise-identical; batch8-PPL set shift = QSA 3e-5 near-tie tokens (**not w2**) | `notes/50` §3–§4; QM 09:12 |
+| JIT caveat | first >512-token prefill per fresh process pays ≈**757 ms** one-time Triton compile of `_qsa_ft_prefill_kernel` (first-attempt attach 1544.7 t/s polluted; warm 2267.8; final 2260.6); S2/P1 warm; warm-up tooling fix queued | `notes/50` §3; `notes/49` §8.2 |
+| T1 GDN chunk_h — negative | 0.557–0.569 ms/layer (×36 = 20.1–20.5; trace 0.617/22.2); 48 programs/60 CUs, 1 block/CU, 64 chunks; all Triton rewrites neutral/slower (single-tile +0.031 → +1.1 ms; transposed +0.281 → +10.1; fp32 +0.51–1.31 → +18–47); two dependent `tl.dot` chains ≈70 % of kernel at ~4.1 TF = 15 % of 26.4 TF fp16 peak; two-level scan rejected (affine recurrence, K×K ≥2× work vs 1.25× fill); HIP ceiling −6.5…−10.4 ms/36L → **deprioritized; GDN ≈74 ms kernel-redesign-only** | `notes/50` §0; `moerepack` 09:00 |
+| T4 glue — negative | census 76 rows (1996 c1 / 3003 c8); **in-graph glue-launch marginal 1.96 µs** (dense mixed graph; 1.81 back-to-back), not the 4.03–4.09 trace → **corrects §7②'s "811 × 4.2 µs" (~2× overstatement)**; c1 glue ≈1.6 ms real, epilogue-able ≈0.9 ms; best fused chain 2.17 vs 5.39 µs/chain → −0.405 ms c8 / 0 c1 (bitwise); best c1 epilogue ≈ −0.16 ms → not funded; only >1 ms c8 item = 4-row HC-chunk rejoin `torch.cat` (328.9 calls, 1.558 ms) → HC 8-row path, round-7 −0.9…−1.0 c1 / −1.5…−2.0 c8 | `notes/50` §0; `kernel-fusion` 09:00; `notes/42` §9 |
+| parity | **CROSSED: pp4096 2260.6/2190 = 1.032×** (1811.9 vs 1870.3 ms = 58.4 ms faster); **S2 1.031×**; **P1 2073.0/1728 = 1.20×**; pp512 **1181.6/857 = 1.38×**; decode **1.21 / 1.29 / 1.42×** (`tp8final` basis); vs `tp8final`: prefill +12.77 %, TTFT@4096 −231.3 ms, S2 −225.75 ms, P1 −7.66 s, c1 +0.4 %, c8 −1.0 %; progression 0.955× → 0.968× → 0.976× → 0.986×/0.987× → **1.032×/1.031×** | report; this note §7④/§8 |
+| remaining (round 7) | MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path (4-row HC-chunk rejoin cat 328.9/1.558 ms); HC epilogue fusions ~18–21 ms; GDN deprioritized; warmup tooling + re-pin `quick_probe --check` to `tp8k6f`; **no config/tile lever left** | `notes/50` §5; QM 09:12 |
+| rows chain | `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → `tp8gdn` → **`tp8k6f`** (+ same-binary control `tp8k6fo`; diagnostics `tp8k6off`/`tp8k6` on b1) | report; §1/§9 |
+| edits | rev-5.26 header; §0 items 4/5/6④; §7② T4 calibration; §7④ round-6 bullets; §8 final measured block; §9 `tp8k6f` canonical + `tp8k6fo` control + `tp8gdn` round-5 + remaining rows; evidence-base bullet (rows chain); A.5 rev-5.26; reproducer ROUND 6. `tp8final` decode-basis stands; canonical → `tp8k6f` | — |
