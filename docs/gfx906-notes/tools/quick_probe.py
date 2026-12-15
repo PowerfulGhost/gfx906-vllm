@@ -188,32 +188,35 @@ CELL_TIMEOUT_S = {"dec_c1": 120, "prefill_4k": 180, "dec_c8": 300}
 # Reference numbers a NO-OP change must reproduce (used only with --check).
 # Sources: notes/99_FINAL_REPORT.md section 15.1/15.2 (post-cliff-fix mission targets).
 REF = {
-    # Reference = scoreboard row `tp8k7hc` (2026-12-15T02:49:47Z / 10:49 +08, the round-7
-    # canonical config: 22-var env = 21-var tp8k6f env + VLLM_QWEN4EXP_HC_MIX_OUT=1
-    # (out-param HC mix, default OFF), .so b3 bf982021, tree b34dc56dd8 (docs-only after
-    # 5e73433462), env_sha 836f9f04, KV 537,151).  Re-pinned at the round-7 close-out
-    # (2026-12-15 11:03) with +-2.5 % point tolerances and the c8 band 49.2-50.9 ms
-    # (canonical c8 49.889; tp8k7f 50.247 in band; control tp8k7fo 51.662 and old
-    # tp8k6f 51.670 now fail by design).
-    # The old kfusion-gdn / two-flag / pre-MULTIVEC rows are different configs:
-    # reproduce them with --no-levers / --no-gdn / --no-multivec and compare
-    # WITHOUT --check (they fail these windows by design, e.g. 21.43 / 55.58).
-    # Rows that FAIL by design: `tp8k6fo`/`tp8gdn`/`tp8moe`/`tp8hc`/`tp8repack`/
-    # `tp8final`/`tp8k6off` (prefill 2-7 % low); `tp8k7fo`/`tp8k6f`/`tp8k6` (c8 band, old
-    # configs); `tp8k7f` passes (prefill 2257.4, c8 50.247) — it is the w1+HC diagnostic
-    # row, not canonical.
+    # Reference = scoreboard row `tp8k8qhipf` (2026-12-15T06:01:08Z / 14:01 +08, the round-8
+    # canonical config: 25-var env = 22-var tp8k7hc env + VLLM_GFX906_MOE_W1_LOOP=192 +
+    # VLLM_QWEN4EXP_HC_MIX_FAST=1 + VLLM_GFX906_QSA_PREFILL_HIP=1, env_sha b5a6ec11;
+    # .so b6: _C ba42c70efd / _rocm_C 32862d7634 (anchor c2d3f60a7e = b5 + int64 QSA-HIP fix
+    # 130a16aefd), tree 92875c16ce (docs-only after), KV 537,151; c8 44.91 / agg 178.1 /
+    # prefill_4096 2437 t/s / TTFT@4096 1680.8 ms / t512 430.5 ms / S2 1683.15 / P1 ~58.9 s).
+    # Re-pinned at the round-8 close-out (2026-12-15) with +-2.5 % point tolerances,
+    # prefill +-2.0 % (so the QSA-off rows fail the prefill floor by design) and the c8 band
+    # 43.8-45.6 ms (canonical c8 44.91; same-decode-config rows tp8k8fast2 44.72 /
+    # tp8k8fast 45.48 / tp8k8qhipfo 45.01 in band; control tp8k8df 50.61, tp8k8w1f 50.04,
+    # tp8k8dall 45.72 fail by design).
+    # Rows that FAIL by design: `tp8k8qhipfo` (b6 24-var control, QSA off: prefill 2376.5 <
+    # 2388); `tp8k8fast2`/`tp8k8fast`/`tp8k8w1f`/`tp8k8w1fo`/`tp8k8df` (prefill 2372-2376,
+    # no QSA; df/w1f/w1fo also c8 50+); `tp8k8dall` (c8 45.719 > 45.6, C/A/B withheld);
+    # the older `tp8k7*`/`tp8k6*` rows.  The prefill floor (2388) separates the 25-var
+    # QSA-on canonical from the 24-var QSA-off control; c8/agg separate the decode config
+    # (HC fast on) from the 23-var control (tp8k8df 50.61).
     # c8 is a band: timing is trusted only after the batch-8 decode numerics gate
-    # is GREEN (notes/38 §11).
-    "step_c1_ms": dict(ref=17.892, tol=0.025,
-                       source="tp8k7hc reference row (scoreboard 2026-12-15T02:49:47Z; c1 noise +-0.05 ms)"),
-    "step_c8_ms": dict(lo=49.2, hi=50.9,
-                       source="tp8k7hc reference (c8 49.889 ms; tp8k7f 50.247 in band; old tp8k7fo 51.66 / tp8k6f 51.67 fail by design; noise +-0.3 ms)"),
-    "agg_c8_tok_s": dict(lo=8000.0 / 50.9, hi=8000.0 / 49.2,
-                         source="derived from the step_c8 band: 157.2-162.6 tok/s (160.36 at 49.889)"),
-    "prefill_4096_tok_s": dict(ref=2260.342, tol=0.025,
-                               source="tp8k7hc reference row (prefill 2260.34; boot noise +-0.5 %; tp8k6fo 2158.8 / tp8gdn 2160.07 fail by design)"),
-    "ttft_512_ms": dict(ref=432.708, tol=0.025,
-                        source="tp8k7hc reference row (432.71 ms; tp8k7fo 438.8 / tp8gdn 438.26 fail by design)"),
+    # is GREEN (notes/38 §11, §13.12).
+    "step_c1_ms": dict(ref=17.95, tol=0.025,
+                       source="tp8k8qhipf canonical row (scoreboard 2026-12-15T06:01:08Z; c1 noise +-0.05 ms; tp8k8qhipfo 17.922, tp8k8fast2 17.924)"),
+    "step_c8_ms": dict(lo=43.8, hi=45.6,
+                       source="tp8k8qhipf reference (c8 44.91 ms; tp8k8fast2 44.72 / tp8k8fast 45.48 / tp8k8qhipfo 45.01 in band; tp8k8df 50.61 / tp8k8w1f 50.04 / tp8k8dall 45.72 fail by design; noise +-0.4 ms)"),
+    "agg_c8_tok_s": dict(lo=8000.0 / 45.6, hi=8000.0 / 43.8,
+                         source="derived from the step_c8 band: 175.4-182.6 tok/s (178.1 at 44.91)"),
+    "prefill_4096_tok_s": dict(ref=2437.0, tol=0.020,
+                               source="tp8k8qhipf canonical row (prefill 2437; boot noise +-0.5 %; QSA-off rows 2372-2376.5 fail by design; tp8k8qhipfo control 2376.48 is QSA-off)"),
+    "ttft_512_ms": dict(ref=430.5, tol=0.025,
+                        source="tp8k8qhipf canonical row (430.5 ms; tp8k8qhipfo 429.7; noise +-0.5 %)"),
 }
 
 CSV_COLS = [
@@ -1749,11 +1752,11 @@ def self_test() -> int:
         ck("no meta -> unknown", parse_capture({}) == "unknown")
 
         # (6) --check reference detector (in-process, no extra measurement)
-        # reference = tp8k7hc row: 17.892 / 49.889 / 160.36 / 2260.342 / 432.708
-        ref_fields = {"step_c1_ms": 17.892, "step_c8_ms": 49.889,
-                      "agg_c8_tok_s": 8000.0 / 49.889,
-                      "prefill_4096_tok_s": 2260.342, "ttft_512_ms": 432.708}
-        ck("--check passes on the tp8k7hc reference row",
+        # reference = tp8k8qhipf row: 17.95 / 44.91 / 178.1 / 2437 / 430.5
+        ref_fields = {"step_c1_ms": 17.95, "step_c8_ms": 44.91,
+                      "agg_c8_tok_s": 8000.0 / 44.91,
+                      "prefill_4096_tok_s": 2437.0, "ttft_512_ms": 430.5}
+        ck("--check passes on the tp8k8qhipf reference row",
            check_reference(dict(ref_fields), 0.10) == 0)
         env_def = matrix_env()
         ck("default boot env has MULTIVEC=1",
@@ -1790,23 +1793,44 @@ def self_test() -> int:
            label_from_env(matrix_env(False, False, True)) == "probe-gdn")
         ck("label_from_env: bare base -> probe",
            label_from_env(MATRIX_ENV) == "probe")
-        for name, band_val in (("band lo 49.2ms", 49.2),
-                               ("tp8k7hc 49.889ms", 49.889),
-                               ("band hi 50.9ms", 50.9),
-                               ("tp8k7f 50.247ms", 50.247)):
+        for name, band_val in (("band lo 43.8ms", 43.8),
+                               ("tp8k8qhipf 44.91ms", 44.91),
+                               ("tp8k8fast2 44.717ms", 44.717),
+                               ("tp8k8fast 45.484ms", 45.484),
+                               ("tp8k8qhipfo 45.009ms", 45.009),
+                               ("band hi 45.6ms", 45.6)):
             ff = dict(ref_fields)
             ff["step_c8_ms"] = band_val
             ff["agg_c8_tok_s"] = 8000.0 / band_val
             ck(f"--check accepts c8 {name}",
                check_reference(ff, 0.10) == 0)
-        for name, bad_val in (("qsa-maxm 54.6ms", 54.6),
-                              ("kfusion-gdn 55.58ms", 55.58),
+        for name, bad_val in (("tp8k8dall 45.719ms", 45.719),
+                              ("tp8k8w1f 50.041ms", 50.041),
+                              ("tp8k8df 50.609ms", 50.609),
+                              ("qsa-maxm 54.6ms", 54.6),
                               ("iso-revert 56.64ms", 56.64),
                               ("pre-adoption 60.0ms", 60.0)):
             ff = dict(ref_fields)
             ff["step_c8_ms"] = bad_val
             ff["agg_c8_tok_s"] = 8000.0 / bad_val
             ck(f"--check rejects old-config c8 {name}",
+               check_reference(ff, 0.10) == 5)
+        # prefill floor: 2437 +-2.0 % separates the 25-var QSA-on canonical from
+        # the 24-var QSA-off control (tp8k8qhipfo 2376.5) and the b5 rows (2372-2376)
+        for name, pf_val in (("tp8k8qhipf 2437", 2437.0),
+                             ("-2% edge 2388.3", 2388.3),
+                             ("+2% edge 2485.7", 2485.7)):
+            ff = dict(ref_fields)
+            ff["prefill_4096_tok_s"] = pf_val
+            ck(f"--check accepts prefill {name}",
+               check_reference(ff, 0.10) == 0)
+        for name, pf_val in (("tp8k8qhipfo control 2376.481 (QSA off)", 2376.481),
+                             ("tp8k8fast2 2372.242 (QSA off)", 2372.242),
+                             ("tp8k7hc old 2260.342", 2260.342),
+                             ("2x prefill regression 1218.5", 1218.5)):
+            ff = dict(ref_fields)
+            ff["prefill_4096_tok_s"] = pf_val
+            ck(f"--check rejects prefill {name}",
                check_reference(ff, 0.10) == 5)
         ck("kfusion-gdn row (21.43/55.58/1666.5/492.6) fails new windows",
            check_reference({"step_c1_ms": 21.433, "step_c8_ms": 55.58,
