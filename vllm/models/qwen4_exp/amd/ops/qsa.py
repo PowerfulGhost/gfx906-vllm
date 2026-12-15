@@ -1685,6 +1685,27 @@ def qsa_select_paged_tokens(
     return out
 
 
+_QSA_HIP_GATE_LOGGED = False
+
+
+def _gfx906_qsa_hip_op():
+    """Lazily load `_rocm_C` and return the qsa_prefill_hip op (or None).
+
+    Engine worker processes do not import `vllm._rocm_C` eagerly (only some
+    RDNA/gfx906 code paths do), so `torch.ops._rocm_C` may be absent even on a
+    binary that has the op.  Importing it here registers the namespace; the
+    import is cached in sys.modules and only attempted when the HIP flag is on
+    and the gfx906 prefill shape gate matches.  Returns None when the binary
+    predates the op (or the import fails) so the caller falls back to the
+    Triton fulltail path.
+    """
+    try:
+        import vllm._rocm_C  # noqa: F401  (registers torch.ops._rocm_C)
+    except Exception:
+        return None
+    return getattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip", None)
+
+
 def _qsa_prefill_narrow_tile(
     base_programs: int, group_size: int, block_m: int
 ) -> tuple[int, int] | None:
@@ -2051,18 +2072,34 @@ def qsa_sparse_paged_attention(
     # and may hand q/output/metadata as views, so the call below normalizes
     # them (as_strided for the unused singleton stride, .contiguous() only
     # when needed; q/output strides are passed to the kernel).
-    gfx906_prefill_hip = (
-        gfx906_prefill_shape
-        and os.getenv("VLLM_GFX906_QSA_PREFILL_HIP", "0") == "1"
-        and indices.dtype == torch.int32
-        and block_table.dtype == torch.int32
-        and token_to_req.dtype == torch.int32
-        and query_positions.dtype == torch.int64
-        and k_cache.stride(3) == 1
-        and v_cache.stride(0) == k_cache.stride(0)
-        and v_cache.stride(1) == k_cache.stride(1)
-        and hasattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip")
-    )
+    gfx906_prefill_hip = False
+    if gfx906_prefill_shape and os.getenv("VLLM_GFX906_QSA_PREFILL_HIP", "0") == "1":
+        hip_op = _gfx906_qsa_hip_op()
+        gfx906_prefill_hip = (
+            hip_op is not None
+            and indices.dtype == torch.int32
+            and block_table.dtype == torch.int32
+            and token_to_req.dtype == torch.int32
+            and query_positions.dtype == torch.int64
+            and k_cache.stride(3) == 1
+            and v_cache.stride(0) == k_cache.stride(0)
+            and v_cache.stride(1) == k_cache.stride(1)
+        )
+        global _QSA_HIP_GATE_LOGGED
+        if not _QSA_HIP_GATE_LOGGED:
+            _QSA_HIP_GATE_LOGGED = True
+            print(
+                "[qsa] gfx906 HIP prefill gate:"
+                f" op={hip_op is not None} dtypes="
+                f"{(indices.dtype, block_table.dtype, token_to_req.dtype, query_positions.dtype)}"
+                f" k_strides={tuple(k_cache.stride())} v_strides={tuple(v_cache.stride())}"
+                f" v_minus_k={v_cache.data_ptr() - k_cache.data_ptr()}"
+                f" contig=(q:{q.is_contiguous()},out:{out.is_contiguous()},idx:{indices.is_contiguous()},"
+                f"bt:{block_table.is_contiguous()},t2r:{token_to_req.is_contiguous()},"
+                f"qp:{query_positions.is_contiguous()})"
+                f" -> {'HIP' if gfx906_prefill_hip else 'Triton-fallback'}",
+                flush=True,
+            )
     fuse_inverse_rht = (
         is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
     )
