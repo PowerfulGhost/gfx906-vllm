@@ -696,3 +696,49 @@ main FULL `2/2+8/8`, spec prefill FULL `8/8`, decode FULL `7/7`, zero PIECEWISE;
   run an MTP-aware gate (D fail only on <3, or token-equality vs the non-MTP reference) and make
   quick_probe's c8 stall guard MTP-aware (`STALL_MS=200` unchanged; timing here came from `l3_e2e`
   cells, not quick_probe). Re-verify after any engine rebuild — one boot, binary `ff25938d2c7d`.
+
+---
+
+## 8. Round-8b addendum — the M=9–24 verify cliff priced; MTP-c8 stays closed
+
+Owner: `wide-gemv`, 2026-12-15 11:25–~13:00. Deliverables: `scratch/k8_mtp/{cliff_pricing.md,
+l1.csv, result.md}`. No tree change, no rebuild; `_C.abi3.so` unchanged (`bf98202199a5…`).
+
+1. **The cliff is one dense-Q8 switch plus row-proportional per-token work.** At M≥9
+   (`_mmvq_safe_batch=8`) dense Q8_0 runs the canonical 128×64 MMQ tile (repack default OFF;
+   GDN grouped-MMVQ and fp16 small-M GEMV are ≤8 rows). `mul_mat_q` computes all 64 token columns
+   with clamped indices and loads 128 rows, so on TP8 shards it costs **~0.20–0.26 ms per launch,
+   M-independent** (N=6 as expensive as N=1280; lm_head 4.84/4.81/4.97 ms at M=8/16/64). **374 Q8
+   dense launches ⇒ 65.2 ms at M=9–24 vs 5.1 ms at M=8** (L1 M=24 on the exact TP8 shapes:
+   `results/kernel/k8mtp-M24/l1_q8_0.csv`; GDN `in_proj_a/b` 6×2560 = 72 × 0.2595 = 18.7 ms;
+   shared-expert up/gate 96 × 0.203 = 19.5 ms; GDN qkv 7.6; gate 7.5; QSA kv 4.8; q 2.6; down 2.6;
+   o 0.8; lm_head shard 0.6; PLE 0.5).
+2. **M=24 verify step = 221.3 ms measured** (tpot 100.99 × L 2.19): dense 65 + HC 4-row×6 chunks
+   22.7 + MoE 240 routes ~22 + AR 24-row 8 + fp16 out-proj/BF16 indexer/F32 router/MTP draft ~12
+   + **row-proportional per-token rest ~83**. The two step anchors (c3 136.8, c8 221.3) fit the
+   same model (c3: 65+11+8+30+7+8 ≈ 129). **Non-dense = 221.3 − 65.2 = 156.1 ms measured by
+   subtraction**, so the verdict does not depend on the rest split.
+3. **Projection (tokens/step 17.52 = 8×L; base c8 49.889 ms / 160.36 t/s `tp8k7hc`):** today
+   ~79 t/s; **dense fixed to 8–15 ms → 164–171 ms → 102–107 t/s (−33…−36 %)**; + HC 8-row/Q8 →
+   ~148–165 → 112–118; + MoE dedup → ~144–161 → 116–122; + rest cut to 60 ms → ~127–145;
+   MTP-leg gate (agg ≥ 190) needs **step ≤ 92 ms ⇒ rest ≤ ~36 ms at 24 rows (2.3× cut)**.
+   A production-GEMM reference (rocBLAS fp16 on pre-dequantised weights) costs **25.9 ms** for the
+   same 374 launches at M=24 — the floor is ~15–25 ms, not 8.5–10.
+4. **Verdict: report-and-stop on the MTP-c8 / wide-M kernel.** The cliff is real but fixing it
+   only removes ~29 % of the step; MTP processes 24 rows for 17.52 accepted tokens (1.37
+   rows/token vs 1 non-MTP) → +37 % per-token work and 3× MoE route bytes, while non-MTP c8
+   already reads every dense weight once per 8 rows. MTP wins only at c1/c2 (verify 3/6 rows,
+   inside the fast band) where the non-MTP baseline is the naive 1–2-row path — **c1/c2-only
+   serving profile stands; not a throughput config.** A default-OFF `C_WIDEMM` candidate (16-row ×
+   M-token LDS-tiled kernel, bitwise vs scalar ref) measured 28.3 ms at M=24 (2.3× MMQ, staging-
+   bound; not landed). No base-c8 side-win (`C_WIDE8V4` M=8 = 4.78 vs multivec 5.07 ms L1).
+5. **Next track (not dense):** GDN multi-token decode (`dec_v2` is `tokens == 1` only; M≥2 serial
+   per-column) is the largest row-proportional block and would help non-MTP c3–c8 too; then
+   QSA/indexer/glue (lever ④). If that lands, the dense cliff (65 ms) becomes the next bottleneck
+   and the `C_WIDEMM` design (coalesced staging) is the ready answer.
+6. **`tp8k8mtp` profile row** (22-var `tp8k7hc` env + MTP n2 + `Q8_0_with_mtp_layer`, canonical
+   stays `tp8k7hc`): expected c1 ~74–75 t/s, c2 ~90 agg, c3 ~45 agg, c8 ~79–80 agg (step ~221 ms),
+   gate `RED (D-only upper-bound; A/B/C/E/G GREEN; no 1–3 corruption signature; MTP
+   later-divergence)` — hold trigger C (batch-8 PPL) must be GREEN; if C RED or any 1–3
+   divergence the row is void. `mtpwt` eager+WEDGE_TRACE boot measures the rest split
+   (documentation; not a verdict input). Results are filled in `scratch/k8_mtp/result.md` §5.
