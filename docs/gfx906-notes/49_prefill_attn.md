@@ -1128,14 +1128,32 @@ stay `int` (2,924,544 fits); wrapper check → int64 sanity (strides ≤ INT_MAX
 `max_base >= 0`, `max_base + 1024 < 2^40`) printing shape/strides/page_size/
 max_base; Python gate unchanged (no extra bound with 64-bit bases). Kernel
 otherwise identical to the benchmarked w4pf; **105 VGPR (+1), 0 spill, 6528 B
-LDS, occupancy 2 waves/SIMD** (same 2 blocks/CU = 8 warps). Verified by a
-standalone engine-geometry probe (`scratch/k8_qsa_h2/engine_geom_probe.py`:
-1199×448, strides (2924544,512,256,1), block_table pages 0..9 → physical
-blocks [0,1,2,3,4,1198,1100,900,800,735] so max referenced base = 3.50e9 >
-int32; vs Triton fulltail; fp32 ref 13 rows incl. rows that use the high
-blocks; determinism; alternating timing) — results in §10.6 / b6.
+LDS, occupancy 2 waves/SIMD** (same 2 blocks/CU = 8 warps). **Verified:**
+(a) HIPified TU compile check with the exact `_rocm_C` build flags → RC 0, 0
+errors, 1.65 MB object (`scratch/k8_qsa_h2/verify_hipified.sh`);
+(b) **engine-geometry probe** (`engine_geom_probe.py`, dev 1, 13:27, standalone
+`libqsa_enggeom.so` vs the Triton fulltail): **1199 blocks × 448, strides
+(2,924,544, 512, 256, 1)**, block_table pages 0..9 → physical blocks
+[0,1,2,3,4,**1198**,1099,900,800,**735**] → **max referenced token base =
+3,503,832,576 elements (7.01 GB) > 2^31**; numerics: **H vs T max_abs
+1.221e-04 / mean 8.43e-08; vs fp32 ref (13 rows incl. 2100/3000/4095, which
+use the high blocks): Triton 7.044e-05, HIP 7.044e-05** (identical);
+**timing: Triton 10.029 ms (CV 0.06 %) | HIP 5.807 ms (CV 0.29 %) | 1.727× |
+Δ −4.222 ms/layer** (vs 5.81/10.06 at synthetic geometry → int64 base ≈ free).
+First probe attempt at 13:26 was invalid (my probe's ctypes call passed an
+extra `rows` arg, shifting page_size/topk → garbage + 1.59 ms); fixed & re-ran
+13:27; JSON/log hold the valid run. b6 rebuild + pair remain the round-9
+first item.
 
 ### 10.6 Outcome: deferred to round 9 (QSA-HIP wired but NOT adopted in round 8)
+
+**Round-8 closing state (13:30): `130a16aefd` (int64 fix) verified by HIPified
+TU compile + engine-geometry probe (above); b6 = b5 + `130a16aefd` + pair
+`tp8k8qhipfo`/`tp8k8qhipf` queued as the round-9 first item. The in-engine
+op A/B at synthetic geometry is already PASS (T 10.061 / H 5.812 ms/layer =
+1.731×; H vs T 2.44e-4; vs ref 4.657e-5 both; self-checks all green); the
+engine e2e prefill leg is the only unproven part.**
+
 
 **QSA-HIP is wired behind `VLLM_GFX906_QSA_PREFILL_HIP=1` (default OFF) and
 excluded from the canonical env; canonical stays the 26-var b5 row** (23-var +
