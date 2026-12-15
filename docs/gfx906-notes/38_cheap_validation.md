@@ -357,8 +357,10 @@ are **not** appended to the scoreboard as OK rows.
 55.58 ms, build `b4fe2226cb37`). **Round-2 reference row = `tp8final`** (scoreboard
 2026-12-15T04:12, FINAL bundle env + split grid, build `ff25938d2c7d`, `bin_stale=0`,
 `build_commit=d8c175c0f`, sha `551bce3909b0`, `env_sha=a9cee315`, KV **589,491**,
-capture `[1,2,3,4,5,6,7,8]`, `Using []`; the **current canonical row is `tp8gdn`** — §12 round-5
-supplement / `notes/29` §Q — and the `--check` pin is now `tp8gdn`'s numbers, below):
+capture `[1,2,3,4,5,6,7,8]`, `Using []`; the **round-5 canonical row was `tp8gdn`** — §12 round-5
+supplement / `notes/29` §Q — and the **round-6 canonical is `tp8k6f`**; the `--check` pin is
+`tp8k6f`'s numbers since the round-6 close-out (09:10; table below = round-5 snapshot, §12 round-6
+block = current):
 
 | field | `tp8final` | `iso-revert` control (same build, two-flag, `--no-levers`) |
 |---|---|---|

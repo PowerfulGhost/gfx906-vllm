@@ -141,8 +141,12 @@ the gate only prefills ≤512-token prompts (narrow path); S2's discarded warmup
 1810.2 = rep1 1812.5). The warm re-attach (08:39:51) gives the clean 2267.8 t/s / 1806.1 ms. **A
 fresh process's first >512-token prefill pays ≈0.76 s** (not warmed by `qwen_triton_warmup`); in the
 matrix the S2/P1 cells are warm and the attach cell is warmed by a 1024-token request from boot 2 on.
-**c8 +2.08 ms is NOT JIT/noise/routing**: it reproduced at 53.643 on the warm re-attach; mechanism =
-the w2 loop at M=8 (MMQ path, `num_tokens >= 5`); fixed by the M gate.
+**c8 +2.08 ms is the w2 loop at M=8 — not JIT** (it reproduced at 53.643 / 53.665 on the warm
+re-attach). Op-level M=8 87.2 → 121.6 µs/layer = +34.4 µs × 48 = **+1.65 ms accounts for 79 % of the
++2.08 ms; the residual +0.43 ms is unallocated** — routing is *not* excluded: the b1 pair is also
+control-pre-T2 vs treatment-post-T2 (T2's 3e-5 prefill numerics flip decode tokens and move the c8
+cell ±1–2 ms), while the b2 pair (+0.09, bitwise-identical decode) shows the gated config restores
+it. Fixed by the M gate.
 
 ---
 
@@ -168,7 +172,14 @@ db821bb446dcf082…`, `_C_stable 8ac5b949149dffae…`, `_moe_C cc3d65da65eb432d�
 | env_sha / bin / sha | 17f12669 / 45e121a9 / 428a312ace | 56563a5d / 45e121a9 / 428a312ace | — |
 
 **Acceptance (pre-registered, same binary): ΔS2 ≤ −55 ms ✓ (−81.75); |Δc8| ≤ 0.3 ms ✓ (+0.09); ΔP1 ≤
-−1500 ms ✓ (−2805) → ADOPT BOTH → canonical `tp8k6f`** = 21-var env (19-var `tp8gdn` FINAL_ENV +
+−1500 ms ✓ (−2805) → ADOPT BOTH → canonical `tp8k6f`**. **Pre-registration provenance:** the 3-leg
+rule was stated in the lead briefs at 08:19–08:20 (the comparator `scratch/k6_moe/k6_compare.py` was
+created 08:14:32 and already carried the 3-leg acceptance in port-moe's 08:19 report; it was last
+edited 09:07:47, after the row, for the final compare) — i.e. **before the treatment boot at
+08:30:21**: `ΔS2 ≤ −55 → adopt both; (−55, −30] → adopt T3 only; > −30 → investigate`, plus
+`|Δc8| ≤ 0.3 ms` and `ΔP1 ≤ −1500 ms`; T2's L1 gate miss (−22.2 vs −25 ms) was recorded as a miss
+and adopted on the S2 arm, not as an L1 pass. (Retro-5 audit correction: the earlier wording
+"encoded in k6_compare.py (mtime 08:18)" was wrong — the file's modify time is 09:07:47.) **Canonical `tp8k6f`** = 21-var env (19-var `tp8gdn` FINAL_ENV +
 `VLLM_GFX906_MOE_W2_LOOP=16` + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`), `.so b2` `45e121a9…`, tree
 `428a312ace`, KV 536,707 (2.05×), env_sha `56563a5d`.
 
@@ -194,24 +205,29 @@ unchanged within noise** — the whole round-6 gain is prefill-only, as designed
 ## 5. What remains (round 7 order)
 
 1. **w1 expert-loop** — same pattern as w2 (weight-tile reuse / token-block batching / K-fix); w1 =
-   7.09 ms/layer = 340 ms/48L at 64 % of byte roof, useful-bytes 48 %; expected **−50…−70 ms/48L**
+   7.09 ms/layer = 340 ms/48L at 64 % of byte roof, useful-bytes 48 %; expected **−50…−77 ms/48L**
    (needs a separate kernel: w1 row-tile 320 KB > LDS). Not prototyped yet. **The w2 round-6 result
    (bitwise, −30 % at M=4096, M-gated) is the template.**
 2. **QSA hand-written HIP** — the 296 ms trace family at 0.78 TF useful (3–4 % of peak); T2 got
    1.18–1.19× in Triton and hit the critical-path wall (needs ≤128 VGPR / 8 programs per CU or
-   warp-private operand staging) → **−220 ms class**, the biggest single prefill item left.
+   warp-private operand staging) → **residual ≈121 ms/12L on the narrow 143 ms basis** (143 − 22.2);
+   the **−220 ms class** only if the 296 ms trace family is replaced wholesale — the biggest single
+   prefill item left.
 3. **HC 8-row/Q8 path** — the c8 4-row HC-chunk rejoin (`torch.cat` 329 calls, 1.56 ms raw; 2× HC
-   kernel calls) + `_hc_gemv_wide` (notes/42 §9) — the c8 decode item T4 pointed at.
+   kernel calls) + `_hc_gemv_wide` (notes/42 §9) → **c8 ≈ −1.5…−2.0 ms** (−0.9…−1.0 c1) — the c8
+   decode item T4 pointed at.
 4. **HC epilogue GEMM fusions** — gate_mix→up-GEMM ≈18 ms, combine_norm→down-GEMM ≈21 ms (needs a
    GEMM beating rocBLAS 13.2/19.4 TF).
 5. **GDN chunk_h** — deprioritized: HIP ceiling −6.5…−10.4 ms/36L at 1.5–2 h; only if nothing bigger
    is left.
 6. **Warmup tooling** — add a >512-row prefill to `qwen_triton_warmup` (or a warmup flag in
-   quick_probe) so the QSA fulltail JIT is not charged to the first request; re-pin `--check` to
-   `tp8k6f` (currently `tp8gdn`: 2160 ±2.5 % → the new row at ~2260 fails by design → **must
-   re-pin**); c8 cell routing sensitivity note (the c8 step depends on the routed experts; a
-   numerics change that flips decode tokens shifts it ±1–2 ms — T2 alone shows this; with the M gate
-   `tp8k6f` c8 is back to ~51.5 because the decode stream is bitwise-identical to control... see §4).
+   quick_probe) so the QSA fulltail JIT is not charged to the first request (`notes/38` §13.8).
+   **`--check` is re-pinned to `tp8k6f`** (09:10; c1 17.942 ±2.5 %, c8 band 50.8–53.0, prefill
+   2260.634 ±2.5 %, TTFT 433.310 ±2.5 %; `notes/38` §4/§12; `tp8k6fo`/`tp8gdn`/`tp8moe`/… fail
+   prefill by design; `tp8k6` passes prefill 2267.8 warm but fails the c8 band 53.64). c8 cell
+   routing sensitivity: the c8 step depends on the routed experts — a numerics change that flips
+   decode tokens shifts it ±1–2 ms (T2's 3e-5); the b2 pair's c8 +0.09 with bitwise-identical decode
+   (w2 bitwise at M=8) shows the gated config restores it (see §4).
 
 ---
 

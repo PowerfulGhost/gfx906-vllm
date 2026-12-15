@@ -114,8 +114,9 @@ row + docs in flight). Inputs: `notes/50_kernel_round6.md` (the round-6 record),
 
 ## 6. What remains (round 7, in notes/50 §5)
 
-w1 expert-loop (−50…−70 ms/48L; the w2 template: bitwise, M-gated) > QSA hand-written HIP (−220 ms
-class; Triton hit the critical-path wall at 1.18–1.19×) > HC 8-row/Q8 path (c8: 329 `torch.cat`
-calls, 1.56 ms raw) > HC epilogue GEMM fusions (~18–21 ms each; needs a GEMM beating rocBLAS
-13.2/19.4 TF) > GDN chunk_h deprioritized (HIP ceiling −6.5…−10.4 ms/36L). Also: `qwen_triton_warmup`
-+ the >512-row prefill; `--check` pin now `tp8k6f`.
+w1 expert-loop (−50…−77 ms/48L; the w2 template: bitwise, M-gated) > QSA hand-written HIP (≈121 ms/12L
+residual on the narrow 143 ms basis — the −220 ms class only if the 296 ms trace family is replaced
+wholesale; Triton hit the critical-path wall at 1.18–1.19×) > HC 8-row/Q8 path (c8: 329 `torch.cat`
+calls, 1.56 ms raw → ~−1.5…−2.0 ms c8) > HC epilogue GEMM fusions (~18–21 ms each; needs a GEMM
+beating rocBLAS 13.2/19.4 TF) > GDN chunk_h deprioritized (HIP ceiling −6.5…−10.4 ms/36L). Also:
+`qwen_triton_warmup` + the >512-row prefill; `--check` pin = `tp8k6f` (re-pinned 09:10).
