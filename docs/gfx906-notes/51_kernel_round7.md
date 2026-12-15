@@ -369,3 +369,57 @@ clean first attempts; round-9 N=20 stress + recalibration. **Artifacts**: `logs/
 `scratch/k8_w1_fix/{b6_build.txt,k8x_compare.py}`; `tp8k8mtp` wide-gemv profile → `logs/k8_mtp/` + notes
 (no scoreboard row); `--check` re-pin at close: c1 17.95 ±2.5 %, c8 43.8–45.6 / agg 175.4–182.6, prefill
 2436.8 ±2.5 %, t512 430.5 ±2.5 %, S2 1683.15 ±2.5 %, P1 58,762 ±2.5 % (old rows fail by design).
+
+### 5.6 Open item — boot / startup latency (recorded 2026-12-15, NOT fixed; lead request)
+
+Recorded because every e2e A/B arm costs a full process restart (the env knobs are read at
+import / C++ static-init, so arms cannot share a process), and **the boot is now the dominant cost
+of a small-cell measurement**. Per the lead: record only, do not fix now. Round-9+ item.
+
+Measured on the canonical serving boot `tp8k8serve` (25-var `tp8k8qhipf` env, b6 `_C ba42c70e`,
+8×MI50 TP8, 2026-12-15 14:56:59 → ready; `logs/ab/server-tp8k8serve-8100.log`):
+
+| phase | clock (+08) | delta |
+|---|---|---|
+| container start (`drun` + `vllm serve`) | 14:56:59 | — |
+| non-default args parsed / API server imports | 14:57:07 | 8 s |
+| `Initializing a V1 LLM engine` (engine core + TP8 spawn/imports) | 14:57:41 | +34 s (**42 s in**) |
+| `Loading model from scratch...` | 14:57:49 | +8 s |
+| `Model loading took 20.95 GiB memory and 77.64 s` (per rank) | 14:59:07 | **77.6 s** weights |
+| `Loaded GGUF PLE table` 6.33 GiB on CPU (40,000,192×170 fp16) — last worker | 15:00:17 | **+70 s** after weights |
+| `Warming up Qwen GDN Triton kernels` | 15:00:43 | — |
+| cudagraph capture FULL 8 graphs (`Capturing CUDA graphs (FULL)`) | 15:00:45–51 | — |
+| `init engine (profile, create kv cache, warmup model) took 20.64 s` | 15:00:51 | **20.6 s** |
+| routes registered → `Application startup complete` | 15:00:53–54 | **boot wall ≈ 3 m 55 s** |
+| first `/v1/models` 200 (harness poll) | 15:01:14 | — |
+| **first-shape Triton JIT**: first 3801-token prefill vs steady | — | **4.21 s vs 1.57 s = +2.6 s one-off** |
+| `quick_probe --attach` on a warm server (gate + c1 + prefill_4k + c8) | — | 12.6 s |
+
+So: **~4 min boot + ~2.6 s first-shape JIT** per server start. A same-binary pair = 2 boots
+(~8 min) + 2 measures (~8–10 min); a 4-arm matrix ≈ 35–40 min of boot alone; round-8 was
+boot-bound (13:39 b6 build → 14:10 last row; every move had to be scheduled in boot slots —
+`tp8k8qhipfo`/`tp8k8qhipf` ≈ 4–5 min each, `tp8k8mtp` ≈ 5 min). The harness already papers over
+the JIT with a 4096-token warm-up before `prefill_4k` (that is why the warm-up exists); a raw
+server's first long prompt pays the +2.6 s once.
+
+Where the time goes — candidates, **not investigated / not fixed** (round-9+ item; none measured
+beyond the timestamps above):
+1. **weight load 77.6 s** for 8 × 20.95 GiB = 167.6 GiB of GGUF shards (≈ 2.2 GiB/s effective):
+   parallel shard read / host page-cache preload / mmap; the GGUF reader path is the first thing
+   to profile.
+2. **PLE table 6.33 GiB on CPU per worker** (~70 s after weights; loaded 8×): mmap / lazy /
+   uint8 storage; see `ngram_embedding.py:532`.
+3. **42 s imports + engine/TP8 spawn** before model load starts (torch/ROCm/Triton/vLLM import;
+   25 `Unknown vLLM environment variable` warnings are cosmetic).
+4. **`init engine` 20.6 s**: profile + KV alloc + `warmup model` + capture 8 FULL decode graphs.
+5. **first-shape Triton JIT +2.6 s**: persistent Triton cache dir on the host volume or pre-JIT
+   at init would remove it.
+6. **harness side**: boot-slot scheduling was manual (QM lease + label); one boot per arm is
+   structural today. Opening the handful of A/B flags as runtime-settable knobs would let several
+   arms share one process — larger change, not scheduled.
+7. **not a serving lever**: boot latency does not affect c1/c8/prefill numbers; it only taxes the
+   *measurement* loop (and the user's "服务启动好慢" observation).
+
+Reproduce: `logs/ab/server-tp8k8serve-8100.log` (all phase timestamps; container `StartedAt` →
+`Application startup complete`); JIT = two 4096-token `/v1/completions` timings; probe =
+`logs/tp8k8serve/quick_probe.out`; gate dir `logs/quick_probe/gate-20261215T070125Z-tp8k8serve`.
