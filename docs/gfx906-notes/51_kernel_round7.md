@@ -423,3 +423,40 @@ beyond the timestamps above):
 Reproduce: `logs/ab/server-tp8k8serve-8100.log` (all phase timestamps; container `StartedAt` →
 `Application startup complete`); JIT = two 4096-token `/v1/completions` timings; probe =
 `logs/tp8k8serve/quick_probe.out`; gate dir `logs/quick_probe/gate-20261215T070125Z-tp8k8serve`.
+
+### 5.6b Serving recipe — canonical non-MTP + tool calling (verified 2026-12-15 15:13)
+
+Related to §5.6 (same boot-cost currency, recorded because the serving command is not in one
+place). The canonical non-MTP service that was running on :8100 at the close:
+
+```bash
+# env = the 25-var canonical (tp8k8qhipf) env; flags = canonical flags + the three parser switches
+ENV=$(grep -m1 '^env_delta=' logs/ab/server-tp8k8serve-8100.log.meta.txt | cut -d= -f2-)
+FLAGS="$(grep -m1 '^flags_delta=' logs/ab/server-tp8k8serve-8100.log.meta.txt | cut -d= -f2-) \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3"
+./bench/server_restart.sh start --label tp8k8serve3 --port 8100 \
+  --log logs/ab/server-tp8k8serve3-8100.log --env "$ENV" --flags "$FLAGS"
+```
+
+- Model: `Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf`; served name `qwen38-flash-next`;
+  `:8100` on `0.0.0.0`; KV 537,151 tokens; boot ≈ 4 m (see §5.6); no MTP.
+- **Tool format**: the GGUF `tokenizer.chat_template` emits **Qwen3-Coder XML** tool calls
+  (`<tool_call>\n<function=NAME>\n<parameter=ARG>\nvalue\n</parameter>\n</function>\n</tool_call>`)
+  — so `--tool-call-parser qwen3_coder` (alias `qwen3_xml`; both = `qwen3_engine_tool_parser`).
+  **`hermes` does NOT match this template** (that is the JSON `<tool_call>{"name":...}` family).
+  `--reasoning-parser qwen3` separates `<think>` into `reasoning_content`; `content` is clean.
+- **Prereq**: `mistral_common` in the venv. The engine-parser adapters
+  (`vllm/parser/engine/registered_adapters.py:25`) import `vllm.parser.mistral` at import time,
+  which imports `mistral_common` → without it any `qwen3*` engine tool/reasoning parser fails at
+  boot with `ModuleNotFoundError: No module named 'mistral_common'` (failed boot kept:
+  `logs/ab/server-tp8k8serve2-8100.log`). It is listed in `requirements/common.txt:39` but was
+  missing from this venv. Fixed by `pip install mistral-common` into the shared venv (1.13.1);
+  **no tree/csrc change, no rebuild**. (Other `pip check` conflicts in the venv are pre-existing
+  and unrelated.)
+- **Verified live** (2026-12-15 15:13, `tp8k8serve3`): plain chat 200 (`content` clean,
+  `reasoning_content` split); `tools` + `tool_choice:"auto"` → **200, `finish_reason:"tool_calls"`,
+  `tool_calls:[{id, type:"function", function:{name:"get_weather", arguments:'{"city": "Beijing"}'}}]`**;
+  multi-turn `role:"tool"` result → 200, answer uses it; named `tool_choice` → 200, returns that
+  function call; `tool_choice:"required"` → 200, `tool_calls`; `tool_choice:"none"` → 200, text.
+  Before the fix the client got 400 `"auto" tool choice requires --enable-auto-tool-choice and
+  --tool-call-parser to be set`. Logs: `logs/ab/server-tp8k8serve3-8100.log`.
