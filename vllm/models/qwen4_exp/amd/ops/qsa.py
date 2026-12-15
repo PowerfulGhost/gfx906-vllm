@@ -2087,9 +2087,16 @@ def qsa_sparse_paged_attention(
         )
 
     if gfx906_prefill_hip:
-        return torch.ops._rocm_C.qsa_prefill_hip(
-            q, k_cache, v_cache, indices, block_table, token_to_req, query_positions
+        # The public caller passes `out` positionally and ignores the return
+        # value (vllm/models/qwen4_exp/amd/qsa.py), so the op's fresh tensor is
+        # copied into it (6 MB D2D, ~10 us vs the ~5.8 ms kernel).
+        out.copy_(
+            torch.ops._rocm_C.qsa_prefill_hip(
+                q, k_cache, v_cache, indices, block_table, token_to_req,
+                query_positions,
+            )
         )
+        return out
     if gfx906_prefill_fulltail:
         launch_qsa(
             _qsa_ft_prefill_kernel,
