@@ -790,3 +790,37 @@ fp32-ref self-check 正是为抓这类契约错误；只看计时的 A/B 会漏�
 ### 13.16 环境见证必须打印全量排序 `VLLM_*` + hash 并与 `env_sha` 对账；测量期间不要改 tracked 文件（2026-12-15 13:2x，round-8b）
 
 **两件事**：(1) `tp8k8fast` 的 witness grep 列表漏了 `HC_MIX_FAST`（只 grep 了旧关键词）→ hc-opt 看到 "无 HC_MIX_FAST" 误报 flag 没设；实际 env 是对的（env_sha 5d544910 + 24 vars）。**规则：env 验证只认 `quick_probe` 的 `env_sha` + 全量 `env_delta`/全量排序 `VLLM_*`，永远不要用部分关键词 grep 推断 env**；`scratch/k7_moe/tp8k7_measure.sh` 的 witness 已改为打印 **FULL sorted VLLM_*（N vars + sha256[:8]）**，与 quick_probe 的 env_sha 对账。(2) `tp8k8dall` 的 attach 行 `dirty=1` 不是 csrc 问题，是测量进行中我改了 tracked 的 `docs/gfx906-notes/38_cheap_validation.md`（notes/38 §13.12 编辑中的窗口）→ 行上出现 `dirty=1` 需要额外解释；**规则：被测量的 boot 期间不要编辑 tracked 文件（docs 先 commit 再 boot，或等测完再写）；row note 必须写明 dirty 来源（docs-only vs csrc）**。相关：`tp8k8cmvf` 的 `dirty=1` 是 prefill-attn 未提交的 `csrc/rocm/qsa_prefill_hip.cu`（未编译，flag off）——csrc dirty 必须在 row note 里区分"未编译、flag 未启用"。
+
+### 13.17 持久缓冲区必须在 capture 之外创建（L1 复现必须建模分配上下文）；同一时刻只允许一个 build driver（2026-12-15 13:1x–13:5x，round-8b）
+
+**A. 惰性 static tensor + graph-pool 复用（GDN C T=6 fault 的根因，notes/46 §12）。** C 的 T=2..8 launcher 对每个 T
+在**首次调用**时懒创建 `cu_seqlens`/`num_accepted` 设备张量；引擎里这个"首次调用"可能落在 **CUDA graph capture 之内**
+（FULL decode 图按 T=1..8 顺序 capture，共享 `get_global_graph_pool()`；`_warmup_for_capture`/profiling 只覆盖它覆盖的 T）。
+capture 期间的分配进入 graph pool，**可被后续 capture 复用**；被 capture 的 kernel 在 replay 时仍解引用该指针 → T=2..7
+（后面还有 7/8 的 capture）表被覆盖 → replay 读 garbage `cu_seqlens` → `bos`/`token` 垃圾 → q/k/v/out/state 越界 → HSA
+fault；**T=8 因为是最后 capture 的而幸免**（dAll 只跑 T=8 → 干净；cmvf 在 8→7→6 时崩）。**L1 复现为什么没抓到**：
+`repro_c_t8.py` 在 capture 前做了 eager warmup（表落 default allocator）→ T=2..8 全部 bitwise 干净。**规则：**
+1. **跨 graph replay 存活的设备缓冲区只能在任何 capture 之外创建**（进程首个 eager decode / 首次 launcher 调用一次性建好
+   全部 T 的表），绝不做 per-T 惰性创建；更稳的做法是 `cudaStreamIsCapturing` 判定或在 capture 外预热。
+2. **L1/op harness 复现 graph 相关 bug 时必须建模分配与 capture 的时序**（warmup 是否 eager、capture 顺序、pool 共享、
+   表在何时创建），只复现 shape/strides/T 不够；同一问题的两个模型（eager 表 vs capture 内建表）要各写一个脚本
+   （`repro_c_t8.py` / `repro_c_t8b.py`），前者证明 launcher 算术，后者证明生命周期。
+3. **"一次干净 boot"不能证明安全**（§13.15）：dAll T=8 健康 ≠ T<8 安全；按 capture 顺序/最后 T 幸免解释"为什么某 boot 干净"。
+4. 修法同时加 **窄 gate**（`=1` 只开 T=8，`=2` 才开 2..8）+ **debug 环境变量**（首次 N 次 launch 打印 cu/na/state_indices/
+   strides/`cap=`，发射前 flush）——debug boot 能直接看到 fault 前一步的输入值，比事后猜快得多。
+
+**B. 并发 build 碰撞：一个 build 同时只能有一个 driver。** 13:39:39 QM 启动 b6 build（`build_b5.sh … logs/k8_build_b6.log
+scratch/k8_glue/b6_post_build.txt`）；我在 13:40 用 `run_in_background` 也启动了同一 driver（**后台任务实际 13:44:55 才开始**，
+跨过了 QM 13:41 的"board free, BUILD NOW"消息）→ 两个容器同时跑 `pip install -e .`（13:44:55–13:45:25）。**实际损害**：
+`logs/k8_build_b6.log` 被我的 driver 截断（QM 的 fd 从此在旧 offset 续写 → 4 KB 尾 + 0 填充；`version_line` 丢失，
+`grep_error_lines` 不可用）；`b5_pre_build.txt` 被覆盖（同值）；我的容器 `wonderful_hawking` 于 13:45:25 被 `docker rm -f`
+杀掉；QM 的容器 `pedantic_burnell` 未受影响。**没有 .o 竞争**：该 build 在每容器 `/tmp/tmp*.build-temp` 里编译，不共享
+`gfx906-vllm/build/`；且我的 ninja 在 link/install 前被杀，`_C` 13:45:44 link、`_rocm_C` 13:43:36 link 都晚于 kill。
+**规则：**
+1. **启动任何 build 前先查**：`docker ps`（有无 build/boot 容器）+ `pgrep -f "build_vllm_gfx906|build_b5.sh"` + 对应 driver
+   log 是否 active；`build_b5.sh` 加 guard：发现已有 build driver 在跑（或 build 容器 up）→ abort。绝不依赖
+   `run_in_background` 的启动时刻（会延迟数分钟），也不要在收到"开始 build"消息前预先挂后台。
+2. **build 期间不跑第二个 driver/不写同名 log/post 文件**；log 名/post 文件由发起者唯一决定（避免两个 driver 写同一路径）。
+3. crash 后核对：4 个 `.so` 的 sha/size/mtime 是否都晚于 kill/开始时刻、`csrc_newer_than_C=0`、`BUILD_EXIT`、post 记录；
+   若 log 被截断，用 `tr -d '\0'`/post 文件/`.so` 指纹交叉验证；有异常就干净重编（`_C` sha 变化是 full rebuild 非确定性，
+   不代表源码变了）。

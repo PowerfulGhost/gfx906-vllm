@@ -1872,3 +1872,18 @@ pair `tp8k8qhipfo`/`tp8k8qhipf`).
   `logs/ab/server-tp8k8{df,dall,hc6,cmvf,fast,fast2}-8100.log*`; `scratch/k8_w1_fix/`
   (`b5_build.txt`, `k8x_compare.py`, `notes33_s203.md`); `results/kernel/moe/k8-b5-20261215/`;
   `notes/49_prefill_attn.md` §10 (QSA-HIP), `notes/46` §11.5 (b5 op A/B + pair).
+
+### 20.3 addendum — round-9 C fix plan (2026-12-15 14:0x)
+
+- **C/A/B withheld; 26-var never adopted.** `tp8k8cmvf` dead boot (GDN mtp_v2 T=6 HSA fault; notes/46 §12, notes/38
+  §13.15/§13.17); `tp8k8dall` decode-leg evidence (−4.89 ms c8 same-binary / −4.32 vs canonical 23-var) recorded with
+  fault caveat, not adopted. Canonical = b5 24-var `tp8k8fast2` (`_C b87f2ebb`).
+- **b7 = b6 + C fix** (`csrc/mamba/gfx906_decode_kernels.cu` only, kernel untouched): eager one-time creation of all
+  per-T `cu_seqlens`/`num_accepted` tables at the first decode call before any capture (root cause = lazy per-T
+  creation inside capture → graph-pool reuse → dangling cu at T=2..7; T=8 last-captured safe), narrow gate
+  `GDN_DEC_V2_T8=1` → tokens==8 only, `=2` → 2..8 experimental, `VLLM_GFX906_GDN_DEC_V2_T8_DEBUG=1` dump; patch
+  `scratch/k8_glue/apply_c_t8_fix.py`, repro models `scratch/k8_glue/repro_c_t8{,b}.py`. Validation: capture-only L1
+  repro + debug boot with `=2;DEBUG=1` + staggered 8→7→6→5 streams + clean pair (control 24-var vs `=1`, c8 −2.5 ms
+  pre-reg; c1/prefill flat; gate GREEN). A/B (`GDN_GROUPED_MV + QSA_QKV_MV`) independent, can stand alone / ride b7.
+- **b6 = QSA int64 only** (`130a16aefd`; `_C ba42c70e`, `_rocm_C 32862d76`; 24-var) → round-9 QSA pair `tp8k8qhipfo`
+  (control) vs `tp8k8qhipf` (`QSA_PREFILL_HIP=1`): prefill leg ΔTTFT@4096/ΔS2 ≤ −40 ms pre-reg.

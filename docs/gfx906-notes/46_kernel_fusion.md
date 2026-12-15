@@ -759,3 +759,82 @@ numerics, c1/prefill guards clean — independently adoptable (`tp8k8cmvf` = con
 reproduces c8 45.72 with prefill flat). QSA-HIP prefill leg held pending the Python-only import fix
 and a re-boot; when measured, b5 (binary `b87f2ebbde25`) becomes the new canonical with the 4-flag
 env. Scoreboard row after the re-boot / QM decision.
+
+## 12. C (GDN DEC_V2 T=2..8) T=6 HSA fault in `tp8k8cmvf` — audit, root cause, fix (2026-12-15 13:1x–14:0x)
+
+**Incident.** `tp8k8cmvf` (b5 `b87f2ebb`; 26-var = canonical 23-var +
+`GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`; no QSA_HIP) died in the batch-8 decode gate at 13:11:28
+(05:11:28 UTC): 8 streams, 2 finished → 6 running (`num_running_reqs=6`), `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`
+/ `Memory access fault by GPU node-*` on all 8 ranks, `VllmWorker-3 died`, `EngineDeadError`. Dead boot, no row;
+**C/A/B withheld**, canonical stays 23-var → 24-var HC (`tp8k8fast2`; notes/33 §20.3). Same boot: `C batch8 PPL`
+returned only 2/16 values `[1.173, 1.151]`, `D [4,4]`, `E 8/8 too short` — those are the crash's symptoms.
+
+**Kernel identification.** HSA/core-dump: `fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel<c10::Half, float, int>`,
+dispatch header `grid=[1536, 6, 1], workgroup=[256,1,1], group_seg_size=8224`. HSA prints the x grid as
+`grid.x*block.x = 6*256`; the actual launch grid is **(kv_heads=6, tokens=6)** = C's `t8_grid(kv_heads, tokens)` at
+tokens=6. 8224 B = mtp_v2's LDS exactly (`3*4*128*4` q/k/v + `4*128*4` partial + 32 decay/beta). The other
+mtp_v2 launchers are T=1 DEC_V2 `(6,1)` and the spec-only MTP-update `(6,requests)`; spec is off → **C at T=6**.
+`tp8k8dall` (same flags + inert QSA_HIP) survived only because its 8 streams finished in lockstep (T=8 only) —
+T=5/6/7 never ran there; the op A/B only covered T=1/2/4/8. **T=2..7 paths were untested.**
+
+**A/B bounds audit (reading + arithmetic; not implicated).** A `mul_mat_vec_q8_0_grouped_multivec`
+(matrix-major, `dst[base*nvecs + v*nmat + local_row]`): row→matrix `base/nmat` partition covers `total_rows`
+(n4..n7=0 chain), dst max = `total_rows*nvecs-1`; weight `local_row*80+b < nmat*80`; q8 x `v*80+b < vecs*80`;
+Python split `flat[off:off+n*vecs].view(vecs,n)` sums to `total_rows*vecs`. B (vec-major,
+`dst[v*dst_stride + base + local_row]`, `dst_stride=total_rows`, `dst=Y+row_offset`): max
+`(vecs-1)*total_rows + total_rows-1`. Both are a different kernel (grid total_rows=2060/2048, block 64) and both
+ran at vecs=6/7 in the T=7/T=6 steps without faulting (GDN in-proj runs before the recurrence); the fault line
+names mtp_v2. Not implicated; rows 5–8 stay in scope for the later stress.
+
+**C audit (indexing/strides all sound).** Checked against the engine decode path (`_forward_core_decode_non_spec`:
+`mixed_qkv` = conv output; `a`,`b` = projection parts; `out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)`;
+`state_indices = non_spec_state_indices_tensor[:num_actual_tokens]` = contiguous buffer slice of `block_table[:, 0]`,
+valid slots): q/k/v packed offsets (q=0, k=256, v=512 inside the 1280-wide row; q/k/v head mapping `hv/head_ratio`),
+`q_t/a_t/b_t/out_t/out_h/state_slot/state_h`, `si_req=si_tok=1` (`source=dst=state_indices[request]`), zero-branch —
+in bounds for any T given valid `cu_seqlens=[0..T]`, `na=[1]*T` and valid slots. **No arithmetic OOB at T=6.**
+
+**Root cause = lifetime, not indexing.** The T=2..8 launcher created its per-T `cu_seqlens`/`num_accepted`
+device tensors **lazily on the first call for each T** inside the `VLLM_GFX906_GDN_DEC_V2_T8` branch. In the engine
+that first call can land **inside a CUDA-graph capture**: `capture_model()` captures FULL decode graphs T=1..8
+in order with a **shared global graph pool** (`torch.cuda.graph(graph, pool=self.pool)`,
+`current_platform.get_global_graph_pool()`); the only eager calls for a given T are `_warmup_for_capture` / the
+profiling capture — whatever those cover. A tensor allocated while capturing lives in the graph pool and its
+**memory can be reused by later captures** sharing the pool, while a kernel captured in graph-T keeps the tensor
+pointer for replay:
+- **T=8 (last captured) survives** — nothing captured after graph-8 reuses its tables; dAll (T=8 only) and cmvf's
+  T=8 steps clean.
+- **T=2..7 are dangling** — later captures (7, 8) reuse/overwrite their table memory. The first T=6 step in cmvf
+  read garbage `cu_seqlens` → `bos`/`num_tokens` garbage → `token` garbage → q/k/v/out/state index far out of
+  range → HSA fault. (T=7/5/4/3/2 would fail the same way; only T=8 is safe by capture order.)
+- T=1 is safe: DEC_V2's tables are created on the first eager T=1 decode (profile run/early warmup), and the
+  T=1 path has never faulted; that `dec_cu_seqlens` pattern is the one that has always worked.
+- Nondeterminism explained: `tp8k8dall`'s gate never left T=8; `tp8k8cmvf`'s staggered completions exposed T=6.
+
+**L1 repro (evidence).** `scratch/k8_glue/repro_c_t8.py` (built b5 `_C`, `GDN_DEC_V2_T8=1` only): eager refs
+T=2..8; then vLLM-like capture **with eager warmup before each capture**, shared graph-pool handle, order 2..8;
+replays 8,7,6,5,4,3,2 → **bitwise vs eager**; 100 random T∈{5..8} replays, 500 alternating 8/7/6/5 replays,
+fresh-alloc eager T=5/6/7, padded-NULL `state_indices` → **all clean** — because the eager calls created the
+tables in the **default** allocator before capture. `scratch/k8_glue/repro_c_t8b.py` models the capture-only case
+(no eager T=2..8 call before capture; tables created inside capture; shared pool; T=1 eager first) to reproduce
+the failure — run on a free pair in round 9 (it is the acceptance test for the fix).
+
+**Fix (b7 candidate; `csrc/mamba/gfx906_decode_kernels.cu` only; kernel untouched; T=1/MTP untouched;
+`scratch/k8_glue/apply_c_t8_fix.py`, dry-run checked):**
+1. `gfx906_dec_v2_t8_tables()` — create **all 9** per-T `[cu, na]` pairs **once at the first decode call of the
+   process** (any T; in practice the first eager decode call / profile, before any capture) in the default
+   allocator; the T=8 branch uses the shared tables (no lazy creation).
+2. Narrow gate: `VLLM_GFX906_GDN_DEC_V2_T8=1` → **tokens == 8 only** (safe; the only T validated clean: dAll +
+   cmvf T=8 ≥1000 steps); `=2` → tokens 2..8 (experimental partial batches; round-9 debug/stress); `=0` off.
+3. `VLLM_GFX906_GDN_DEC_V2_T8_DEBUG=1` → per-launch dump (first 512 calls): tokens, `cap` (stream capturing flag),
+   state_slots/pointers, cu[], na[], si[], strides + one-time MISS diagnostic. Debug only (syncs); zero cost off.
+**b7 = b6 (`ba42c70e`; QSA int64 `130a16aefd`) + this fix**, built after the QSA pair/MTP boot. Validation:
+(a) L1 `repro_c_t8b.py`: no fault, bitwise/wrong-output check vs `repro_c_t8.py` refs; (b) debug boot with
+`=2;DEBUG=1` + staggered 8→7→6→5 streams: debug lines show `cap=0`, sane cu/na/state_indices at first T<8 steps
+(and would name the bad value if anything else is wrong); (c) clean pair: control = b7 24-var (C off) vs treatment
+`GDN_DEC_V2_T8=1` (+ A/B flags if carried). Pre-reg b7: **c8 Δ ≤ −2.5 ms** (T=8 only; op −2.81 ms), c1/TTFT@512 ±0.3,
+prefill ±1 %, gate GREEN; ladder c2–c7 only after T=2..7 is validated. **A/B are independent** (bitwise, no T<8
+dependency): can stand alone (`GDN_GROUPED_MV + QSA_QKV_MV`) and could ride in b7 with C at `=1`.
+
+**Status at writing (14:0x):** C/A/B withheld; canonical = b5 24-var `tp8k8fast2`; `tp8k8dall` decode-leg
+(−4.89 ms c8 same-binary / −4.32 vs canonical 23-var) recorded as **evidence with fault caveat, NOT adopted**;
+`tp8k8cmvf` dead boot (no row); b6 = QSA int64 only (`_C ba42c70e`, `_rocm_C 32862d76`; round-9 QSA pair).
