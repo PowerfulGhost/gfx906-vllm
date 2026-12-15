@@ -1429,12 +1429,15 @@ crossed**: prefill 2260.63/2190 = **1.032×**, S2 2258.9/2190 = **1.031×**, P1 
 (`notes/37` rev 5.26).
 
 **Attribution / caveats.**
-* **Batch-8 PPL set shift is T2's, not T3's**: ctrl batch8 [1.072, 1.251, 1.214, 1.18, 1.218,
-  1.133, 1.15, 1.118] vs treat [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181] — both
-  healthy (1.00–1.35), D first-div ctrl [4…61] / treat [4…29] (all ≥3), coherent 8/8, and
-  **prompt_ppl 1.2318803027669676 and batch1 [1.119467, 1.119467] identical to the last digit**;
-  w2 output is bitwise identical at M=8/512/4096 → the shift is QSA fulltail's 3e-5 prefill shift
-  on near-tie tokens (`notes/49` §8.2). c1 unchanged (17.94 vs 17.97) — QSA fulltail is
+* **Batch-8 PPL sets differ — NOT attributable (round-7 correction, `notes/38` §13.11)**: ctrl
+  batch8 [1.072, 1.251, 1.214, 1.18, 1.218, 1.133, 1.15, 1.118] vs treat [1.077, 1.188, 1.052,
+  1.11, 1.059, 1.064, 1.054, 1.181] — both healthy (1.00–1.35), D first-div ctrl [4…61] / treat
+  [4…29] (all ≥3), coherent 8/8; **prompt_ppl 1.2318803027669676 and batch1 [1.119467, 1.119467]
+  identical to the last digit**; w2 bitwise identical at M=8/512/4096. The round-6 reading of the
+  set shift as QSA fulltail's 3e-5 numerics is **withdrawn**: the batch-8 PPL set is stochastic at
+  near-tie tokens even for the same 21-var env (`tp8k6f` vs `tp8k7fo`; `notes/38` §13.11,
+  `notes/51` §5, `notes/99` §19.2); deterministic anchors = prompt_ppl + batch1, and QSA's numeric
+  case rests on the kernel-level max abs 3.05e-5. c1 unchanged (17.94 vs 17.97) — QSA fulltail is
   prefill-only.
 * **JIT caveat**: a fresh process's **first >512-token prefill pays ≈757 ms** one-time Triton
   compile of `_qsa_ft_prefill_kernel` (the gate prefills ≤512-token prompts → narrow path). In
