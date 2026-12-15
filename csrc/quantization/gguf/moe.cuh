@@ -631,12 +631,18 @@ static void ggml_moe_q8_0_q8_1_cuda(
   }();
   // w2 expert loop: only when the whole K row fits one tile chunk (<= 4 Q8_0
   // blocks) and the caller selected token-block batching.  Unset or 0 keeps the
-  // two-phase / legacy path byte-for-byte.
+  // two-phase / legacy path byte-for-byte.  The loop also needs a prefill-sized
+  // token count: ncols_y is the routed token-slot count (M*topk; topk=10 here),
+  // so ncols_y >= 1280 is M >= 128.  At the batch-8 decode tier (80 routes) the
+  // loop's grid collapses to ~5 y-blocks and is latency-bound (+34 us/layer at
+  // M=8, measured), so decode tiers and small prefills keep the two-phase
+  // kernel byte-for-byte.
   static const int w2_loop = []() {
     const char* e = std::getenv("VLLM_GFX906_MOE_W2_LOOP");
     return e == nullptr ? 0 : std::max(0, std::atoi(e));
   }();
-  if (w2_loop > 0 && ncols_x <= 4 * QK8_0 && (ncols_x % QK8_0) == 0) {
+  if (w2_loop > 0 && ncols_x <= 4 * QK8_0 && (ncols_x % QK8_0) == 0 &&
+      ncols_y >= 1280) {
     const int w2_chunk = w2_loop >= 16 ? 16 : (w2_loop >= 8 ? 8 : 4);
     const dim3 w2_nums(block_num_x, (block_num_y + w2_chunk - 1) / w2_chunk, 1);
 #define MOE_W2_LOOP_LAUNCH(NEED_CHECK, CH)                                    \
