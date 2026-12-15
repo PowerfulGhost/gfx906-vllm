@@ -108,22 +108,9 @@ row + docs in flight). Inputs: `notes/50_kernel_round6.md` (the round-6 record),
 
 ## 5. 立即执行 — 3 rules (exact text; lead applies / already applied)
 
-1. **`notes/38` §13.6 — commit-before-build**: rebuilds must be made from a clean tree at the commit
-   that will be recorded as the row's `sha`; the build anchor is the build-time HEAD, and a csrc
-   commit landing after the link makes `bin_stale=1` on every row (a provenance artifact that costs
-   a paragraph of explanation per round). If a build must run from a dirty tree, commit immediately
-   and record the anchor mismatch explicitly.
-2. **`notes/38` §13.7 — M-tier dispatch enumeration for kernel changes**: before adopting a kernel
-   change, enumerate the token tiers that route through the changed dispatch (this stack: MoE
-   M≤4 → `ggml_moe_a8_vec`/fused; M=5–8 → MMQ `ggml_moe_a8` (`_gguf_moe_mmq_min_tokens()`=5); the
-   w2 loop is gated to routed slots ≥ 1280 ⇔ M≥128; dense small-M GEMV ≤ 8) and measure **c8 and
-   prefill in the same same-binary boot pair**. A prefill-only claim is unverified until the c8
-   cell is shown unchanged.
-3. **`notes/38` §13.8 — first-shape JIT warm-up before attach cells**: any new Triton kernel
-   compiles on its first shape; the gate's prompts (≤512 rows) do not warm >512-row shapes; run one
-   4096-token warm-up prefill before the attach cells (now in `tp8k6_measure.sh`), and record the
-   cold-JIT cost (~0.76 s for QSA fulltail) as a serving caveat until it is added to
-   `qwen_triton_warmup`.
+1. **`notes/38` §13.7 — commit-before-build** *(applied 09:22)*: rebuilds must be made from a clean tree at the commit that will be recorded as the row's `sha`; the build anchor is the build-time HEAD, and a csrc commit landing after the link makes `bin_stale=1` on every row (a provenance artifact that costs a paragraph of explanation per round). If a build must run from a dirty tree, commit immediately and record the anchor mismatch explicitly.
+2. **`notes/38` §13.6 — M-tier dispatch enumeration for kernel changes** *(written by reval2 at the round-6 close)*: before adopting a kernel change, enumerate the token tiers that route through the changed dispatch (this stack: MoE M≤4 → `ggml_moe_a8_vec`/fused; M=5–8 → MMQ `ggml_moe_a8` (`_gguf_moe_mmq_min_tokens()`=5); the w2 loop is gated to routed slots ≥ 1280 ⇔ M≥128; dense small-M GEMV ≤ 8) and measure **c8 and prefill in the same same-binary boot pair**. A prefill-only claim is unverified until the c8 cell is shown unchanged.
+3. **`notes/38` §13.8 — first-shape JIT warm-up before attach cells** *(applied 09:22)*: any new Triton kernel compiles on its first shape; the gate's prompts (≤512 rows) do not warm >512-row shapes; run one 4096-token warm-up prefill before the attach cells (now in `tp8k6_measure.sh`), and record the cold-JIT cost (~0.76 s for QSA fulltail) as a serving caveat until it is added to `qwen_triton_warmup`.
 
 ## 6. What remains (round 7, in notes/50 §5)
 

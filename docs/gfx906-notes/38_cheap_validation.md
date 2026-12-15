@@ -626,3 +626,38 @@ quick_probe 自动重跑 D=`[4,4,4,4,4,24,27,27,27,27,27,27,27,61,61,66]`，**ma
 2. 若 kernel 通过 `min_tokens`/`rows` 阈值进入 decode 路径，**c8/c1 是必须的验收 cell**：c8 带（§4）与 c1 零假设一起看；c8 回归 >0.2 ms 即 fail。
 3. e2e 必须用**同 binary 的 flag-OFF control**（round-6 的 `tp8k6fo`）分离 rebuild 漂移；round-6 的 control 证明 `.so b2` 无漂移，c8 +0.09 ms 是噪声，c8 回归已由 M-gate 消除。
 4. 首轮失败行（`tp8k6` 53.643）与 gate 目录原样保留，row note 写清归因（M=8 路径），不要删行。
+
+
+### 13.7 Commit-before-build：csrc 改动先提交再 rebuild（2026-12-15 09:22，round-6）
+
+**教训（round-6 b1 `tp8k6off`/`tp8k6` 行 `bin_stale=1, csrc_dirty_since_build=1`）**：b1 的 `.so a721d9e7` 是从
+工作区构建的（`moe.cuh` mtime 08:03:09，link 08:09:23），提交 `807ee3a83a` 落在 link 之后 2 分钟；quick_probe 的
+build anchor 取构建时 HEAD（`v0.1.dev12648+g30f077142` → `30f0771429`），于是 `anchor..HEAD` 里的 csrc 提交
+（`moe.cuh`）让行上出现 `bin_stale=1`。内容其实一致（0 csrc newer than `.so`；`30f0771429..807ee3a83a` diff =
+`moe.cuh` only；op A/B 证明新 kernel 在 binary 里），但每轮都要写一段解释、且容易被读成"二进制与源码不匹配"。
+b2 先提交 `428a312ace`（08:41:47）再 link（08:47:51）→ `bin_stale=0`、anchor = `428a312ace`，行完全干净。
+
+**规则**：
+1. csrc/构建相关改动**先 commit，再 rebuild**：build anchor 即该 commit，行上 `bin_stale=0 / csrc_dirty_since_build=0`。
+2. 必须从脏树构建（紧急修复）时：rebuild 前先 commit；来不及则在构建后立刻 commit，并在 row note 写明
+   "anchor `X` = build-time HEAD；built csrc committed as `Y`（diff = csrc only）"。
+3. 行上出现 `bin_stale=1` 时先查 `stale_paths` 与 build anchor：若只是"commit 落在 link 之后"的 anchor artifact，
+   用 0-csrc-newer + `diff anchor..commit` + op-level 证据说明并在 row note 记录；不要默默忽略。
+4. `git diff <build_anchor>..HEAD -- csrc vllm tests` 必须为空（docs-only）才能说"行即 HEAD"；否则写明实际运行的代码。
+
+### 13.8 新 Triton shape 先 warm-up 再测 attach 格（2026-12-15 09:22，round-6）
+
+**教训（round-6 `tp8k6` 首轮 attach `prefill_4k` = 1544.7 t/s / 2651.66 ms，比对照 1894.42 ms 多 ~757 ms）**：新
+Triton kernel（QSA `_qsa_ft_prefill_kernel`）在**进程内第一次 >512 行 prefill** 时 JIT 编译；gate 的 prompt 是
+512/384 行（≤512）→ 不触发 fulltail → 不预热；attach 的 `prefill_4k` 格成了第一次 >512 行 prefill → 把 ~757 ms
+编译算进了 TTFT。S2（warmup=1）与 P1 干净；warm re-attach 得 2267.8 t/s / 1806.14 ms（`tp8k6` 08:39:51 行）。
+
+**规则**：
+1. 新 kernel / 新 shape 的首次调用可能 JIT 编译：**attach 的 `prefill_4k` 格之前必须跑一次 ≥4096 token 的
+   warm-up prefill**（`tp8k6_measure.sh` 已加 `warmup_4096`，在 gate 之后 attach 之前）；S2 的 discarded warmup
+   会吸收它，attach 不会。
+2. attach 格异常（只有 prefill 格高几百 ms、c1/c8 正常）优先怀疑 JIT 编译：用 `jit_monitor` 日志或 warm re-attach
+   验证后再判回归；warm re-attach 是合法的确认测量（原行保留并标 JIT-polluted）。
+3. 冷 JIT 成本是真实的服务代价（~0.76 s/进程）→ 记入 99 §19.2 与 49 §8.2；round-7 把 >512 行 prefill 加进
+   `qwen_triton_warmup`（tooling follow-up）。
+4. gate 的 prompt 规模（≤512 行）**不算**对 >512 行 shape 的预热；warm-up 形状要覆盖被测 shape 的 M 档。
