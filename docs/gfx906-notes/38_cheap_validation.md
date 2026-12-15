@@ -751,3 +751,18 @@ max_base）；kernel 其余不变（105 VGPR(+1)、0 spill、6528 B LDS、occupa
 算法，不证明集成可行。** 另：engine 调用点按位置传 `out` 并**忽略返回值**，HIP 分支若返回新张量而不写 `out`
 会静默产出过期数据（`8f93355758` 修：`out.copy_(op_result); return out`；in-engine A/B 的 `H==direct_hip_op`/
 fp32-ref self-check 正是为抓这类契约错误；只看计时的 A/B 会漏掉）。
+
+### 13.15 op harness 必须扫 dispatch 的全部 T + mixed-batch 压力；一次 memory fault 即失格（2026-12-15 13:1x，round-8b，GDN C）
+
+**实例：`tp8k8cmvf`（b5 + 26-var：`GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`）的 batch-8 decode gate。** 2/8 streams 完成后、6 请求仍 running 时 HSA 报 `Memory Fault Error … kernel: void (anonymous namespace)::fused_sigmoid_gating_delta_rule_gfx906_mtp_v2_kernel<c10::Half, float, int>`，`grid=[1536, 6, 1]`、`workgroup=[256,1,1]`，fault 在 GPU index 1/3/5；`VllmWorker-3 died (exit code: None)` → `EngineDeadError`（`logs/ab/server-tp8k8cmvf-8100.log` ~line 6781；gate C 只回 2/16、D [4,4]、E 8/8 "too short" — 那是崩溃的**症状**，不是数值问题）。y=6 = `tokens=6`：普通 decode 的 `tokens` = 活跃请求数（8→7→6…），C 的 T=2..8 复用（`064d73d5fa`，`t8_grid(kv_heads, tokens)`）在 T=6 的 launch 出错；**op A/B 只扫了 T=1/2/4/8（「36-call chain」），T=5/6/7 从未被测**。同 flags 的 `tp8k8dall` 曾有一次健康 gate + 干净 S2/P1 → fault 是数据/顺序相关的；**一次干净 boot 不是安全证明**。
+**规则：**
+1. **从 dispatch 代码枚举全部会被接受的 T/shape**：`tokens in 2..8` 必须扫 2,3,4,5,6,7,8（不能只扫代表值 1/2/4/8），每个 T 用**引擎实际几何**（head 数/TP 分片/strides）。
+2. **mixed/部分批次压力**：decode 路径要跑重复 mixed-batch 压力（请求陆续完成 → batch 8→7→6→…、rows 5–7、不同 T 混合），≥100–1000 步；静态 batch 不足。
+3. **一次 memory fault / HSA error / worker death 即失格**（即使其它 boot 干净、即使 E-coherence 可重试）：该 flag/config 立即失去采纳资格，直到根因修复 + 压力复测 + 单 flag 二分；**E-coherence red 可重试（§13.12），GPU fault 绝不可重试**。
+4. 报 fault 必须带：faulting kernel 名、grid/workgroup、GPU index、当时 batch/tokens/请求状态（HSA 行 + engine log `Running:`）；不是只报 "engine died"。
+5. **E-coherence 频率要盯**：round-8b 的 3 个干净 b5 boot 里 2 个首 attach E-red（`tp8k8df` [5] ' '×12+6-gram×28；`tp8k8fast` [1] ' '×12），而 6 个 b4/b3 boot（w1fo/w1f/k7hc/k7fo/k7f/k6f）0 次；锚点逐位相同、C/D 健康、b5 默认路径 = b4 源码 + flag-gated kernel → 多半是机会/过敏感（fast 的 12 空格 run 无 n-gram 重复，可能是缩进）；**round-9 查：b4 vs b5 固定 prompt 的 N=20 batch-8 coherence 压力（比分布），并重标定 E**（要求 n-gram/word-run 重复或更长 run；或 E 降级为 warning + retry loop）。
+6. 记录：`tp8k8cmvf` 无 row（fault）；`tp8k8dall` = decode-leg evidence + fault caveat（withheld）；`tp8k8df` = b5 canonical 23-var；`tp8k8fast`/`tp8k8fast2` = HC 24-var；`tp8k8hc6` = QSA-HIP 32-bit（§13.14）。
+
+### 13.16 环境见证必须打印全量排序 `VLLM_*` + hash 并与 `env_sha` 对账；测量期间不要改 tracked 文件（2026-12-15 13:2x，round-8b）
+
+**两件事**：(1) `tp8k8fast` 的 witness grep 列表漏了 `HC_MIX_FAST`（只 grep 了旧关键词）→ hc-opt 看到 "无 HC_MIX_FAST" 误报 flag 没设；实际 env 是对的（env_sha 5d544910 + 24 vars）。**规则：env 验证只认 `quick_probe` 的 `env_sha` + 全量 `env_delta`/全量排序 `VLLM_*`，永远不要用部分关键词 grep 推断 env**；`scratch/k7_moe/tp8k7_measure.sh` 的 witness 已改为打印 **FULL sorted VLLM_*（N vars + sha256[:8]）**，与 quick_probe 的 env_sha 对账。(2) `tp8k8dall` 的 attach 行 `dirty=1` 不是 csrc 问题，是测量进行中我改了 tracked 的 `docs/gfx906-notes/38_cheap_validation.md`（notes/38 §13.12 编辑中的窗口）→ 行上出现 `dirty=1` 需要额外解释；**规则：被测量的 boot 期间不要编辑 tracked 文件（docs 先 commit 再 boot，或等测完再写）；row note 必须写明 dirty 来源（docs-only vs csrc）**。相关：`tp8k8cmvf` 的 `dirty=1` 是 prefill-attn 未提交的 `csrc/rocm/qsa_prefill_hip.cu`（未编译，flag off）——csrc dirty 必须在 row note 里区分"未编译、flag 未启用"。
