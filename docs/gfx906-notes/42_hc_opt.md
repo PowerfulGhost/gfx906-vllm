@@ -1110,16 +1110,22 @@ row was first mis-labelled as a 26-var run for that reason; it is the valid 24-v
 | S2 ttft | 1729.3 ms (1728.5/1730.1) | 1727.6 ms (1729.7/1725.5) | −0.10 % |
 | **P1 ttft** | 60 444.1 ms (60409.7/60478.4) | 66 858.7 / 60 505.4 → mean +5.36 % | **rep0 outlier** (+10.6 %; rep1 +0.10 %) — HC_FAST is inert at prefill rows (>8 never enters `_native_hc_mix`), so P1 must match; re-boot `tp8k8fast2` for a clean P1 row (see 14.6) |
 | KV | 537,151 | 537,151 | identical |
-| gate | GREEN first attempt; prompt_ppl 1.2318803027669676, batch1 [1.1195, 1.1195] | GREEN; prompt_ppl + batch1 **bitwise identical**; batch8 ppl 1.063–1.294 healthy; D [4×10, 22×6] (4–22, healthy) | — |
+| gate | **GREEN (E-red first attach 12:43:40 → same-boot retry 12:44:25 GREEN)**; prompt_ppl 1.2318803027669676, batch1 [1.1195, 1.1195] | GREEN (E-red first attach 13:20:38 → same-boot retry GREEN); prompt_ppl + batch1 **bitwise identical**; batch8 ppl 1.063–1.294 healthy; D [4×10, 22×6] (4–22, healthy) | — |
 
-Gate details: both boots showed the known stochastic **E-red-once → same-boot re-run GREEN**
-pattern (control `tp8k8df` at 12:45: stream 5 char-run ' '×12; treatment `tp8k8fast` first attach
-13:21: stream 1 char-run ' '×12) — E red is not a treatment effect (it occurs on the control too);
-batch-8 PPL is run-to-run nondeterministic across same-binary boots (as in round 7), so the
-bitwise probes are prompt_ppl + batch1, which are identical. rows=1/4 are bitwise identical on/off
-(see 14.4); rows=8 is the fast path: materialized bitwise, block_input rel 9.9e-5, injection rel
-4.9e-4 — the gate passed first attempt with batch-8 healthy and D in the healthy band, i.e. the
-fast down chain's fp16-product rounding is benign.
+Gate details: the control `tp8k8df` and the corroborating `tp8k8fast` boot each showed the known
+stochastic **E-red-once → same-boot re-run GREEN** pattern: control first attach gate dir
+`gate-20261215T044340Z-tp8k8df` (12:43:40): stream 5 char-run ' '×12 + 6-gram ' '×28 → retry
+`044425Z` (12:44:25) GREEN; fast first attach `052038Z` (13:20:38): stream 1 char-run ' '×12 →
+retry `052120Z` GREEN. E red is not a treatment effect (it occurred on the control too), and it
+is not specific to the fast path: the clean re-run `tp8k8fast2` was coherent and GREEN on its
+first attempt (`053307Z`), as was b6 `tp8k8qhipfo` (`055202Z`); the only E-red first attaches in
+the boot logs are `tp8k8df` and `tp8k8fast` (0 in the b4/b3 boots; notes/38 §13.12 — round-9
+E recalibration + N=20 b4-vs-b5 stress). batch-8 PPL is run-to-run nondeterministic across
+same-binary boots (as in round 7), so the bitwise probes are prompt_ppl + batch1, which are
+identical. rows=1/4 are bitwise identical on/off (see 14.4); rows=8 is the fast path: materialized
+bitwise, block_input rel 9.9e-5, injection rel 4.9e-4 — on the clean runs the gate was GREEN with
+batch-8 healthy and D in the healthy band, i.e. the fast down chain's fp16-product rounding is
+benign.
 
 **HC leg: PASS** — c8 −5.125 ms (−10.13 %) on the clean 23-var base, c1 bitwise/flat,
 prefill/S2/TTFT@512 within noise, KV identical, gate GREEN. Op-level A/B predicted −5.68 ms from
