@@ -1307,6 +1307,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
     "csrc/rocm/attention_dispatch.cu"
+    "csrc/rocm/qsa_prefill_hip.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
   # Compress the offloaded device binaries so the packed .hip_fatbin stays
@@ -1392,6 +1393,17 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     USE_SABI 3
     WITH_SOABI)
   
+  # gfx906 QSA HIP prefill kernel (round-8 T-C): compile this TU with the
+  # scheduling that was benchmarked (iterative-ILP schedule + -O3; the rest of
+  # the extension keeps -O2).  L1 at the TP8 4096 prefill shape: 5.77 vs
+  # 10.08 ms/layer (1.75x); without the ILP schedule the 4-warp block loses
+  # ~15 %.
+  if(VLLM_GPU_ARCHES MATCHES "gfx906")
+    set_source_files_properties(
+      "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/qsa_prefill_hip.hip"
+      PROPERTIES COMPILE_FLAGS "-O3 -mllvm -amdgpu-sched-strategy=iterative-ilp")
+  endif()
+
   if(TARGET _rocm_C_skinny)
     target_link_libraries(_rocm_C PRIVATE _rocm_C_skinny)
   else()

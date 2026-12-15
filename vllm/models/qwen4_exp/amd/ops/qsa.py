@@ -2004,13 +2004,13 @@ def qsa_sparse_paged_attention(
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
-    # Round-6 T2: clean fp16 prefill kernel with a full/tail split (no mask work
-    # on full tiles) + unmasked K/V and block-table loads.  L1 at the TP8 4096
-    # shape: 11.93 -> 10.05 ms/layer (-1.85 ms/layer, -22.2 ms/12L across the
-    # 12 QSA layers; numerics max abs 3.05e-5 vs the narrow tile, mean 2e-9;
-    # 239 VGPR, 0 spills, 1 warp, 4 programs/CU).  Prefill only; Python-only
-    # (no rebuild); default OFF -- unset keeps the current launch unchanged.
-    gfx906_prefill_fulltail = (
+    # Prefill-only shape gate shared by the two gfx906 full-service prefill
+    # paths below (Triton full/tail kernel and the hand-written HIP kernel):
+    # fp16 K/V + q, head_dim 256, 3/6 q heads per KV group (TP8/TP4), one KV
+    # head per rank, 16-token tiles inside a page, a single split, rows > 512
+    # (decode keeps the narrow/splitk path), causal query positions, and the
+    # v_cache = k_cache + HEAD_DIM same-row view the kernels assume.
+    gfx906_prefill_shape = (
         num_splits == 1
         and on_gfx906()
         and q.dtype == torch.float16
@@ -2026,7 +2026,41 @@ def qsa_sparse_paged_attention(
         and v_cache.stride() == k_cache.stride()
         and v_cache.data_ptr() - k_cache.data_ptr()
         == head_dim * k_cache.element_size()
-        and os.getenv("VLLM_GFX906_QSA_PREFILL_FULLTAIL", "0") == "1"
+    )
+    # Round-6 T2: clean fp16 Triton prefill kernel with a full/tail split (no
+    # mask work on full tiles) + unmasked K/V and block-table loads.  L1 at the
+    # TP8 4096 shape: 11.93 -> 10.05 ms/layer (-1.85 ms/layer, -22.2 ms/12L
+    # across the 12 QSA layers; numerics max abs 3.05e-5 vs the narrow tile,
+    # mean 2e-9; 239 VGPR, 0 spills, 1 warp, 4 programs/CU).  Prefill only;
+    # Python-only (no rebuild); default OFF -- unset keeps the current launch
+    # unchanged.
+    gfx906_prefill_fulltail = gfx906_prefill_shape and (
+        os.getenv("VLLM_GFX906_QSA_PREFILL_FULLTAIL", "0") == "1"
+    )
+    # Round-8 T-C: hand-written HIP prefill kernel (csrc/rocm/qsa_prefill_hip.cu;
+    # 4 warps/block, q staged in a conflict-free LDS layout, K rows of both QK
+    # rounds prefetched, PV token-pair v_dot2).  L1 at the TP8 4096 shape:
+    # 5.77 ms/layer vs 10.08 ms for the Triton fulltail kernel (1.75x,
+    # -51.7 ms/12L); numerics vs fp32 ref max abs 4.66e-5 (same as Triton).
+    # Default OFF; unset falls back to the Triton fulltail / narrow path.
+    # Same shape gate as fulltail plus the contiguous layouts and dtypes the
+    # _rocm_C op checks; the op itself validates all shapes/pointers.
+    gfx906_prefill_hip = (
+        gfx906_prefill_shape
+        and os.getenv("VLLM_GFX906_QSA_PREFILL_HIP", "0") == "1"
+        and q.is_contiguous()
+        and out.is_contiguous()
+        and indices.is_contiguous()
+        and block_table.is_contiguous()
+        and token_to_req.is_contiguous()
+        and query_positions.is_contiguous()
+        and indices.dtype == torch.int32
+        and block_table.dtype == torch.int32
+        and token_to_req.dtype == torch.int32
+        and query_positions.dtype == torch.int64
+        and k_cache.stride(2) == k_cache.stride(1)
+        and k_cache.stride(3) == 1
+        and hasattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip")
     )
     fuse_inverse_rht = (
         is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
@@ -2052,6 +2086,10 @@ def qsa_sparse_paged_attention(
             device=q.device,
         )
 
+    if gfx906_prefill_hip:
+        return torch.ops._rocm_C.qsa_prefill_hip(
+            q, k_cache, v_cache, indices, block_table, token_to_req, query_positions
+        )
     if gfx906_prefill_fulltail:
         launch_qsa(
             _qsa_ft_prefill_kernel,

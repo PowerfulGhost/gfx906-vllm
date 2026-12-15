@@ -162,6 +162,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! final_state, float scale) -> ()");
   rocm_ops.impl("rdna35_gdn_chunked", torch::kCUDA, &rdna35_gdn_chunked);
 #endif
+
+  // gfx906 QSA sparse prefill attention (hand-written HIP, round-8 T-C).
+  rocm_ops.def(
+      "qsa_prefill_hip(Tensor q, Tensor k_cache, Tensor v_cache, Tensor indices, "
+      "Tensor block_table, Tensor token_to_req, Tensor query_positions) -> Tensor");
+  rocm_ops.impl("qsa_prefill_hip", torch::kCUDA, &qsa_prefill_hip);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

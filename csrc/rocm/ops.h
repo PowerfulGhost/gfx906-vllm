@@ -113,3 +113,9 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                         std::optional<torch::Tensor> initial_state,
                         torch::Tensor& cu_seqlens, torch::Tensor& out,
                         torch::Tensor& final_state, double scale);
+
+// gfx906 QSA sparse prefill attention (hand-written HIP, round-8 T-C).
+torch::Tensor qsa_prefill_hip(torch::Tensor q, torch::Tensor k_cache,
+                              torch::Tensor v_cache, torch::Tensor indices,
+                              torch::Tensor block_table, torch::Tensor token_to_req,
+                              torch::Tensor query_positions);
