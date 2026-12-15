@@ -1161,3 +1161,142 @@ still RED (D-low [1,1,1,1,1,2,2,3] + C/E) — i.e. the corruption signature is
 still caught by D (and C/E), the upper band no longer flakes. `scratch/` is not
 a git repo (tooling file edited in place); the notes/38 change is in the docs
 mirror commit.
+
+## 18. Round-6 negatives: T1 GDN `chunk_h` rewrite + T4 decode glue fusion (closed; no boot of their own)
+
+**Round-6 window (2026-12-15 07:53–09:08, +08):** kernel-rewrite phase, four parallel
+engine-free L1 lanes on disjoint GPU pairs — **T1 `moerepack` GDN `chunk_h`** (dev 0–1),
+T2 `prefill-attn` QSA fulltail (2–3), T3 `port-moe` MoE w2 expert-loop (4–5), T4
+`kernel-fusion` decode glue (6–7); engine lane only after the lead's GO (hard stop 08:40
+for L1). Rules: no csrc/`vllm` edits in L1 except the one owner file, no rebuild/boot in
+L1, HIP candidates allowed **standalone in `scratch/`** (`hipcc --shared`) with the engine
+op from the unchanged `.so` as the same-process current arm. Hygiene: 0 engine containers
+during L1, disjoint leases, `rocm-smi` 0 % between runs, tree `30f0771429` and `.so
+66b8fb13` untouched through L1. The two adopted wins of the round are T3 (MoE w2
+expert-loop + M-gate, **§19**, canonical row `tp8k6f`) and T2 (QSA fulltail, `f5582a8af1`,
+`notes/49` §8.2); T3's production change and the round-6 e2e boots are recorded in §19 and
+`notes/50`, the round-6 overview. **T1 and T4 closed negative — no boot was spent on
+either.** Sources: `scratch/k6_chunkh/result.md` (T1), `scratch/k6_glue/{result.md,
+for_report.md,census.csv,probe.py,cat_q8.cu}` (T4).
+
+### 18.1 T1 — GDN `chunk_h` rewrite: 0 ms recovered (closed; GDN residual ≈74 ms is kernel-redesign-only)
+
+**Target:** `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` — the largest GDN chunked
+piece, **22.2 ms/36L = 0.617 ms/layer** (trace), residual GDN ≈74 ms. Harness:
+`scratch/k6_chunkh/chunkh_probe{,2,3}.py` (chain `chunk_gated_delta_rule_fwd` at T=4096,
+H=6, Hg=2, K=V=128, BT=64, with the `tp8gdn` pins active: chunk_h 16x4, chunk_o 64x64x4,
+recompute 32x32+w4s2) and `chunkh_diag.py` (direct kernel timing + feature/dot switches);
+paired A/B, 8 alternating rounds × 3 reps, per-round median delta + CV. Raw:
+`results/kernel/moe/gdn-r6-chunkh-20261215-0800/` (probe/probe2/probe3/diag logs + CSVs),
+leases `…5972a643` (07:54:13–07:58:15) and `…abc00864` (07:59:57–08:00:12), both released
+(rocm 0 % ×8 after each; no container/boot); tree/`.so` untouched.
+
+**Baseline measured:** chain 1.356–1.360 ms/layer; **`chunk_h` alone 0.557–0.569 ms/layer
+steady** (×36 = 20.1–20.5 ms; first two post-warmup medians 0.630–0.633; trace 0.617/22.2 —
+consistent). 48 programs (`V/16=8` × `H=6`) on 60 CUs, 64 sequential chunks, **1 block/CU**
+(2-stage LDS already 43–56 KB; 3 stages OOM: "Required 67584, Hardware limit 65536"). So
+there is ≤1.25× CU-fill headroom in any parallelism scheme.
+
+| candidate (paired A/B, chain delta; ×36 = per prefill) | Δ ms/layer | ×36 | round-CV | numerics vs base |
+|---|---:|---:|---:|---|
+| configs vs pinned 16x4s2: s1 / w8 / w2 / BV8 / BV8w8 / BV32 / BV32w2 | +0.032 / +0.250 / +0.902 / +0.382 / +0.359 / +0.740 / +3.491 | +1…+126 ms | 1–44 % | — (all worse) |
+| repeat arm (control) | 0.000 | 0.0 | — | — |
+| **single-tile K=128** `h_v2` (2 dots instead of 4; `[K,BV]` state) 16x4s2 | **+0.031** | **+1.1** | 3–4 % | **bitwise identical** (o 0/3,145,728; final 0/98,304) |
+| single-tile s1 / w8 / w2 / BV8 | +0.074 / +0.508 / +1.240 / +0.336 | +2.7 / +18.3 / +44.6 / +12.1 | | bitwise identical |
+| **transposed state** `h_v3` (`[BV,K]`; dots N=64/128 instead of N=16) | **+0.281** | **+10.1** | 29 % | bitwise identical |
+| transposed s1 / w8 / w2 | +0.229 / +0.379 / +0.776 | +8.3 / +13.6 / +27.9 | | bitwise identical |
+| **fp32 dots** (b_w/b_k → fp32; f32/f16, f16/f32, f32/f32) | +0.510 / +0.612 / +1.307 | +18.4 / +22.0 / +47.1 | 8–14 % | maxabs 7.6e-6–1.0e-5 (state kept fp32 for the dot) |
+| fp32 dots w8 | +2.59 / +3.46 | +93 / +125 | | | |
+
+Config space is therefore exhausted (pinned 16x4s2 is the optimum of BV∈{8,16,32} ×
+w∈{2,4,8} × s∈{1,2,3}); **halving the dot count, enlarging N, and fp32 dots all fail** →
+the cost is proportional to the MACs, executed by Triton's fp16 `tl.dot` at low efficiency.
+
+**Mechanism (the actionable finding):** an `h_dbg` copy of the kernel with
+`DO_DOT1/DO_DOT2/DO_G` switches (16x4s2; copy 0.728 ms/layer, use ratios) gives
+`no_dot1` 0.348, `no_dot2` 0.420, **`no_dots` 0.216**, `no_g` 0.585, `no_store` 0.582, so
+**the two dependent `tl.dot` chains are ≈70 % of `chunk_h` (≈0.39 of 0.56 ms/layer)**;
+loads/stores/g/loop ≈0.16–0.22. Dot throughput: 805 M MAC = 1.61 GFLOP/layer in ≈0.39 ms →
+**≈4.1 TF ≈ 15 % of the 26.4 TF fp16 peak** (overall kernel 2.4–2.9 TF); the dots are
+serialized (`w@h` → elementwise → `k^T@v` → next chunk). Feature decomposition via the
+kernel's own flags (g=None / v_new=None / ht=None / h0=None) is drift-noise (±0.05–0.08 ms
+unpaired); none is a lever.
+
+**Two-level chunk scan — rejected on math + occupancy:** the recurrence is affine, not a
+scalar decay: `H' = a·H + K^T D (u − W H) = (a I − K^T D W) H + K^T D u` with
+`a = exp(g_last)`, `D = exp(g_last − g)`. Combining segments needs the K×K transition
+`A_seg = Π (a_i I − C_i)`, `C_i = K_i^T D_i W_i` (rank ≤ BT=64): building C_i is
+128·64·128 = 1.05 M MAC and each K×K product is 128³ = 2.1 M MAC ≈ **the whole per-chunk
+work** (2.1 M MAC) → the combine adds ≥2× work, plus a second pass; the parallelism
+headroom is 60/48 = **1.25×** (1 block/CU; more blocks do not raise occupancy) → 1.25× fill
+vs ≥2–3× extra work = strictly worse. `h0 = 0` only removes the transition matrix for
+segment 0; segments ≥1 still need `P_t·H_start` or a re-run. K-split is blocked by the
+`w@H` coupling; V-split beyond 8 blocks (BV=8) is worse (+13–14 ms ×36).
+
+**HIP candidate — assessed, not attempted (allowed but not funded):** the only remaining
+path that attacks the 15 %-of-peak fp16 dots: 48 blocks × 256 threads; H fp32 8 KB + a
+transposed fp16 copy 4 KB in LDS, w/k 16 KB each, v 2 KB (~46 KB, 1 block/CU); dot1 with
+`v_dot2_f32_f16` inline asm (k-contiguous w, transposed fp16 H), dot2 with transposed
+`b_v[c][j]`/`k[k][j]` (row padding vs 32-way bank conflicts). Expected ceiling:
+`chunk_h` 0.56 → 0.27–0.38 ms/layer = **−0.18…−0.29 ms/layer = −6.5…−10.4 ms/36L**, i.e.
+at/below the −10 ms gate even if it works, ~1.5–2 h with bounded (non-bitwise, fp16-dot2
+accumulation) numerics. **Deprioritized**: the same 15 %-of-peak Triton-dot wall governs
+recompute/chunk_o/kkt, so the GDN residual ≈74 ms is kernel-redesign-only and a HIP
+`chunk_h` alone is marginal.
+
+### 18.2 T4 — decode glue fusion: no single-slot fusion clears the gates (follow-up only)
+
+**Window:** dev 0–1 (`t4-glue-fuse`), lease released 08:11; GPUs 0 %, no container/boot,
+tree untouched. Artifacts `scratch/k6_glue/` (census 76 rows, 1996 c1 / 3003 c8 kernels).
+
+**Budget correction (the key result):** `norm_elem` 3.39 ms over 811 c1 (5.75/1279 c8) is
+**profiler kernel duration**; the **measured in-graph marginal of a glue launch in a dense
+mixed graph is 1.96 µs** (1.81 µs back-to-back), not the 4.03–4.09 µs trace duration. So
+all 811 c1 glue launches cost ≈1.6 ms of real stream time and the epilogue-able share is
+≈0.9 ms — even absorbing every launch into a producer with zero work stays below the
+−1.5 ms c1 gate.
+
+**Measured prototype (bitwise-exact):** fused `torch.cat(2 HC chunks) + quantize_q8_1` at
+the real c8 shape (`[4,2560]×2 → [8,2560]` fp16 + `[8,720]` int32 q8_1,
+`scratch/k6_glue/cat_q8.cu`) vs the engine's own ops from the unchanged `.so 66b8fb13` in
+the same process, paired alternating graph rounds ×10: **5.39 µs/chain (CV 4.4 %) →
+2.17 µs (CV 1.8 %)**; in a dense mixed graph 6.52 → 2.21 µs/chain (**−4.31 µs**) →
+**−0.405 ms/step c8** (93.9 chains/step; per layer 2× = −8.6 µs; ×48 = −0.414 ms) and
+**c1 0**; numerics: fp16 cat bitwise-equal, q8_1 **byte-exact** (0 diff bytes). The best c1
+epilogue (quantize into the `hc_up_gate` producer, 96 calls = 2/layer) is marginal 1.96 µs
+minus ~0.3 µs work → **≈ −0.16 ms c1**, 0 c8 — below the −0.8 ms negative line and it needs
+`skinny_gemms_llmm1.cu` + Python plumbing.
+
+**Where the c8 glue money is:** the 4-row HC-chunk rejoin `torch.cat` — 328.9 calls/step,
+1.558 ms raw trace (281.8 two-input chunk cats at ≈4.5 µs each for 40 KB — the
+`CatArrayBatchedCopy` kernel, not the launch). They exist only because `_native_hc_mix`
+chunks rows 5–8 into 2×4; the durable fix is the **HC 8-row template / HC-Q8 path** (HC
+lane; `notes/42` §9; open item = up-gate parallelisation), which also halves HC kernel calls
+at c8 (192 → 96). The cat+quantize fusion is the fallback if chunking stays: −0.41 ms c8.
+
+**Round-7 follow-up price (measured marginals, 6–8 producer TUs, no HC-8row double count):**
+quantize-into-`hc_up_gate` −0.16 c1; silu+quant into gate_up GEMV −0.16/−0.15; AR-copy into
+producer epilogue −0.19/−0.17; residual-add into hc_norm −0.08; scalar_sigmoid_mul into
+`_hc_gemv` −0.08; QSA chain fusion −0.15; fill removal −0.09/−0.25; cat+quantize −0.41 c8 →
+**≈ −0.9…−1.0 ms c1, ≈ −1.5…−2.0 ms c8** — c1 below the gate, c8 only reachable with the
+HC-chunking fix counted. **Recommendation: do not fund a glue-fusion rebuild; if round 7
+wants one item, take the HC 8-row path (HC lane), not a T4 epilogue.**
+
+### 18.3 Round-6 process/hygiene (for the record)
+
+L1 was fully engine-free: four disjoint 2-GPU leases, no engine container, no boot, no
+csrc/`vllm` edits except each track's pre-agreed owner file, no csrc rebuild; tree
+`30f0771429` and `.so 66b8fb13` byte-identical through the window; `rocm-smi` 0 % ×8 on
+every release. T1 and T4 both ran paired/same-process A/B against the engine's own op on
+the unchanged `.so`, so their negatives are same-binary statements, not probe-baseline
+claims (the round-4 lesson, §16.1/§19.2 of `notes/99`). T3 and T2 then used the engine lane
+after the lead's GO: `tp8k6off`/`tp8k6` (b1 `.so a721d9e7`, c8 +2.1 ms w2-loop bug,
+JIT-polluted first attach) are diagnostic; the canonical pair on `.so b2 45e121a9` is
+`tp8k6fo` control → **`tp8k6f` treatment (21 vars) = canonical row** (c1 17.942 / c8 51.670
+/ prefill_4096 2260.634 / TTFT@4096 1811.881 / S2 1813.25 / P1 63,230.2; ΔS2 −81.75 ms,
+ΔP1 −2,805.3 ms, Δc8 +0.09 = noise; both gates GREEN; **prefill parity vs llama.cpp
+crossed: pp4096 1.032×, S2 1.031×, P1 1.20×**). `.so` epochs/backups
+`scratch/_C.abi3.so.{66b8fb13,a721d9e7,45e121a9}.bak`; builds
+`logs/k6_moe_build.log` (b1) / `logs/k6_moe_build2.log` (b2); T3's op table, M-gate,
+c8 attribution and JIT caveat are §19 (port-moe); T2's kernel/L1 and its e2e share are
+`notes/49` §8.2/§9.
