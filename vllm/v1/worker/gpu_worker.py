@@ -857,6 +857,33 @@ class Worker(WorkerBase):
         # valid when requests arrive.
         set_torch_threads_for_runtime()
 
+        # Round-8 AR push (notes/45 section 11.8): build the deferred push-AR
+        # IPC buffers here, on every rank, in lockstep and outside inference
+        # mode / outside any capture. The lazy default keeps them out of the
+        # weight-load phase (which would reproduce the ~6x load regression);
+        # this hook is the explicit all-ranks ready-up before capture.
+        self._force_ready_deferred_push_ar()
+
+    def _force_ready_deferred_push_ar(self) -> None:
+        """Lockstep post-load ready-up for the deferred 8-rank push AR buffers."""
+        try:
+            tp = get_tp_group()
+            ca_comm = getattr(tp.device_communicator, "ca_comm", None)
+            if ca_comm is None or getattr(ca_comm, "_push_lazy_args", None) is None:
+                return
+            if torch.distributed.is_initialized() and tp.cpu_group is not None:
+                torch.distributed.barrier(group=tp.cpu_group)
+            logger.info(
+                "Custom allreduce: lockstep push-AR init after weight load "
+                "(rank %s of tp group)",
+                tp.rank_in_group,
+            )
+            ca_comm.force_ready()
+            if torch.distributed.is_initialized() and tp.cpu_group is not None:
+                torch.distributed.barrier(group=tp.cpu_group)
+        except Exception as exc:  # never turn a working boot into a failed one
+            logger.warning("post-load push-AR force_ready failed: %s", exc)
+
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
         shared VllmConfig."""

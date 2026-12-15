@@ -48,6 +48,10 @@ _CAR_PUSH_MULTI_RANK = os.environ.get(
 _CAR_PUSH_LAZY = os.environ.get(
     "VLLM_GFX906_CUSTOM_AR_PUSH_LAZY", "1"
 ).lower() in ("1", "true", "yes", "on")
+# Round-8 per-rank markers so a capture-time hang is locatable in one boot.
+_CAR_PUSH_DEBUG = os.environ.get(
+    "VLLM_GFX906_CUSTOM_AR_PUSH_DEBUG", "0"
+).lower() in ("1", "true", "yes", "on")
 
 _ReduceScatterBackend = Literal["legacy", "mnnvl_lamport", "mnnvl_multimem"]
 _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES = (2, 4, 8)
@@ -419,6 +423,55 @@ class CustomAllreduce:
             self.close()
             self.disabled = True
 
+    def _push_debug(self, step: str) -> None:
+        if _CAR_PUSH_DEBUG:
+            logger.info(
+                "[push-ar-debug] rank=%s pid=%s step=%s",
+                getattr(self, "rank", "?"),
+                os.getpid(),
+                step,
+            )
+
+    @staticmethod
+    def _allocate_shared_buffer_broadcast(
+        size_in_bytes: int, group: ProcessGroup | None = None
+    ) -> list[int]:
+        """`create_shared_buffer` without `dist.all_gather_object`.
+
+        `all_gather_object` is documented as incompatible with the gloo backend
+        under inference mode (pytorch/pytorch#126032), and the deferred push init
+        can be reached from a serving-time path. `broadcast_object_list` is the
+        pattern `register_graph_buffers` already uses; the IPC handle is shipped
+        as bytes because it is a uint8 tensor returned by the C++ op.
+        """
+        pointer, handle = ops.allocate_shared_buffer_and_handle(size_in_bytes)
+        world_size = dist.get_world_size(group=group)
+        rank = dist.get_rank(group=group)
+        handle_bytes = bytes(handle.cpu().numpy().tobytes())
+        handles: list[bytes | None] = [None] * world_size
+        for src in range(world_size):
+            obj = [handle_bytes if src == rank else None]
+            dist.broadcast_object_list(obj, src=src, group=group, device="cpu")
+            handles[src] = obj[0]
+        pointers: list[int] = []
+        for i, handle_i in enumerate(handles):
+            if i == rank:
+                pointers.append(pointer)
+            else:
+                assert handle_i is not None
+                pointers.append(
+                    ops.open_mem_handle(
+                        torch.frombuffer(bytearray(handle_i), dtype=torch.uint8)
+                    )
+                )
+        return pointers
+
+    def force_ready(self) -> None:
+        """Build the deferred push-path buffers now (post-load lockstep hook)."""
+        if self._push_lazy_args is None:
+            return
+        self._ensure_push_ready()
+
     def _ensure_push_ready(self) -> None:
         """Build the push path's IPC buffers on first use (lazy construction).
 
@@ -426,27 +479,38 @@ class CustomAllreduce:
         of the x8 PCIe board ~6x even with the checkpoint in page cache
         (notes/45 section 11). Nothing in the push kernel needs the buffers
         before the first capture/forward, both of which run after the load.
+        Round 8: the worker calls `force_ready()` from a barrier-ed lockstep
+        point after the load (GPUWorker.load_model), so this lazy fallback should
+        normally not run from a serving-time path.
         """
         lazy_args = self._push_lazy_args
         if lazy_args is None or self._push_ready:
             return
         self._push_lazy_args = None
         group, max_size, legacy_buffer_size = lazy_args
-        self.meta_ptrs = self.create_shared_buffer(
-            ops.meta_size() + max_size, group=group, uncached=True
+        self._push_debug("ensure:start")
+        self.meta_ptrs = self._allocate_shared_buffer_broadcast(
+            ops.meta_size() + max_size, group=group
         )
-        self.buffer_ptrs = self.create_shared_buffer(legacy_buffer_size, group=group)
+        self._push_debug("ensure:meta_alloc_and_ipc_done")
+        self.buffer_ptrs = self._allocate_shared_buffer_broadcast(
+            legacy_buffer_size, group=group
+        )
+        self._push_debug("ensure:buffer_alloc_and_ipc_done")
         self.rank_data = torch.empty(
             8 * 1024 * 1024, dtype=torch.uint8, device=self.device
         )
+        self._push_debug("ensure:rank_data_done")
         self._ptr = ops.init_custom_ar(
             self.meta_ptrs, self.rank_data, self.rank, self.fully_connected
         )
+        self._push_debug("ensure:init_custom_ar_done")
         ops.register_buffer(self._ptr, self.buffer_ptrs)
+        self._push_debug("ensure:register_buffer_done")
         self._push_ready = True
         logger.info_once(
-            "Custom allreduce: push-path buffers initialised on first use "
-            "(VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=1), after the weight load.",
+            "Custom allreduce: push-path buffers initialised after the weight "
+            "load (VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=1).",
             scope="global",
         )
 
