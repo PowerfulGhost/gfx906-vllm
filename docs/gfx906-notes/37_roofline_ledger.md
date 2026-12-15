@@ -733,7 +733,7 @@ ms = 2073.0 t/s.**
   ms/48L at 64 % byte roof / 48 % useful; expected −50…−77 ms/48L; needs a separate kernel — w1
   row-tile 320 KB > LDS); QSA hand-written HIP (~121 ms/12L remaining class); HC 8-row/Q8 path (c8);
   HC epilogue GEMM fusions (~18 + ~21 ms, need custom GEMMs beating rocBLAS 13.2/19.4 TF); GDN
-  chunk_h deprioritized; warmup tooling + re-pin `quick_probe --check` to `tp8k6f`.
+  chunk_h deprioritized; `--check` re-pin to `tp8k6f` done 09:10; warm-up tooling follow-up.
 * Rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → `tp8gdn` → **`tp8k6f`** (+ same-binary
   control `tp8k6fo`; diagnostics `tp8k6off`/`tp8k6` on b1). **Canonical `tp8k6f`.**
 
@@ -899,8 +899,7 @@ Evidence base:
    **1.96 µs**, not 4.1–4.5 trace → c1 glue ≈1.6 ms real; best fusion −0.405 ms c8 / 0 c1; c8 item
    = 4-row HC-chunk rejoin `torch.cat` 328.9 calls/1.558 ms → HC 8-row path, round-7). **Remaining
    (round-7 order):** MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC
-   8-row/Q8 c8 path; HC epilogue fusions ~18–21 ms; GDN deprioritized; warmup tooling + re-pin
-   `quick_probe --check` to `tp8k6f`. Rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` →
+   8-row/Q8 c8 path; HC epilogue fusions ~18–21 ms; GDN deprioritized; `--check` re-pin to `tp8k6f` done 09:10; warm-up tooling follow-up. Rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` →
    `tp8gdn` → **`tp8k6f`** (+ control `tp8k6fo`). The old "2453 − (147+148+190+88)" / "2039 −
    (190+88)" projections are superseded by the measured **S2 1957.9 → 1914.15 → 1895.6 →
    1813.25 ms**.
@@ -1776,7 +1775,7 @@ kernel-redesign-only, deprioritized). **T4 glue negative/closed** (in-graph marg
 4.1–4.5; c1 glue ≈1.6 ms real; best fusion −0.405 ms c8 / 0 c1; c8 item = 4-row HC-chunk rejoin
 `torch.cat` 328.9/1.558 ms → HC 8-row path). **Remaining (round-7 order):** MoE w1 expert-loop
 ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path; HC epilogue fusions ~18–21
-ms; GDN deprioritized; warmup tooling + re-pin `quick_probe --check` to `tp8k6f`. **No config/tile
+ms; GDN deprioritized; `--check` re-pin to `tp8k6f` done 09:10; warm-up tooling follow-up. **No config/tile
 lever left; rows chain `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → `tp8gdn` → `tp8k6f`
 (canonical). Open: kernel redesigns only.**
 nodes + **5.95 kernel (465 GB/s)**; c8 50.47 = 11.22 AR + 9.22 HBM + 3.78 nodes + **26.24
@@ -2262,7 +2261,7 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | prefill | **prefill_4096 2090.69 t/s / 1959.16 ms** (attach), **S2 4096/256 1957.0 / 1958.8 ms (2093 t/s)**, TTFT@512 447.91 ms — vs `tp8final` 2004.68 / 2043.22 / 2039.0 / 462.02 → **+4.3 % / −84.1 ms (attach), S2 −81 ms, TTFT@512 −14.1 ms**; vs `iso-revert` 1668.27 / 2455.25 → **+25.3 % / −496 ms** | same |
 | decode | c1 **17.956** / c8 **52.382** / agg **152.7** vs `tp8final` 17.867 / 52.195 / 153.27 → **+0.09 / +0.19 ms = noise**; S2 decode 54.8/54.6 vs 54.53 unchanged | same |
 | parity | **pp4096 2093 vs llama.cpp 2190 = 0.955×** (was 0.92×); gap to 1902 ms yardstick **~55 ms** (S2 1957) / ~57 ms (attach 1959.2); old "2453 − (147+148+190+88)" and "2039 − (190+88)" arithmetic **superseded** | same; `notes/99` §18.3 |
-| remaining levers | *(rev 5.26 final: prefill parity crossed 1.032×/1.031×; no config/tile lever left)* **round 6 adopted**: MoE w2 expert-loop (op −56.6 ms/48L, bitwise; M≥128 gate) + QSA fulltail (−22.2 ms/12L); **round 5**: GDN pinned-tile overrides; **round 4**: HC combine_norm + MoE two-phase; **QSA multi-row** 1.02× closed; pinned FLA optimal; **remaining = kernel redesigns**: MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path (4-row HC-chunk rejoin cat 328.9/1.558 ms); HC epilogue fusions ~18–21 ms; GDN chunk_h deprioritized (HIP ceiling −6.5…−10.4 ms/36L; ≈74 ms at 1–3 TF); warmup tooling + re-pin `quick_probe --check` to `tp8k6f`; **parity 1.032× attach / 1.031× S2; P1 1.20×; pp512 1.38×; decode 1.21/1.29/1.42×** | `lead` 09:08; `notes/50` §5; `notes/33` §15–§17; `notes/49` §7.1/§8.2; `notes/42` §9/§12; `notes/29` §R |
+| remaining levers | *(rev 5.26 final: prefill parity crossed 1.032×/1.031×; no config/tile lever left)* **round 6 adopted**: MoE w2 expert-loop (op −56.6 ms/48L, bitwise; M≥128 gate) + QSA fulltail (−22.2 ms/12L); **round 5**: GDN pinned-tile overrides; **round 4**: HC combine_norm + MoE two-phase; **QSA multi-row** 1.02× closed; pinned FLA optimal; **remaining = kernel redesigns**: MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path (4-row HC-chunk rejoin cat 328.9/1.558 ms); HC epilogue fusions ~18–21 ms; GDN chunk_h deprioritized (HIP ceiling −6.5…−10.4 ms/36L; ≈74 ms at 1–3 TF); `--check` re-pin to `tp8k6f` done 09:10; warm-up tooling follow-up; **parity 1.032× attach / 1.031× S2; P1 1.20×; pp512 1.38×; decode 1.21/1.29/1.42×** | `lead` 09:08; `notes/50` §5; `notes/33` §15–§17; `notes/49` §7.1/§8.2; `notes/42` §9/§12; `notes/29` §R |
 | c8 side | **unchanged** — repack is dense prefill only; decode keeps canonical layout: c8 52.195/52.382, AR 11.22, kernel 26.24, ceilings 433/391/~355–363; c1 unchanged | same; §5.2 |
 | B (QSA multi-row) | **open with bound unchanged** in this rev; L1 shot running; e2e boot if ≥1.25× → row for rev 5.20 | `lead` 05:20 |
 | pending | **P1 row** (reval2 confirm) | `lead` 05:20 |
@@ -2360,6 +2359,6 @@ Arm boot: two-flag base + `VLLM_QWEN4EXP_GDN_OUTPROJ_GEMV=1`, canonical `[1..8]`
 | T1 GDN chunk_h — negative | 0.557–0.569 ms/layer (×36 = 20.1–20.5; trace 0.617/22.2); 48 programs/60 CUs, 1 block/CU, 64 chunks; all Triton rewrites neutral/slower (single-tile +0.031 → +1.1 ms; transposed +0.281 → +10.1; fp32 +0.51–1.31 → +18–47); two dependent `tl.dot` chains ≈70 % of kernel at ~4.1 TF = 15 % of 26.4 TF fp16 peak; two-level scan rejected (affine recurrence, K×K ≥2× work vs 1.25× fill); HIP ceiling −6.5…−10.4 ms/36L → **deprioritized; GDN ≈74 ms kernel-redesign-only** | `notes/50` §0; `moerepack` 09:00 |
 | T4 glue — negative | census 76 rows (1996 c1 / 3003 c8); **in-graph glue-launch marginal 1.96 µs** (dense mixed graph; 1.81 back-to-back), not the 4.03–4.09 trace → **corrects §7②'s "811 × 4.2 µs" (~2× overstatement)**; c1 glue ≈1.6 ms real, epilogue-able ≈0.9 ms; best fused chain 2.17 vs 5.39 µs/chain → −0.405 ms c8 / 0 c1 (bitwise); best c1 epilogue ≈ −0.16 ms → not funded; only >1 ms c8 item = 4-row HC-chunk rejoin `torch.cat` (328.9 calls, 1.558 ms) → HC 8-row path, round-7 −0.9…−1.0 c1 / −1.5…−2.0 c8 | `notes/50` §0; `kernel-fusion` 09:00; `notes/42` §9 |
 | parity | **CROSSED: pp4096 2260.6/2190 = 1.032×** (1811.9 vs 1870.3 ms = 58.4 ms faster); **S2 1.031×**; **P1 2073.0/1728 = 1.20×**; pp512 **1181.6/857 = 1.38×**; decode **1.21 / 1.29 / 1.42×** (`tp8final` basis); vs `tp8final`: prefill +12.77 %, TTFT@4096 −231.3 ms, S2 −225.75 ms, P1 −7.66 s, c1 +0.4 %, c8 −1.0 %; progression 0.955× → 0.968× → 0.976× → 0.986×/0.987× → **1.032×/1.031×** | report; this note §7④/§8 |
-| remaining (round 7) | MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path (4-row HC-chunk rejoin cat 328.9/1.558 ms); HC epilogue fusions ~18–21 ms; GDN deprioritized; warmup tooling + re-pin `quick_probe --check` to `tp8k6f`; **no config/tile lever left** | `notes/50` §5; QM 09:12 |
+| remaining (round 7) | MoE w1 expert-loop ~50–77 ms/48L; QSA hand-written HIP ~121 ms/12L; HC 8-row/Q8 c8 path (4-row HC-chunk rejoin cat 328.9/1.558 ms); HC epilogue fusions ~18–21 ms; GDN deprioritized; `--check` re-pin to `tp8k6f` done 09:10; warm-up tooling follow-up; **no config/tile lever left** | `notes/50` §5; QM 09:12 |
 | rows chain | `tp8final` → `tp8repack` → `tp8hc` → `tp8moe` → `tp8gdn` → **`tp8k6f`** (+ same-binary control `tp8k6fo`; diagnostics `tp8k6off`/`tp8k6` on b1) | report; §1/§9 |
 | edits | rev-5.26 header; §0 items 4/5/6④; §7② T4 calibration; §7④ round-6 bullets; §8 final measured block; §9 `tp8k6f` canonical + `tp8k6fo` control + `tp8gdn` round-5 + remaining rows; evidence-base bullet (rows chain); A.5 rev-5.26; reproducer ROUND 6. `tp8final` decode-basis stands; canonical → `tp8k6f` | — |

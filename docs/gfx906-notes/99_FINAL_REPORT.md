@@ -2171,14 +2171,14 @@ docker ps; rocm-smi --showuse --showmemuse                 # expect 0 containers
 Notes: `quick_probe.py`'s boot mode now defaults to the **final config** (label `probe-final`);
 `--no-levers` boots the two-flag `iso-revert` control, and `--no-gdn` / `--no-multivec` are older
 baselines; the final config's env/flags are the verbatim strings above (do not reconstruct).
-`--check` pins the **`tp8gdn`** windows since the round-5 close-out re-pin (2026-12-15 07:45:
-c1 17.957 ±2.5 %, c8 band 50.8–53.0 ms, agg 150.9–157.5, prefill 2160.066 ±2.5 %, TTFT 438.257
-±2.5 %; `notes/38` §4/§12, retro rule §13.3-3); `tp8gdn`/`tp8moe`/`tp8hc` pass, `tp8repack` /
-`tp8final` / `iso-revert` fail prefill/TTFT by design. **The round-6 rows pass c1/c8/agg/TTFT
-but not the `tp8gdn` prefill window — `tp8k6f` 2260.63 = +4.66 % over 2160.066 — so the pin must
-be re-pinned to `tp8k6f`** (tooling follow-up; §21.1). Before the re-pin the pin was the
-`tp8final` ±10 % windows, under which all round-3/4/5 rows passed; the old `kfusion-gdn`-pinned
-windows are stale. The
+`--check` pins the **round-6 canonical `tp8k6f`** windows since the round-6 close-out re-pin
+(2026-12-15 09:10; `notes/38` §4/§12, retro rule §13.3-3): c1 17.942 ±2.5 %, c8 band 50.8–53.0 ms,
+agg 150.9–157.5, prefill **2260.634 ±2.5 %**, TTFT 433.310 ±2.5 %. `tp8k6f` passes; `tp8k6fo` /
+`tp8gdn` / `tp8moe` / `tp8hc` / `tp8repack` / `tp8final` / `tp8k6off` fail prefill by design;
+`tp8k6` (b1 un-gated loop, warm 2267.8) passes prefill but fails the c8 band (53.64). History:
+`tp8gdn` was the 07:45 pin (c1 17.957 / prefill 2160.066 / TTFT 438.257); `tp8k6f`'s 2260.63 is
++4.66 % over the `tp8gdn` prefill ref, which is why the round-6 close-out re-pinned. The earlier
+`tp8final` ±10 % pin passed all round-3/4/5 rows; the old `kfusion-gdn`-pinned windows are stale. The
 probe's `agg_c8` is `8 × 1000 / step_c8_ms` (pure decode), never the wall-clock cell aggregate
 (`notes/38` §3/§4/§11, `notes/29` §A.4). The **batch-8 gate runs automatically on a probe boot**
 (`--gate auto`: b8 token dump → `reval2_numerics` → ppl b1+b8 → `numerics_gate` A–G; RED = stop,
