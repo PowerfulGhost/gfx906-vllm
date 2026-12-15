@@ -41,6 +41,15 @@
 #include <cstdint>
 #include <limits>
 
+#define QSA_SCALE 0.09016844005556002f  // 256^-0.5 * log2(e)
+
+// fp16x2 dot product accumulating into fp32 (v_dot2_f32_f16: c += a*b).
+static __device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
+  float d;
+  asm volatile("v_dot2_f32_f16 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "v"(c));
+  return d;
+}
+
 __global__ void __launch_bounds__(256) qsa_prefill_hip_kernel(
     const __half* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -245,9 +254,13 @@ torch::Tensor qsa_prefill_hip(torch::Tensor q, torch::Tensor k_cache,
               "qsa_prefill_hip requires FP16 paged K/V [blocks, page%16==0, 1, 256]");
   const int page_size = static_cast<int>(k_cache.size(1));
   TORCH_CHECK(k_cache.stride(2) == k_cache.stride(1) && k_cache.stride(3) == 1 &&
-                  v_cache.stride() == k_cache.stride(),
+                  v_cache.stride(0) == k_cache.stride(0) &&
+                  v_cache.stride(1) == k_cache.stride(1) &&
+                  v_cache.stride(2) == k_cache.stride(2) &&
+                  v_cache.stride(3) == k_cache.stride(3),
               "qsa_prefill_hip requires the [blocks, page, 1, 2*256] KV layout strides");
-  TORCH_CHECK(v_cache.data_ptr() - k_cache.data_ptr() ==
+  TORCH_CHECK(reinterpret_cast<const char*>(v_cache.data_ptr()) -
+                      reinterpret_cast<const char*>(k_cache.data_ptr()) ==
                   256 * k_cache.element_size(),
               "qsa_prefill_hip requires v_cache to be the +HEAD_DIM slice of the k_cache row");
   const int64_t max_base =
