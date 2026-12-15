@@ -85,6 +85,17 @@ def _gdn_grouped_mmvq_enabled() -> bool:
     }
 
 
+def _gdn_grouped_mmvq_gt4_enabled() -> bool:
+    # [gfx906-kfusion r8b] rows 5..8 grouped 4->1 launch (matrix-major output,
+    # VLLM_GFX906_GDN_GROUPED_MV=1); bitwise identical to the separate launches.
+    return os.getenv("VLLM_GFX906_GDN_GROUPED_MV", "0").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def _gdn_runtime_debug_enabled() -> bool:
     return bool(os.environ.get("VLLM_QWEN35_RUNTIME_DEBUG_FILE"))
 
@@ -631,13 +642,17 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
             # M=1 takes the grouped 4->1 launch (verified bit-identical to the
-            # separate launches). M=2..8 use the separate calls: the rows>4
-            # grouped path is disabled until its output layout is re-verified
-            # end-to-end against batch-8 numerics (see note 46).
+            # separate launches). M=5..8 take the row-major/matrix-major grouped
+            # multivec path only when VLLM_GFX906_GDN_GROUPED_MV=1 (note 46
+            # §10/§11: bit-identical to the separate launches, batch-8 gated).
+            # M=2..4 use the separate calls.
             grouped = None
             if (
                 self.use_grouped_gdn_mmvq
-                and num_tokens == 1
+                and (
+                    num_tokens == 1
+                    or (4 < num_tokens <= 8 and _gdn_grouped_mmvq_gt4_enabled())
+                )
                 and not torch.compiler.is_compiling()
             ):
                 from vllm.model_executor.layers.quantization.gguf import (

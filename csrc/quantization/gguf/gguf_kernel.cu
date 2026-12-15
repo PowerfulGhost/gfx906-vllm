@@ -2183,6 +2183,142 @@ static void mul_mat_vec_q_grouped_same_type_cuda(
   }
 }
 
+// [gfx906-kfusion r8b] Grouped Q8_0 multivec for rows 5..8: one launch over up
+// to 8 same-type weight matrices sharing one activation row.  One weight row
+// per 64-lane block, all nvecs (5..8) activation columns held in registers (the
+// multivec<1,8> geometry: weight row read once, tiny b/a rows folded into full
+// waves).  Two output contracts, selected by template VEC_MAJOR:
+//   * VEC_MAJOR=false (matrix-major): matrix m occupies
+//     [base*nvecs, base*nvecs + nmat*nvecs) with element v*nmat + local_row.
+//     Used ONLY by the grouped-same-type entry point; the Python side splits
+//     the flat output into contiguous [tokens, rows] matrices (no copies).
+//   * VEC_MAJOR=true (vec-major): dst[v * dst_stride + base + local_row], i.e.
+//     Y[v*total_rows + row_offset + row] for the sharded caller's dst=Y+offset.
+// ARMED ONLY FROM THE TWO DEDICATED ENTRY POINTS BELOW (never from the shared
+// grouped/sharded dispatch), each behind its own default-OFF env flag:
+//   VLLM_GFX906_GDN_GROUPED_MV=1  (grouped-same-type, matrix-major; GDN in-proj)
+//   VLLM_GFX906_QSA_QKV_MV=1      (sharded same-type group, vec-major; QSA qkv)
+static bool gfx906_gdn_grouped_mv_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("VLLM_GFX906_GDN_GROUPED_MV");
+    return env != nullptr && std::atoi(env) != 0;
+  }();
+  return enabled;
+}
+
+static bool gfx906_qsa_qkv_mv_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("VLLM_GFX906_QSA_QKV_MV");
+    return env != nullptr && std::atoi(env) != 0;
+  }();
+  return enabled;
+}
+
+static bool gfx906_grouped_mv_arm_ok(bool enabled, int64_t type, int vecs,
+                                     int64_t col) {
+  return enabled && type == 8 && vecs >= 5 && vecs <= 8 && col > 0 &&
+         (col % 512) == 0 && col <= (int64_t)1 << 30;
+}
+
+template <typename scalar_t, bool VEC_MAJOR>
+static __global__ __launch_bounds__(64) void mul_mat_vec_q8_0_grouped_multivec(
+    const void* __restrict__ vx0, const void* __restrict__ vx1,
+    const void* __restrict__ vx2, const void* __restrict__ vx3,
+    const void* __restrict__ vx4, const void* __restrict__ vx5,
+    const void* __restrict__ vx6, const void* __restrict__ vx7,
+    const void* __restrict__ vy, scalar_t* __restrict__ dst, const int ncols,
+    const int total_rows, const int nvecs, const int dst_stride, const int n0,
+    const int n1, const int n2, const int n3, const int n4, const int n5,
+    const int n6, const int n7) {
+  const int row = blockIdx.x;
+  if (row >= total_rows) {
+    return;
+  }
+  const void* ptrs[8] = {vx0, vx1, vx2, vx3, vx4, vx5, vx6, vx7};
+  const int ns[8] = {n0, n1, n2, n3, n4, n5, n6, n7};
+  int local_row = row;
+  int nmat = n0;
+  int base = 0;
+  const void* vx = vx0;
+  int cum = n0;
+#pragma unroll
+  for (int m = 1; m < 8; ++m) {
+    const int nm = ns[m];
+    if (row >= cum && row < cum + nm) {
+      vx = ptrs[m];
+      local_row = row - cum;
+      nmat = nm;
+      base = cum;
+    }
+    cum += nm;
+  }
+
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int nb = ncols / QK8_0;
+  const int q8_blocks_per_vec = ((ncols + 512 - 1) / 512 * 512) / QK8_1;
+  const block_q8_0* w =
+      static_cast<const block_q8_0*>(vx) + (size_t)local_row * nb;
+  const block_q8_1* x = static_cast<const block_q8_1*>(vy);
+  float tmp[8];
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    tmp[v] = 0.0f;
+  }
+  for (int b = lane; b < nb; b += WARP_SIZE) {
+    const block_q8_0* wb = w + b;
+    const float dw = __half2float(wb->d);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      if (v >= nvecs) {
+        break;
+      }
+      const block_q8_1* xb = x + (size_t)v * q8_blocks_per_vec + b;
+      const float dx = __low2float(xb->ds);
+      int dot = 0;
+#pragma unroll
+      for (int i = 0; i < QK8_0 / 4; ++i) {
+        dot = __dp4a(get_int_from_int8(wb->qs, i),
+                     get_int_from_int8_aligned(xb->qs, i), dot);
+      }
+      tmp[v] += dw * dx * static_cast<float>(dot);
+    }
+  }
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    if (v >= nvecs) {
+      break;
+    }
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+      tmp[v] += VLLM_SHFL_XOR_SYNC(tmp[v], mask);
+    }
+    if (lane == 0) {
+      if constexpr (VEC_MAJOR) {
+        dst[(size_t)v * dst_stride + (size_t)(base + local_row)] =
+            static_cast<scalar_t>(tmp[v]);
+      } else {
+        dst[(size_t)base * nvecs + (size_t)v * nmat + local_row] =
+            static_cast<scalar_t>(tmp[v]);
+      }
+    }
+  }
+}
+
+template <typename scalar_t, bool VEC_MAJOR>
+static void mul_mat_vec_q8_0_grouped_multivec_cuda(
+    const void* vx0, const void* vx1, const void* vx2, const void* vx3,
+    const void* vx4, const void* vx5, const void* vx6, const void* vx7,
+    const void* vy, scalar_t* dst, const int ncols, const int total_rows,
+    const int nvecs, cudaStream_t stream, const int* rows,
+    const int dst_stride) {
+  const dim3 block_nums(total_rows, 1, 1);
+  mul_mat_vec_q8_0_grouped_multivec<scalar_t, VEC_MAJOR>
+      <<<block_nums, WARP_SIZE, 0, stream>>>(
+          vx0, vx1, vx2, vx3, vx4, vx5, vx6, vx7, vy, dst, ncols, total_rows,
+          nvecs, dst_stride, rows[0], rows[1], rows[2], rows[3], rows[4],
+          rows[5], rows[6], rows[7]);
+}
+
 template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
           vec_dot_q_cuda_t vec_dot_q_cuda, bool KQ_PREPARED = false>
 static __global__ void mul_mat_vec_q_grouped_same_type_col2560(
@@ -2790,6 +2926,21 @@ torch::Tensor ggml_mul_mat_vec_q8_grouped_same_type(
   at::Tensor Y = torch::empty({vecs, total_rows}, options);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+  // [gfx906-kfusion r8b] rows 5..8: one grouped multivec launch, matrix-major
+  // output segments (Python splits matrix-major).  VLLM_GFX906_GDN_GROUPED_MV=1.
+  if (gfx906_grouped_mv_arm_ok(gfx906_gdn_grouped_mv_enabled(), type, vecs,
+                               col)) {
+    VLLM_DISPATCH_FLOATING_TYPES(
+        dtype, "ggml_mul_mat_vec_q8_grouped_same_type_mv", [&] {
+          mul_mat_vec_q8_0_grouped_multivec_cuda<scalar_t, false>(
+              ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
+              ptrs[7], (void*)quant_X.data_ptr(), (scalar_t*)Y.data_ptr(),
+              (int)col, (int)total_rows, vecs, stream, rows,
+              /*dst_stride=*/0);
+        });
+    return Y;
+  }
+
   VLLM_DISPATCH_FLOATING_TYPES(
       dtype, "ggml_mul_mat_vec_q8_grouped_same_type", [&] {
         ggml_mul_mat_vec_q8_grouped_dispatch<scalar_t>(
@@ -2828,6 +2979,19 @@ void ggml_mul_mat_vec_q8_grouped_same_type_out(
               "Grouped GGUF MMVQ output has incorrect shape");
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  // [gfx906-kfusion r8b] see ggml_mul_mat_vec_q8_grouped_same_type above.
+  if (gfx906_grouped_mv_arm_ok(gfx906_gdn_grouped_mv_enabled(), type, vecs,
+                               col)) {
+    VLLM_DISPATCH_FLOATING_TYPES(
+        Y.scalar_type(), "ggml_mul_mat_vec_q8_grouped_same_type_out_mv", [&] {
+          mul_mat_vec_q8_0_grouped_multivec_cuda<scalar_t, false>(
+              ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
+              ptrs[7], (void*)quant_X.data_ptr(), (scalar_t*)Y.data_ptr(),
+              (int)col, (int)total_rows, vecs, stream, rows,
+              /*dst_stride=*/0);
+        });
+    return;
+  }
   VLLM_DISPATCH_FLOATING_TYPES(
       Y.scalar_type(), "ggml_mul_mat_vec_q8_grouped_same_type_out", [&] {
         ggml_mul_mat_vec_q8_grouped_dispatch<scalar_t>(
@@ -2921,10 +3085,22 @@ torch::Tensor ggml_mul_mat_vec_q8_sharded(std::vector<torch::Tensor> W,
 
       scalar_t* dst = (scalar_t*)Y.data_ptr() + row_offset;
       if (group_size > 1) {
-        ggml_mul_mat_vec_q8_grouped_dispatch<scalar_t>(
-            ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
-            ptrs[7], (void*)quant_X.data_ptr(), dst, col, group_rows, vecs,
-            type, stream, rows, total_rows);
+        // [gfx906-kfusion r8b] rows 5..8: multivec geometry (vec-major output,
+        // dst_stride = total_rows) instead of the generic grouped kernel whose
+        // grid.y=vecs re-streams every weight row once per token.
+        // VLLM_GFX906_QSA_QKV_MV=1.
+        if (gfx906_grouped_mv_arm_ok(gfx906_qsa_qkv_mv_enabled(), type, vecs,
+                                     col)) {
+          mul_mat_vec_q8_0_grouped_multivec_cuda<scalar_t, true>(
+              ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
+              ptrs[7], (void*)quant_X.data_ptr(), dst, (int)col, group_rows,
+              vecs, stream, rows, (int)total_rows);
+        } else {
+          ggml_mul_mat_vec_q8_grouped_dispatch<scalar_t>(
+              ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
+              ptrs[7], (void*)quant_X.data_ptr(), dst, col, group_rows, vecs,
+              type, stream, rows, total_rows);
+        }
       } else {
         ggml_mul_mat_vec_q8_dispatch<scalar_t>(
             (void*)ptrs[0], (void*)quant_X.data_ptr(), dst, col, group_rows,
@@ -2995,10 +3171,22 @@ void ggml_mul_mat_vec_q8_sharded_out(std::vector<torch::Tensor> W,
 
       scalar_t* dst = (scalar_t*)Y.data_ptr() + row_offset;
       if (group_size > 1) {
-        ggml_mul_mat_vec_q8_grouped_dispatch<scalar_t>(
-            ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
-            ptrs[7], (void*)quant_X.data_ptr(), dst, col, group_rows, vecs,
-            type, stream, rows, total_rows);
+        // [gfx906-kfusion r8b] rows 5..8: multivec geometry (vec-major output,
+        // dst_stride = total_rows) instead of the generic grouped kernel whose
+        // grid.y=vecs re-streams every weight row once per token.
+        // VLLM_GFX906_QSA_QKV_MV=1.
+        if (gfx906_grouped_mv_arm_ok(gfx906_qsa_qkv_mv_enabled(), type, vecs,
+                                     col)) {
+          mul_mat_vec_q8_0_grouped_multivec_cuda<scalar_t, true>(
+              ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
+              ptrs[7], (void*)quant_X.data_ptr(), dst, (int)col, group_rows,
+              vecs, stream, rows, (int)total_rows);
+        } else {
+          ggml_mul_mat_vec_q8_grouped_dispatch<scalar_t>(
+              ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6],
+              ptrs[7], (void*)quant_X.data_ptr(), dst, col, group_rows, vecs,
+              type, stream, rows, total_rows);
+        }
       } else {
         ggml_mul_mat_vec_q8_dispatch<scalar_t>(
             (void*)ptrs[0], (void*)quant_X.data_ptr(), dst, col, group_rows,

@@ -132,6 +132,12 @@ ENABLE_GGUF_COALESCE_SAME_TYPE_SHARDS = _env_flag(
 ENABLE_GGUF_MERGED_PADDED_COMPAT = _env_flag("VLLM_GGUF_MERGED_PADDED", False)
 ENABLE_GGUF_SHARDED_MMVQ_Q8_CACHE = _env_flag("VLLM_GGUF_SHARDED_MMVQ_Q8_CACHE", True)
 ENABLE_GGUF_GROUPED_SAME_TYPE_MMVQ = _env_flag("VLLM_GGUF_GROUPED_SAME_TYPE_MMVQ", True)
+# [gfx906-kfusion r8b] rows 5..8 grouped Q8_0 multivec: when set, the csrc
+# grouped-same-type entry point returns matrix-major segments (see
+# mul_mat_vec_q8_0_grouped_multivec in gguf_kernel.cu) and the split below is
+# matrix-major.  Default OFF; only valid together with VLLM_QWEN4EXP_GDN_GROUPED_MMVQ
+# at GDN M=5..8.  Bitwise identical to the separate multivec launches.
+ENABLE_GFX906_GDN_GROUPED_MV = _env_flag("VLLM_GFX906_GDN_GROUPED_MV", False)
 ENABLE_GGUF_IQ_MOE_MMQ = _env_flag("VLLM_GGUF_IQ_MOE_MMQ", True)
 ENABLE_GGUF_QKV3_MMVQ = _env_flag("VLLM_GGUF_QKV3_MMVQ", False)
 ENABLE_GGUF_MOE_HOST_FUSED_ACT_W2 = _env_flag("VLLM_GGUF_MOE_HOST_FUSED_ACT_W2", True)
@@ -1887,6 +1893,28 @@ def try_grouped_gguf_linear_mmvq(
             out = fused_mul_mat_gguf_sharded_mmvq_q8(
                 quant_x, qweights, qweight_types, x.shape[1], x.dtype
             )
+    if (
+        ENABLE_GFX906_GDN_GROUPED_MV
+        and use_same_type_kernel
+        and qweight_types[0] == 8
+        and x.shape[1] > 0
+        and x.shape[1] % 512 == 0
+        and 4 < x.shape[0] <= 8
+    ):
+        # [gfx906-kfusion r8b] rows 5..8 on the same-type path return the
+        # matrix-major segments of mul_mat_vec_q8_0_grouped_multivec (csrc arm
+        # in ggml_mul_mat_vec_q8_grouped_same_type[_out], gated by the same
+        # VLLM_GFX906_GDN_GROUPED_MV flag).  Each output matrix is a contiguous
+        # [tokens, rows] view of the flat buffer: no copies, no layout change
+        # for any other caller.
+        vecs = x.shape[0]
+        flat = out.reshape(-1)
+        parts = []
+        off = 0
+        for n in split_sizes:
+            parts.append(flat[off:off + n * vecs].view(vecs, n))
+            off += n * vecs
+        return parts
     return list(torch.split(out, split_sizes, dim=-1))
 
 
