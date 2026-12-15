@@ -42,6 +42,12 @@ logger = init_logger(__name__)
 _CAR_PUSH_MULTI_RANK = os.environ.get(
     "VLLM_GFX906_CUSTOM_AR_PUSH", "0"
 ).lower() in ("1", "true", "yes", "on")
+# Defer the push path's IPC/uncached-buffer setup from engine start to the first
+# actual use (graph capture happens after the weight load). Default ON for the
+# push path; =0 restores the eager construction. See notes/45 section 11.
+_CAR_PUSH_LAZY = os.environ.get(
+    "VLLM_GFX906_CUSTOM_AR_PUSH_LAZY", "1"
+).lower() in ("1", "true", "yes", "on")
 
 _ReduceScatterBackend = Literal["legacy", "mnnvl_lamport", "mnnvl_multimem"]
 _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES = (2, 4, 8)
@@ -175,6 +181,8 @@ class CustomAllreduce:
         self._ptr = 0
         self.disabled = True
         self._push_multi_rank = False
+        self._push_ready = True
+        self._push_lazy_args: tuple | None = None
         self.mnnvl_buffer = None
         self.mnnvl_handle = None
         self.mnnvl_peer_buffers: list[torch.Tensor] | None = None
@@ -317,34 +325,52 @@ class CustomAllreduce:
             return
 
         self.disabled = False
+        # gfx906 PCIe push path: keep the engine-start constructor free of the
+        # IPC/uncached-buffer setup; it is built lazily at first use (capture or
+        # forward, i.e. after the weight load). VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=0
+        # restores the eager construction.
+        push_desired = bool(
+            _CAR_PUSH_MULTI_RANK
+            and current_platform.is_rocm()
+            and world_size > 2
+            and not fully_connected
+            and same_node
+            and _CAR_PUSH_LAZY
+        )
+        lazy_push = push_desired
         # Buffers memory are owned by this Python class and passed to C++.
         # Metadata composes of two parts: metadata for synchronization and a
         # temporary buffer for storing intermediate allreduce results.
-        if same_node:
-            self.meta_ptrs = self.create_shared_buffer(
-                ops.meta_size() + max_size, group=group, uncached=True
-            )
-        else:
-            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
-            self.meta_ptrs = [meta_ptr] * world_size
-        # This is a pre-registered IPC buffer. In eager mode, input tensors
-        # are first copied into this buffer before the operation is performed
         legacy_buffer_size = max(max_size, max_all_gather_size, max_reduce_scatter_size)
-        if same_node:
-            self.buffer_ptrs = self.create_shared_buffer(
-                legacy_buffer_size,
-                group=group,
-            )
+        if lazy_push:
+            self.meta_ptrs = []
+            self.buffer_ptrs = []
+            self.rank_data = None
         else:
-            buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(legacy_buffer_size)
-            self.buffer_ptrs = [buffer_ptr] * world_size
-        # This stores tuples of pointers to IPC buffers from all ranks.
-        # Each registered tuple contains at most 16 addresses.
-        # Allocating 8MB is enough for 65536 such tuples. The largest model uses
-        # fewer than 10000 registered tuples.
-        self.rank_data = torch.empty(
-            8 * 1024 * 1024, dtype=torch.uint8, device=self.device
-        )
+            if same_node:
+                self.meta_ptrs = self.create_shared_buffer(
+                    ops.meta_size() + max_size, group=group, uncached=True
+                )
+            else:
+                meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
+                self.meta_ptrs = [meta_ptr] * world_size
+            # This is a pre-registered IPC buffer. In eager mode, input tensors
+            # are first copied into this buffer before the operation is performed
+            if same_node:
+                self.buffer_ptrs = self.create_shared_buffer(
+                    legacy_buffer_size,
+                    group=group,
+                )
+            else:
+                buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(legacy_buffer_size)
+                self.buffer_ptrs = [buffer_ptr] * world_size
+            # This stores tuples of pointers to IPC buffers from all ranks.
+            # Each registered tuple contains at most 16 addresses.
+            # Allocating 8MB is enough for 65536 such tuples. The largest model
+            # uses fewer than 10000 registered tuples.
+            self.rank_data = torch.empty(
+                8 * 1024 * 1024, dtype=torch.uint8, device=self.device
+            )
         self.max_size = max_size
         self.max_all_gather_size = max_all_gather_size
         if max_mnnvl_all_gather_size is None:
@@ -366,16 +392,20 @@ class CustomAllreduce:
             and world_size > 2
             and not fully_connected
         )
-        self._ptr = ops.init_custom_ar(
-            self.meta_ptrs, self.rank_data, rank, self.fully_connected
-        )
-        ops.register_buffer(self._ptr, self.buffer_ptrs)
-        self._init_mnnvl_buffer(
-            max(
-                max_mnnvl_all_gather_size * world_size,
-                max_mnnvl_reduce_scatter_size,
+        if lazy_push:
+            self._push_lazy_args = (group, max_size, legacy_buffer_size)
+            self._push_ready = False
+        else:
+            self._ptr = ops.init_custom_ar(
+                self.meta_ptrs, self.rank_data, rank, self.fully_connected
             )
-        )
+            ops.register_buffer(self._ptr, self.buffer_ptrs)
+            self._init_mnnvl_buffer(
+                max(
+                    max_mnnvl_all_gather_size * world_size,
+                    max_mnnvl_reduce_scatter_size,
+                )
+            )
         if world_size in _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES:
             self.mnnvl_multimem_rs_supported = _all_ranks_true(
                 self.group,
@@ -388,6 +418,37 @@ class CustomAllreduce:
             )
             self.close()
             self.disabled = True
+
+    def _ensure_push_ready(self) -> None:
+        """Build the push path's IPC buffers on first use (lazy construction).
+
+        The eager construction at engine start slowed the host weight-load phase
+        of the x8 PCIe board ~6x even with the checkpoint in page cache
+        (notes/45 section 11). Nothing in the push kernel needs the buffers
+        before the first capture/forward, both of which run after the load.
+        """
+        lazy_args = self._push_lazy_args
+        if lazy_args is None or self._push_ready:
+            return
+        self._push_lazy_args = None
+        group, max_size, legacy_buffer_size = lazy_args
+        self.meta_ptrs = self.create_shared_buffer(
+            ops.meta_size() + max_size, group=group, uncached=True
+        )
+        self.buffer_ptrs = self.create_shared_buffer(legacy_buffer_size, group=group)
+        self.rank_data = torch.empty(
+            8 * 1024 * 1024, dtype=torch.uint8, device=self.device
+        )
+        self._ptr = ops.init_custom_ar(
+            self.meta_ptrs, self.rank_data, self.rank, self.fully_connected
+        )
+        ops.register_buffer(self._ptr, self.buffer_ptrs)
+        self._push_ready = True
+        logger.info_once(
+            "Custom allreduce: push-path buffers initialised on first use "
+            "(VLLM_GFX906_CUSTOM_AR_PUSH_LAZY=1), after the weight load.",
+            scope="global",
+        )
 
     def _init_mnnvl_buffer(self, stage_size: int) -> None:
         if torch_symm_mem is None or not current_platform.is_cuda():
@@ -501,6 +562,7 @@ class CustomAllreduce:
         `register_graph_buffers` call at the end of the context.
         It records all the buffer addresses used in the CUDA graph.
         """
+        self._ensure_push_ready()
         try:
             self._IS_CAPTURING = True
             yield
@@ -510,6 +572,7 @@ class CustomAllreduce:
                 self.register_graph_buffers()
 
     def register_graph_buffers(self):
+        self._ensure_push_ready()
         if self.mnnvl_only:
             # MNNVL collectives use pre-registered symmetric memory, not CUDA IPC.
             return
@@ -532,6 +595,7 @@ class CustomAllreduce:
         ops.register_graph_buffers(self._ptr, handles, offsets)
 
     def should_custom_ar(self, inp: torch.Tensor):
+        self._ensure_push_ready()
         if self.disabled or self.mnnvl_only or self.world_size > 8:
             return False
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
@@ -561,6 +625,7 @@ class CustomAllreduce:
         IPC-registered. Otherwise, inp is first copied into a pre-registered
         buffer.
         """
+        self._ensure_push_ready()
         if out is None:
             out = torch.empty_like(inp)
         chunk_numel = self.max_size // inp.element_size()
@@ -628,6 +693,7 @@ class CustomAllreduce:
         )
 
     def custom_all_gather(self, inp: torch.Tensor) -> torch.Tensor | None:
+        self._ensure_push_ready()
         if not self.should_custom_all_gather(inp):
             return None
         out_shape = (inp.shape[0] * self.world_size,) + inp.shape[1:]
