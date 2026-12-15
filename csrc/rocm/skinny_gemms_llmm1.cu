@@ -5,6 +5,8 @@
 #include "skinny_gemms.cuh"
 #include "ops.h"
 
+#include <cstdlib>
+
 template <int Tokens>
 __global__ void qwen4exp_hc_down_vec_kernel(
     const half* __restrict__ x, const half* __restrict__ weight,
@@ -180,6 +182,185 @@ __global__ void qwen4exp_hc_up_gate_kernel(
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Fast 8-row decode kernels (VLLM_QWEN4EXP_HC_MIX_FAST=1, tokens == 8 only).
+//
+// c8 used to run two 4-row chunks (two norm/down/up launches + 3 cats).  With
+// this flag the 8-row path is a single call using these two kernels:
+//
+// up: 8 output columns per CTA, 64 lanes = 8 cols x 8 j-slices; each lane owns
+// 40 halves (5 float4, half2 indices j*20..j*20+19) of ALL four branches.  The
+// dot chain per float4 is the shipped one (hmul2/hfma2 over 8 halves), so the
+// math is the same; only the fp32 sum order changes.  Reduction is a 3-step
+// 8-lane XOR butterfly over j (per token, per branch), then lanes j=0..3 (one
+// branch each) compute the sigmoid epilogue in parallel and sum with two shfl.
+// Per lane: 14*T shfl (shipped: 24*T) and all 64 lanes active (shipped: 40).
+// Shfl cost was measured at 9.2 us/mix (T=4) / 29 us/mix (T=8) in the shipped
+// kernel; wave-shfl drops 16x (245k -> 18k at T=4).
+//
+// down: 2 output rows per CTA (168 CTAs x 256 threads) so the x tile is loaded
+// once for both rows, with the products taken as fp16 hmul2/hfma2 chains per
+// 8 halves and accumulated in fp32 (the shipped kernel converts every product
+// to fp32 and runs 2 cvt + mul + add per product, ~520 instructions/thread at
+// T=4; the chain is 4 ops per 8 products).  Product rounding is fp16 (rel
+// ~5e-4 per product) but the 10240-term sums stay fp32; measured deviation vs
+// the shipped kernel is printed by the prototype (silu/logit rel).
+// ---------------------------------------------------------------------------
+template <int Tokens>
+__global__ void qwen4exp_hc_down_fast_kernel(
+    const half* __restrict__ x, const half* __restrict__ weight,
+    half* __restrict__ out, int rows, half* __restrict__ inj_out) {
+  const int row0 = blockIdx.x * 2;
+  const int tid = threadIdx.x;
+  const auto* xv = reinterpret_cast<const float4*>(x);
+  float acc[2][Tokens];
+#pragma unroll
+  for (int r = 0; r < 2; ++r)
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) acc[r][t] = 0.f;
+#pragma unroll 1
+  for (int k = 0; k < 5; ++k) {
+    const int i = tid + k * 256;
+    float4 wv[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      if (row0 + r < rows) {
+        wv[r] = reinterpret_cast<const float4*>(weight + (row0 + r) * 10240)[i];
+      } else {
+        wv[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+      const float4 a = xv[t * 1280 + i];
+      const auto* x2 = reinterpret_cast<const half2*>(&a);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const auto* w = reinterpret_cast<const half2*>(&wv[r]);
+        half2 prod = __hmul2(w[0], x2[0]);
+        prod = __hfma2(w[1], x2[1], prod);
+        prod = __hfma2(w[2], x2[2], prod);
+        prod = __hfma2(w[3], x2[3], prod);
+        const float2 v = __half22float2(prod);
+        acc[r][t] += v.x + v.y;
+      }
+    }
+  }
+  __shared__ float partial[2][Tokens][4];
+#pragma unroll
+  for (int r = 0; r < 2; ++r)
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+      float sum = acc[r][t];
+#pragma unroll
+      for (int offset = 32; offset; offset >>= 1)
+        sum += __shfl_xor(sum, offset, 64);
+      if ((tid & 63) == 0) partial[r][t][tid >> 6] = sum;
+    }
+  __syncthreads();
+  if (tid < 2 * Tokens) {
+    const int r = tid / Tokens;
+    const int t = tid % Tokens;
+    const int row = row0 + r;
+    if (row < rows) {
+      const auto& p = partial[r][t];
+      const half projected = __float2half_rn((p[0] + p[1]) + (p[2] + p[3]));
+      if (row < 320) {
+        const float value = __half2float(projected) * 0.25f;
+        out[t * rows + row] = __float2half_rn(value / (1.f + __expf(-value)));
+      } else if (inj_out != nullptr) {
+        if (row < 320 + 4) inj_out[t * 4 + (row - 320)] = projected;
+      } else {
+        out[t * rows + row] = projected;
+      }
+    }
+  }
+}
+
+template <int Tokens>
+__global__ void qwen4exp_hc_up_gate_fast_kernel(
+    const half* normalized, const half* lowrank, const half* weight,
+    half* output) {
+  // 2 output columns per CTA, 64 lanes = 2 cols x 8 j-slices x 4 branches.
+  // lane = cs*32 + j*4 + b: cs = column within CTA, j = slice of the 320-half
+  // low-rank vector (40 halves = 5 float4), b = branch.  Weight slice loaded
+  // once (5 float4); per token the x slice is 5 float4 at lowrank[t*42 + j*5]
+  // (336 halves = 42 float4 per token; the 2 trailing float4 are pad).
+  const int lane = threadIdx.x;
+  const int cs = lane >> 5;
+  const int j = (lane >> 2) & 7;
+  const int b = lane & 3;
+  const int col = blockIdx.x * 2 + cs;
+  const auto* input = reinterpret_cast<const float4*>(lowrank);
+  const float4* wrow =
+      reinterpret_cast<const float4*>(weight + (b * 2560 + col) * 320) + j * 5;
+  float4 wv[5];
+#pragma unroll
+  for (int k = 0; k < 5; ++k) wv[k] = wrow[k];
+  const auto* w0 = reinterpret_cast<const half2*>(&wv[0]);
+  const auto* w1 = reinterpret_cast<const half2*>(&wv[1]);
+  const auto* w2 = reinterpret_cast<const half2*>(&wv[2]);
+  const auto* w3 = reinterpret_cast<const half2*>(&wv[3]);
+  const auto* w4 = reinterpret_cast<const half2*>(&wv[4]);
+  float acc[Tokens];
+#pragma unroll
+  for (int t = 0; t < Tokens; ++t) acc[t] = 0.f;
+#pragma unroll 2
+  for (int t = 0; t < Tokens; ++t) {
+    const float4* xrow = input + t * 42 + j * 5;
+    const float4 x0 = xrow[0], x1 = xrow[1], x2 = xrow[2], x3 = xrow[3],
+                 x4 = xrow[4];
+    const auto* a0 = reinterpret_cast<const half2*>(&x0);
+    const auto* a1 = reinterpret_cast<const half2*>(&x1);
+    const auto* a2 = reinterpret_cast<const half2*>(&x2);
+    const auto* a3 = reinterpret_cast<const half2*>(&x3);
+    const auto* a4 = reinterpret_cast<const half2*>(&x4);
+    half2 p0 = __hmul2(w0[0], a0[0]);
+    p0 = __hfma2(w0[1], a0[1], p0);
+    p0 = __hfma2(w0[2], a0[2], p0);
+    p0 = __hfma2(w0[3], a0[3], p0);
+    half2 p1 = __hmul2(w1[0], a1[0]);
+    p1 = __hfma2(w1[1], a1[1], p1);
+    p1 = __hfma2(w1[2], a1[2], p1);
+    p1 = __hfma2(w1[3], a1[3], p1);
+    half2 p2 = __hmul2(w2[0], a2[0]);
+    p2 = __hfma2(w2[1], a2[1], p2);
+    p2 = __hfma2(w2[2], a2[2], p2);
+    p2 = __hfma2(w2[3], a2[3], p2);
+    half2 p3 = __hmul2(w3[0], a3[0]);
+    p3 = __hfma2(w3[1], a3[1], p3);
+    p3 = __hfma2(w3[2], a3[2], p3);
+    p3 = __hfma2(w3[3], a3[3], p3);
+    half2 p4 = __hmul2(w4[0], a4[0]);
+    p4 = __hfma2(w4[1], a4[1], p4);
+    p4 = __hfma2(w4[2], a4[2], p4);
+    p4 = __hfma2(w4[3], a4[3], p4);
+    const float2 v0 = __half22float2(p0), v1 = __half22float2(p1);
+    const float2 v2 = __half22float2(p2), v3 = __half22float2(p3);
+    const float2 v4 = __half22float2(p4);
+    acc[t] = (v0.x + v0.y) + (v1.x + v1.y) + ((v2.x + v2.y) + (v3.x + v3.y)) +
+             (v4.x + v4.y);
+  }
+  // 3-step 8-lane XOR butterfly over j (masks 4,8,16; bits 2..4 of the lane id).
+#pragma unroll
+  for (int mask = 4; mask <= 16; mask <<= 1)
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) acc[t] += __shfl_xor(acc[t], mask, 64);
+  if (j == 0) {
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+      const float gate = __half2float(__float2half_rn(acc[t]));
+      const float x =
+          __half2float(normalized[t * 10240 + b * 2560 + col]);
+      float term = x / (1.f + __expf(-gate));
+      term += __shfl_xor(term, 1, 4);
+      term += __shfl_xor(term, 2, 4);
+      if (b == 0) output[t * 2560 + col] = __float2half_rn(term * 0.25f);
+    }
+  }
+}
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,
     std::optional<torch::Tensor> injection, torch::Tensor norm,
@@ -264,7 +445,23 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
       out_injection.has_value()
           ? reinterpret_cast<half*>(out_injection->data_ptr<at::Half>())
           : nullptr;
+  const bool fast8 = []() {
+    const char* e = std::getenv("VLLM_QWEN4EXP_HC_MIX_FAST");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
   const auto project = [&]<int Tokens>() {
+    if constexpr (Tokens == 8) {
+      if (fast8) {
+        auto projected = torch::empty({Tokens, down_rows}, residual.options());
+        qwen4exp_hc_down_fast_kernel<Tokens>
+            <<<(unsigned)((down_rows + 1) / 2), 256, 0, stream>>>(
+                ptr(normalized), ptr(down), ptr(projected), (int)down_rows,
+                inj_out);
+        qwen4exp_hc_up_gate_fast_kernel<Tokens><<<1280, 64, 0, stream>>>(
+            ptr(normalized), ptr(projected), ptr(up), ptr(output));
+        return projected;
+      }
+    }
     auto projected =
         qwen4exp_hc_down<Tokens>(normalized, down, down_rows, inj_out);
     qwen4exp_hc_up_gate_kernel<Tokens><<<2560, 64, 0, stream>>>(

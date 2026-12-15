@@ -126,6 +126,20 @@ def _hc_mix_out_enabled() -> bool:
     return os.getenv("VLLM_QWEN4EXP_HC_MIX_OUT", "0") == "1"
 
 
+def _hc_mix_fast_enabled() -> bool:
+    """Use the single-call 8-row fast kernels for the c8 chunk join (default off).
+
+    With VLLM_QWEN4EXP_HC_MIX_FAST=1 an 8-row decode mix no longer splits into
+    two 4-row chunks: `_native_hc_mix` makes one 8-row call and
+    `qwen4exp_hc_mix` runs the 8-row fast kernels (one norm pass for all 8 rows;
+    half2-chain 2-rows-per-CTA down; 8-columns-per-CTA up with a 3-step 8-lane
+    shfl reduction). Rows 1..7 keep the shipped kernels and chunking, so
+    c1..c4 stay bitwise identical. Default off keeps the shipped path
+    byte-identical.
+    """
+    return os.getenv("VLLM_QWEN4EXP_HC_MIX_FAST", "0") == "1"
+
+
 def _hc_final_native_enabled() -> bool:
     """Run the final (use_combine=False) mixer through the fused op too."""
     return os.getenv("VLLM_QWEN4EXP_HC_FINAL_NATIVE", "0") == "1"
@@ -159,6 +173,17 @@ def _native_hc_mix(hidden_states, block, injection, norm, down, up, eps, q8=None
     else:
         op = torch.ops._rocm_C.qwen4exp_hc_mix
     chunk = _hc_mix_chunk_rows()
+    if (
+        chunk < 8
+        and q8 is None
+        and hidden_states.shape[0] == 8
+        and _hc_mix_fast_enabled()
+    ):
+        # Single 8-row call: the op selects the fast 8-row down/up kernels
+        # (VLLM_QWEN4EXP_HC_MIX_FAST=1); one norm+down+up launch, no chunking
+        # and no cat. Only rows == 8 take this path; rows 1..7 (c1..c7) keep
+        # the shipped path and chunking.
+        chunk = 8
     if hidden_states.shape[0] <= chunk:
         return op(hidden_states, block, injection, norm, down, up, eps)
     if q8 is None and _hc_mix_out_enabled():

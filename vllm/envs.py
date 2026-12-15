@@ -190,6 +190,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_GDN_KV_STATE: bool = True
     VLLM_QWEN4EXP_HC_COMBINE_NORM_FAST: bool = False
     VLLM_QWEN4EXP_HC_MIX_OUT: bool = False
+    VLLM_QWEN4EXP_HC_MIX_FAST: bool = False
     VLLM_QWEN4EXP_HC_PREFILL_LAYOUT: bool = False
 
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1639,6 +1640,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # joining them with three torch.cat copies (1.25 ms/step at c8, bitwise).
     "VLLM_QWEN4EXP_HC_MIX_OUT": lambda: (
         os.getenv("VLLM_QWEN4EXP_HC_MIX_OUT", "0").lower() in ("true", "1")
+    ),
+    # c8: single 8-row call with the fast 8-row HC down/up kernels (one norm
+    # pass, no 4+4 split, no cats). Rows 1..7 keep the shipped kernels.
+    "VLLM_QWEN4EXP_HC_MIX_FAST": lambda: (
+        os.getenv("VLLM_QWEN4EXP_HC_MIX_FAST", "0").lower() in ("true", "1")
     ),
     # Row-major transposed operand for the HC prefill down+inject GEMM
     # (rows >= 2048): picks the rocBLAS 11.4-TFLOPS tile instead of 7.5.
