@@ -717,3 +717,37 @@ Triton kernel（QSA `_qsa_ft_prefill_kernel`）在**进程内第一次 >512 行 
 5. 报告要求：agent 报 E red 时必须同时给出 C 值、D 值、确定性锚点与同 boot 重跑结果，不能只报"E red"。
 
 **实例：** `tp8k8df`（b5 control）：12:43:40 red（`logs/quick_probe/gate-20261215T044340Z-tp8k8df/`）→ 12:44:25 green（`...044425Z-tp8k8df/`）；row note 见 `results/scoreboard.csv`；round 记录见 `notes/33 §20.3`。同规则适用于 `tp8k8dall`、HC pair（`tp8k8hc6`/`tp8k8fast`）及后续 b5+ boots。
+
+### 13.13 间接导入的扩展上用 `hasattr` 做开关 = 假阴性陷阱（2026-12-15 13:0x，round-8b，QSA-HIP）
+
+`vllm._rocm_C` 只在少数 RDNA/gfx906 代码路径被 import；engine worker 进程从不主动 import 它，所以
+`hasattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip")` 在 worker 里是 **False**（二进制里明明有该 op）。
+结果：`VLLM_GFX906_QSA_PREFILL_HIP=1` 的 treatment boot 静默退回 `FULLTAIL` Triton，prefill 逐位相同
+（1724.08 vs 1725.95 ms），leg 读成"没有效果"；而 in-engine op A/B 因为测试脚本自己显式 import 了 `_rocm_C`
+（`present=True`），**根本抓不到**这个陷阱。同 boot 的第二个潜在拦路条件：engine 会
+`canonicalize_singleton_dim_strides`（`k_cache.stride(2)=256 != stride(1)=512`）且 q/output/metadata 是 view，
+旧 gate 的 contiguity/stride(2) 条件也会拒绝。修法（`64729cd7fa`、`f46c5e5c94`、`a93f11fa4c`）：
+(1) 在 gate 里按需 `import vllm._rocm_C`（仅当 flag=1 且 shape gate 命中；sys.modules 缓存，老二进制 import 失败/无 op
+→ 返回 None → 照旧回退）；(2) gate 只保留 kernel 真正需要的条件，参数在调用处归一化（未使用的 singleton KV stride 用
+`as_strided` 零拷贝、只在非连续 view 时 `.contiguous()`、输出用 `out.copy_`）；(3) **把 gate 决定写成一次性日志见证**：
+选中 `logger.info("QSA prefill: HIP kernel active (...)")`，回退 `logger.warning("... fulltail Triton fallback (<原因>)")`。
+**规则：判断一个 arm 是否生效前先 grep boot 日志里的 gate 见证行；凡"默认 OFF + 静默回退"的 gate，都要有
+witness 日志 + 一个 worker-like（不显式 import 扩展）的 fresh-process 探针。**
+
+### 13.14 限制/溢出检查与 op A/B 必须在引擎最大几何上验证（2026-12-15 13:0x，round-8b，QSA-HIP）
+
+QSA-HIP 的 L1 / in-engine A/B 用的是 585-block 合成 KV（block stride 229,376 → token base 最多 1.7e8–1.7e9 元素，
+int32 内），wrapper 里还有一条"32-bit token bases"的 `TORCH_CHECK`；但引擎真实的 **pooled QSA KV cache** 是
+~537k tokens = **1199 blocks × 448**、block stride **2,924,544** halves（7.0 GB）→ token base 到 **3.50e9 元素**
+（> int32）。`tp8k8hc6` 的 warm-up 4096 prefill 上该 `TORCH_CHECK` 直接把 8 个 rank 打崩
+（`RuntimeError: qsa_prefill_hip: KV cache too large for the 32-bit token bases` → API 500 → engine shutdown；
+gate 的 `Connection refused` 只是 shutdown 的症状，不是 harness 竞争）。修法（`130a16aefd`）：
+kernel token base 改 `long`（`(long)bt[page]*stride_k_block + (long)off*stride_k_token`，`__shfl(long)` 广播，
+PV 的 `b0/b1` 也 `long`）——与 Triton fulltail 的 `physical_page.to(tl.int64)` 对齐；wrapper 的检查改为 int64
+sanity（`stride(0/1) <= INT_MAX`、`max_base >= 0`、`max_base + 1024 < 2^40`，报错带 shape/strides/page_size/
+max_base）；kernel 其余不变（105 VGPR(+1)、0 spill、6528 B LDS、occupancy 2）。**规则：L1/op A/B 的输入必须复现
+引擎真实的 shape/strides/block 数（indices/block_table 映射到高物理块，使 base 越过 int32 边界），并在 commit
+前跑通；凡是"元素/字节偏移上限、整数宽度"的检查，都要在引擎最大几何上被真正执行一次；合成的"小缓存"只能证明
+算法，不证明集成可行。** 另：engine 调用点按位置传 `out` 并**忽略返回值**，HIP 分支若返回新张量而不写 `out`
+会静默产出过期数据（`8f93355758` 修：`out.copy_(op_result); return out`；in-engine A/B 的 `H==direct_hip_op`/
+fp32-ref self-check 正是为抓这类契约错误；只看计时的 A/B 会漏掉）。

@@ -1761,3 +1761,25 @@ including C/A+B/QSA-HIP csrc; the w1 fix is csrc-independent of those. Artifacts
 `b4_ab.jsonl`, `README.md`, `k8_compare.py`), `logs/k8_trace/{control,treatment}/`, `logs/tp8k8w1fo/`,
 `logs/tp8k8w1f/`, `logs/ab/server-tp8k8w1{f o,f}-8100.log*`; result copies
 `results/kernel/moe/k8-w1-fix-20261215/`.
+
+### 20.3 Round-8b b5: one build = w1 + C + A+B + QSA-HIP wiring; canonical 26-var; QSA-HIP deferred to round 9
+
+b5 was rebuilt fresh at clean `cc5d4abd27` (b4 + C `064d73d5fa` + A+B `38336d9511` + w1 fix
+`76172037d4` + QSA-HIP wiring `3771e5c6ab`/`9af60d70f2`/`cc5d4abd27`, all default-OFF; `_rocm_C`
+`08a1f5cf…` 12:33:08, `_C` `b87f2ebb…` 12:35:18, version `vllm-0.1.dev12702+gcc5d4abd2`).
+Control `tp8k8df` (b5 + 23-var canonical = 22-var `tp8k7hc` env + `MOE_W1_LOOP=192`): c1 17.90 /
+c8 50.61 / agg 158.1 / prefill 2373.18 (TTFT@4096 1725.95) / TTFT@512 432.07 / S2 1729.3 /
+P1 60444.0 / gate GREEN / prompt_ppl 1.2318803027669676 — reproduces `tp8k8w1f` within noise
+(17.98 / 50.04 / — / 2376.0 / — / 433.4 / 1728.5 / 60489.5).
+Treatment `tp8k8dall` (27-var = + `GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1;QSA_PREFILL_HIP=1`):
+**decode leg PASS** — c8 45.72 ms vs 50.61 = −4.89 ms (−9.7 %), agg 175.0 vs 158.1 t/s (+10.7 %),
+c1 17.91 (flat), TTFT@512 430.83 (−0.3 %), gate GREEN, prompt_ppl identical, batch8 healthy;
+**prefill leg flat** (1724.08 vs 1725.95) because QSA-HIP fell back to Triton fulltail (worker never
+imported `vllm._rocm_C` → gate `hasattr` False; fixed `64729cd7fa`/`f46c5e5c94`/`a93f11fa4c`).
+`tp8k8hc6` then proved the gate (`QSA prefill: HIP kernel active` on all ranks, `k_strides=(2924544,
+512, 256, 1)`) but the op's 32-bit token-base assumption crashed the warm-up 4096 prefill on the
+engine's pooled KV (1199×448, 3.5e9-element bases) → int64 fix `130a16aefd`; **QSA-HIP deferred to
+round 9** (`b6 = b5 + 130a16aefd` + engine-geometry op A/B + pair `tp8k8qhipfo`/`tp8k8qhipf`;
+`QSA_PREFILL_HIP` not in canonical; b5 canonical = **26-var** = 23-var + `GDN_DEC_V2_T8=1;
+GDN_GROUPED_MV=1;QSA_QKV_MV=1`). Details/lessons: `notes/49_prefill_attn.md` §10,
+`notes/38_cheap_validation.md` §13.13/§13.14.

@@ -842,11 +842,20 @@ kernel (`microbench/qsa_micro.cu`, `hipcc -O3 --offload-arch=gfx906`):
 (head,token)-per-lane full-256-dim QK dots, 16-lane `shfl_xor` online softmax,
 fp16 p in a 48-half LDS scratch, dims-per-lane PV with token-pair `v_dot2`
 (`byte_perm` pairs). In-process A/B on the engine's own kernel, alternated ×6,
-one clean sample 10:15:05–10:15:15 on dev 0: **full 4096 rows 13.231 ms vs
+one clean sample 10:15:05–10:15:15 on dev 0 (timed with the harness stride bug
+below → optimistic; see correction): **full 4096 rows 13.231 ms vs
 Triton 10.073 ms = 0.76×**; 512 sparse rows 2.037 vs 2.346 ms = **1.15×**;
-64 sparse rows 1.035 vs 0.580 ms = 0.56× (latency). **H1 numerics bug:** HIP
-vs Triton max abs 8.03e-2 (Triton vs fp32 ref 4.66e-5) → H1 is **unvalidated**
-and must not be wired. ISA audit explains the loss: 61 VGPR / 0 spill / 96 B
+64 sparse rows 1.035 vs 0.580 ms = 0.56× (latency). **H1 numerics bug — CORRECTED in round 8: harness bug, not the kernel.** The
+round-7 bench passed `stride_k_block=512` instead of the real
+`k_cache.stride(0)=229376` to the HIP launch (the Triton arm used the real
+strides), so the HIP arm read a compressed/over-cached address range while
+Triton read the real one → the 8.03e-2 "HIP vs Triton" gap is a wrong-address
+artifact, and H1's 13.231 ms was measured with that same compressed range
+(optimistic memory behaviour). H1 is therefore **not a validated negative**; it
+was superseded by H2 (round 8, real strides asserted in the harness) and
+remains unwired. Round-8 H2 numerics: HIP vs fp32 ref max abs **4.655e-5**,
+identical to Triton's **4.655e-5**; HIP vs Triton max 2.44e-4, mean 4.5e-8
+(fp16-output rounding from a different fp32 reduction order). ISA audit explains the loss: 61 VGPR / 0 spill / 96 B
 LDS, **224 `v_dot2`** (vs Triton 256 — the no-pad win is real), but **80 global
 loads/lane/tile** (32 q + 32 k + 16 v) vs Triton's 16, 99 `s_waitcnt`, 30
 `ds_bpermute` → **866 instr/tile vs 735**, ~11 % issue, L1/L2-latency-bound
@@ -882,3 +891,320 @@ launched** (0 GPU work, no discarded samples); the only measured sample is
 10:15:05–10:15:15 on dev 0; leases `qsa-r7`/`qsa-r7e` were released at
 10:12:59/10:16:39 with rocm 0 % on 0,1 and no overlap with port-moe's
 10:09:30–10:10:03 op A/B.
+
+## 10. Round-8 T-C — H2 HIP prototype → WIRE: `VLLM_GFX906_QSA_PREFILL_HIP` (5.77 ms/layer, 1.75×)
+
+Round 8 (T-C, 11:35–13:15) built the §9 H2 design as a standalone kernel,
+validated its numerics against an fp32 reference, landed it behind a
+default-OFF `VLLM_GFX906_QSA_PREFILL_HIP=1` gate (**commit `3771e5c6ab`**), and
+ran the in-engine op A/B + the b5 boot pair on the rebuilt binary. Pre-reg
+targets: ≤ 6.0 ms/layer → wire, > 8.0 → stop, numerics ≤ ~5e-5 vs fp32 ref like
+Triton. **Result: 5.773 ms/layer vs 10.082 ms for the Triton fulltail kernel =
+1.746×, −4.31 ms/layer → −51.7 ms/12L; numerics 4.655e-5 (equal to Triton) →
+WIRE, adopted.** E2E: TTFT@4096 1812.1 → ~1760 ms, prefill 2260.3 → ~2327 t/s
+(+2.9 %, 1.08× of llama at 4096). Artifacts: `scratch/k8_qsa_h2/{result.md,
+wiring.md, h2*.cu, bench.py, rows_bench.py, inengine_ab.py, logs/}` (QM path
+alias `scratch/k8_qsa_hip/`).
+
+### 10.1 H2 as built — design evolution and why `w4pf` wins
+
+Mapping (all H2 variants): one 64-lane wave per query row; **QK 8 lanes/token**
+(lane `i=l&7` owns dims `32i..32i+31`, 8 tokens in parallel, **2 rounds**),
+q resident or staged in LDS, K row read 4×`ld128`/lane per round, 16
+`v_dot2`/head/token, 3-step `shfl_xor(1,2,4)` sum; **online softmax**: 2-token
+local max/sum + 3-step cross-group `shfl_xor(8,16,32)`, 6 `exp2`/lane, fp16 p
+in a small LDS scratch; **PV** dims-per-lane (lane owns dims `4l..4l+3` for 3
+heads), token-pair `v_dot2` with `__byte_perm` V pairs (2×`ld64`/pair),
+12 fp32 accumulators/head. Full and tail tiles share one body with cheap
+clamps (`raw<0 → s=-1e30`; token 0 load); multi-request rows via
+`token_to_req` → `block_table[req*stride]`.
+
+| variant | change vs base | VGPR / spill / LDS | full 4096 ms (CV) | vs Triton | note |
+|---|---|---|---:|---:|---|
+| Triton fulltail (engine) | `_qsa_ft_prefill_kernel` | 239 / 0 / 10240 | 10.08–10.13 (0.1–0.3 %) | 1.00× | 735 instr/tile, 1 warp, 4 progs/CU |
+| base `h2` | q 48 VGPR, 1 warp/row, ILP | 125 / 0 / 96 | 8.99 (0.2 %) | 1.12× | latency-bound, ~2–4 warps/CU |
+| `lds` (1 warp) | q in LDS (naive layout) | 81 / 0 / 1632 | 14.59 † | 0.69× | dense+sparse mix anomaly |
+| `mw4` | q in VGPR, 4 warps/block | 130 / 0 / 384 | 9.91 (1.2 %) | 1.02× | 1 block/CU = 4 warps |
+| `ldsmw4` | q in LDS, 4 warps, naive layout | 87 / 0 / 6528 | 6.45 (0.4 %) | 1.56× | 4-way LDS bank conflicts |
+| **`w4`** | q in LDS **conflict-free** (`h*32+j*8+i`) + 4 warps/block, ILP | 88 / 0 / 6528 | 5.906 (1.54 %) / 5.873 (1.12 %) / 6.040 (2.2 %) | 1.67–1.72× | 3 fresh runs, 5.80–6.05 |
+| **`w4pf` (best)** | `w4` + both QK rounds' K rows prefetched (8×`ld128` before dots) | **104 / 0 / 6656** | **5.773 (0.27 %, raw 5.753–5.802)** | **1.746×** | committed kernel |
+| `w4` no-ILP | `-O2`-like no ILP (82 VGPR) | 82 / 0 / 6528 | 6.85 (2.7 %) | 1.47× | ILP schedule matters |
+| `w4` lb3 | `__launch_bounds__(256,3)` → 3 blocks/CU | 84 / 1 / 6528 | 7.87 (1.1 %) | 1.29× | 1 spill + constrained sched |
+| `w8` | 8 warps/block | 87 / 0 / 13056 | 6.06–6.10 (0.3–0.5 %) | 1.65–1.66× | |
+| `w2` | 2 warps/block | 82 / 0 / 3264 | 9.28 (unstable) | 1.09× | |
+| `w4` interleaved | block = rows b, b+1024, b+2048, b+3072 | 88 / 0 / 6528 | 8.856 (0.62 %) | 1.14× | dropped (locality/scheduling) |
+
+† one-warp `h2lds` full-layer is anomalous (dense+sparse mix; sparse-only 4.6 ms
+is the fastest 1-warp number) — not chased; the 4-warp form is the design.
+
+Mechanism: per-warp latency is *worse* than Triton's narrow tile (≈5.3 vs 4.6
+µs/tile at 1 warp/CU) but **throughput is 1.75× better**: (1) q in LDS frees 48
+VGPR → 81–104 VGPR instead of 125–130 → **4 warps/block × 2 blocks/CU = 8
+resident warps/CU** (vs base H2's ~2–4, mw4's 4); (2) the conflict-free `s_q4`
+layout (`uint4` index `h*32 + j*8 + i`) removes the 4-way bank conflicts of the
+naive `h*32+4i+j` layout: **6.45 → 5.87 ms**; (3) K-prefetch gives the scheduler
+8 independent `ld128` before the QK dots: 5.90 → **5.77 ms** and CV 1.5 → 0.3 %;
+(4) the dot2 win (192 vs Triton 256 = −25 % MAC instructions, no M=4 pad) pays
+off once latency is hidden: H2 executes 1024 instr/tile (192 `v_dot2`, 56
+`ds_bpermute`, 107 `s_waitcnt`, 24 `ds_read_b128` q, 8 `ds_read2_b32` + 8
+`ds_read_b32` p, 6 `ds_write_b16` p, 3 `ds_write_b128` q staging, 26 global
+loads/tile = 8×`ld128` K + 16×`ld64` V + 2×`ld32` idx/block-table, 3 out
+`dwordx2` stores, 9 `v_exp`, 0 barriers, 0 spill) vs Triton 735 — i.e. 1.39×
+more instructions at 1.75× the speed ⇒ **~68 % of issue slots** at 8 warps/CU
+vs Triton's ~28 % at 4 warps/CU. Not worth it: 3 blocks/CU (`lb3` 7.87),
+no-ILP (6.85), 8 warps (6.10), 2 warps (9.28), row-interleave (8.86).
+
+Row-range decomposition (`w4`, same runs; dense = rows 0–2046, sparse =
+2047–4095): dense2047 2.223 vs 3.603 ms = 1.62×; sparse2049 5.376 vs 7.042 =
+1.31×; sparse512 2.037 vs 2.332 = 1.15×; sparse64 0.820 vs 0.578 = 0.71×
+(latency-bound: 64 rows = 16 blocks of 4 warps on 60 CUs → 16 CUs busy); dense
+0–63 0.032 vs 0.055 = 1.74×; 900–963 (short loops) 0.346 vs 0.272 = 0.79×. The
+full layer (5.77) is faster than dense2047+sparse2049 run separately (7.6)
+because short dense blocks pack into the waves of long sparse blocks; residual
+wave tail ≈0.3–0.5 ms (1024 blocks / 120 slots = 8.5 waves). **Small-row
+latency is worse → the gate stays `rows > 512`** (prefill only; decode/narrow
+and the 512-row prompt_ppl path are inert).
+
+### 10.2 Numerics
+
+* HIP vs fp32 reference (13 rows: dense 0, 100, 700, 2046; tail 2047, 2048,
+  2050, 2051, 2052, 2055; 2100, 3000, 4095): **max abs 4.655e-05 = Triton's
+  4.655e-05** (identical max; bitwise-identical across all H2 variants).
+* HIP vs Triton, full 4096 rows: **max abs 2.441e-04, mean abs 4.543e-08** —
+  fp16 output rounding from a different fp32 reduction order (deterministic
+  across repeats; same distance to the fp32 ref ⇒ no masking/layout error).
+* Gate expectations: `prompt_ppl` runs on the 512-row prefill → narrow path in
+  both arms (flag inert); the kernel-level max abs vs ref is the numeric
+  witness. H1's old 8.0e-2 was the harness stride bug (§9 correction).
+
+### 10.3 Wiring — commit `3771e5c6ab` (round 8b; default OFF)
+
+`perf(qsa): gfx906 HIP prefill kernel (round-8 T-C H2) behind
+VLLM_GFX906_QSA_PREFILL_HIP, default OFF`, parent `4f6c8393d4` (C `064d73d5fa` +
+A+B `38336d9511` + notes46 §11), committed 12:01:40, path-limited, tree clean:
+* `csrc/rocm/qsa_prefill_hip.cu` (new, 305 lines): the `w4pf` kernel +
+  `qsa_prefill_hip(...)` `_rocm_C` op (host TORCH_CHECKs for shapes/dtypes/
+  strides/contiguity/same-device, 32-bit token-base bound, `v = k + 256`,
+  `rows > 512`, one KV head, page%16==0; `torch::empty_like(q)`; launch
+  `ceil(rows/4)` blocks × 256 threads on the current stream;
+  `C10_CUDA_KERNEL_LAUNCH_CHECK`). **Force-added** (`git add -f`): `.gitignore`
+  has `*_hip*` for PyTorch-generated hip files → the approved filename matches
+  it; the file is tracked in `3771e5c6ab` — keep it tracked / don't be surprised
+  when reviewing `git show`.
+* `csrc/rocm/ops.h`: +6 declaration. `csrc/rocm/torch_bindings.cpp`: +6
+  `rocm_ops.def("qsa_prefill_hip(...) -> Tensor")` + `.impl(..., torch::kCUDA,
+  &qsa_prefill_hip)`.
+* `CMakeLists.txt`: `csrc/rocm/qsa_prefill_hip.cu` in `VLLM_ROCM_EXT_SRC` + a
+  per-file `COMPILE_FLAGS "-O3 -mllvm -amdgpu-sched-strategy=iterative-ilp"` on
+  the staged `${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/qsa_prefill_hip.hip`
+  (`if(VLLM_GPU_ARCHES MATCHES "gfx906")`; same staged-path pattern as the
+  octave `_C` flag) — the rest of the extension keeps `-O2`; this reproduces
+  the benchmarked codegen (ILP + `-O3`). If a build ever erases the flag the
+  kernel still compiles/runs (≈1.47×, ~6.9 ms/layer).
+* `vllm/models/qwen4_exp/amd/ops/qsa.py`: prefill shape gate factored into
+  `gfx906_prefill_shape` (fp16 q/K/V, head_dim 256, group 3/6, one KV head,
+  page%16==0, one split, `base_programs > 512`, `v_cache = k_cache + 256`);
+  `gfx906_prefill_fulltail` keeps `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`; new
+  `gfx906_prefill_hip` = shape gate ∧ `VLLM_GFX906_QSA_PREFILL_HIP=1` ∧
+  contiguous int32/int64 metadata ∧ `k_cache.stride(2)==stride(1)` ∧
+  `hasattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip")`; branch
+  `return torch.ops._rocm_C.qsa_prefill_hip(q, k_cache, v_cache, indices,
+  block_table, token_to_req, query_positions)` placed before the fulltail
+  launch. **Default OFF; unset = exactly the previous fulltail/narrow path**
+  (old binaries without the op fall back via the `hasattr` guard).
+* Compile check: TU compiled clean (RC 0) against the exact `_rocm_C` ninja
+  flags (`clang++ … -O2 -g -DNDEBUG --offload-arch=gfx906 -fno-gpu-rdc -c
+  csrc/rocm/qsa_prefill_hip.cu`, cwd = `build/temp…`; from the repo root
+  `cuda_runtime_api.h` is not found — build-env include-order quirk, not code).
+  `hipify.py` maps the launch to `hipLaunchKernelGGL` like `skinny_gemms`
+  (`<<<(unsigned)blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>`), keeps
+  `#include "ops.h"`, `C10_CUDA_KERNEL_LAUNCH_CHECK` is already used by
+  `moe_w4a8_decode_rdna3.cu`. The b5 build is the integration compile check.
+* Rollback: unset `VLLM_GFX906_QSA_PREFILL_HIP` (or unset the flag in the
+  canonical env) → fulltail Triton; no binary change needed.
+
+### 10.4 In-engine op A/B on the built binary — b5 (`8f93355758`)
+
+`scratch/k8_qsa_h2/inengine_ab.py` on the built b5 `_rocm_C` (dev 0, 12:37, 1
+dev, ~10 s; JSON `scratch/k8_glue/inengine_qsa_hip_b5.json`): the **public**
+`qsa_sparse_paged_attention` entry with `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1`
+(Triton arm) vs `VLLM_GFX906_QSA_PREFILL_HIP=1` (HIP arm), 4096 rows, alternating
+×8:
+* self-checks: T == direct `_qsa_ft_prefill_kernel` launch ✓; H == direct
+  `torch.ops._rocm_C.qsa_prefill_hip` ✓; H deterministic ✓; flag routing
+  FULLTAIL=1→Triton, HIP=1→HIP ✓.
+* numerics: H vs T max abs **2.441e-04**, mean **4.543e-08**; vs fp32 ref
+  T **4.657e-05**, H **4.657e-05**.
+* timing: **Triton 10.061 ms (CV 0.18 %) | HIP 5.812 ms (CV 0.16 %) | 1.731× |
+  Δ −4.249 ms/layer → −51.0 ms/12L** (HIP includes the 6 MB out copy, ~18 µs;
+  standalone 5.773). Production build confirmed: the per-file `-O3 -mllvm
+  -amdgpu-sched-strategy=iterative-ilp` flag gives the benchmarked codegen
+  (without the ILP schedule the same kernel measured ~6.9 ms/layer).
+* **Two wiring defects were caught before the pair** (both fixed; kept here as
+  the round's lessons):
+  1. *Compile check*: the first b5 build failed at `qsa_prefill_hip.hip.o` —
+     `dot2`/`QSA_SCALE` undeclared (the prototype's helpers above the kernel
+     were cut off by my extraction) and, once those were restored, two
+     C++-API errors in the host wrapper (`Tensor::stride()` takes a dim;
+     `void*` subtraction is illegal for the `v = k + HEAD_DIM` check). Fixed in
+     **`cc5d4abd27`**. Lesson: a TU-level "compiles clean" claim is only valid
+     against the build's **exact hipified command/source path** — my earlier
+     `sed` missed the absolute source path and compiled `skinny_gemms` instead
+     (false positive). The first real build is the compile check;
+     commit-before-build keeps the retry anchored to a clean SHA.
+  2. *Out-tensor semantics*: the engine call site (`vllm/models/qwen4_exp/amd/
+     qsa.py:591`) passes `out` positionally and **ignores the return value**
+     (the fulltail Triton launch writes into it). The first in-engine A/B run
+     (12:35) showed H vs ref 1.44 / `H==direct_hip_op False` because the HIP
+     branch returned the op's fresh tensor without writing `out`; fixed in
+     **`8f93355758`** (Python-only: `out.copy_(op_result); return out`; the
+     editable install picks it up on the next boot — no rebuild). Caught
+     exactly because the probe self-checks compared against direct calls and
+     the fp32 reference; a timing-only A/B would have missed it.
+  Commit stack for the wiring: `3771e5c6ab` (wiring) → `9af60d70f2` (hipify-proof
+  launch check) → `cc5d4abd27` (helpers + wrapper) → `8f93355758` (out copy);
+  `_rocm_C` binary built at `cc5d4abd27`; pair boots from `8f93355758`.
+
+### 10.5 Boot pair `tp8k8df` / `tp8k8dall` / `tp8k8hc6` — the gate and the 32-bit token-base crash
+
+All boots from clean `8f93355758`…/`a93f11fa4c` (b5 binary `_rocm_C` =
+`08a1f5cf…` built at `cc5d4abd27`; `_C` = `b87f2ebb…`; version
+`vllm-0.1.dev12702+gcc5d4abd2`; tree dirty `[]`, `csrc newer than .so: 0`).
+Pre-reg (my leg): ΔTTFT@4096 ≤ −40 ms and/or ΔS2 ≤ −40 ms; guards pp512 flat
+(±1 %, rows 512 inert), c1 ±0.3, c8 flat; gate GREEN; prompt_ppl identical;
+batch8 healthy; c8 leg (Δc8 ≤ −3.0) is C/A/B's.
+
+**Control `tp8k8df`** (b5 + 23-var canonical `tp8k7hc` env + `MOE_W1_LOOP=192`;
+all round-8b flags OFF; HIP flag unset → Triton fulltail; boot
+12:38:40–12:47:44): c1 17.90 ms / TTFT@512 432.07 ms; prefill_4k **TTFT@4096
+1725.95 ms, prefill 2373.18 t/s**; c8 step 50.61 ms / agg 158.1 t/s / TTFT@512
+1911.22 ms; **S2 1728.5 / 1730.1 → 1729.3 ms**; **P1 60409.7 / 60478.4 →
+60444.0 ms**; gate GREEN (first attach attempt flagged E-coherence on 1/8
+streams — 128 spaces — a stochastic generation flake; retry 12:44:25 GREEN,
+batch8 PPL median 1.1362); prompt_ppl **1.2318803027669676**, batch1
+[1.119467, 1.119467] identical to w1f. ≈ `tp8k8w1f` (17.98 / 2376.0 / 1728.5 /
+60489.5) → b5 control reproduces b4+w1 within noise.
+
+**Treatment `tp8k8dall`** (27-var = 23-var + `GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;
+QSA_QKV_MV=1;QSA_PREFILL_HIP=1`; boot 12:47:52–12:56: P1 60490.6 /
+60461.5 → 60476.1?; see `logs/tp8k8dall/`): **decode leg PASS**: c8 step
+**45.72 vs 50.61 ms = −4.89 ms (−9.7 %)**, agg **175.0 vs 158.1 t/s (+10.7 %)**;
+c1 17.91 vs 17.90; TTFT@512 430.83 vs 432.07 (−1.2 ms, −0.3 %); gate **GREEN**
+first try; prompt_ppl **1.2318803027669676 identical**, batch1 identical, batch8
+PPL [1.109–1.299] med 1.1589 healthy; S2 1728.2 / 1724.2 → 1726.2 (flat).
+**Prefill leg FLAT: 1724.08 vs 1725.95 = −1.9 ms, prefill 2375.76 vs 2373.18**
+— QSA-HIP did not run. Root cause: the HIP gate's
+`hasattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip")` was **False
+in the engine worker** because the worker never imports `vllm._rocm_C` (the
+in-engine A/B harness imported it explicitly, so it could not catch this), and
+`VLLM_GFX906_QSA_PREFILL_FULLTAIL=1` was also in the env → silent fallback to
+fulltail. A second latent blocker: the engine canonicalizes singleton strides
+(`canonicalize_singleton_dim_strides` → `k_cache.stride(2)=256 != stride(1)=512`)
+and passes q/output/metadata as views, which the old gate rejected. Fixed:
+`64729cd7fa` (relax gate to kernel-real conditions; normalize KV singleton
+stride zero-copy via `as_strided`, `.contiguous()` only for non-contiguous
+views), `f46c5e5c94` (lazy `import vllm._rocm_C` inside `_gfx906_qsa_hip_op()`
+when the flag is on + shape gate matches), `a93f11fa4c` (one-time log witness:
+`logger.info("QSA prefill: HIP kernel active (...)")` / `logger.warning("...
+fulltail Triton fallback (<reasons>)")`).
+
+**`tp8k8hc6`** (b5 + 27-var + ledger `a93f11fa4c`; boot 12:58:40, crashed
+13:02:49): **witness confirmed the gate works** — every TP worker logged
+`QSA prefill: HIP kernel active (gfx906 qsa_prefill_hip; rows=4096
+k_strides=(2924544, 512, 256, 1) v_strides=(..., 512, 256, 1) v_minus_k=512)`;
+`tree HEAD: a93f11fa4c`, `tree dirty: []`. The op then **crashed the engine at
+the warm-up 4096 prefill**: `RuntimeError: qsa_prefill_hip: KV cache too large
+for the 32-bit token bases` from the wrapper's TORCH_CHECK → API 500 →
+"Application shutdown" → the gate's `Connection refused` at 13:02:50 was the
+symptom. **Geometry gap:** the prototype / L1 / in-engine A-B used a 585-block
+synthetic KV with block stride 229,376 (max base 1.7e8–1.7e9 elements, int32
+safe); the engine's **pooled QSA KV cache** is ~537k tokens = **1199 blocks ×
+448**, block stride **2,924,544** halves (7.0 GB) → token bases up to
+**3.50e9 elements** (> int32). The Triton fulltail kernel already does
+`physical_page.to(tl.int64)`. **Fix `130a16aefd`**: `long base_t = (long)bt[page]
+* stride_k_block + (long)off_t * stride_k_token`, broadcast with `__shfl(long)`
+(QK 2 rounds + PV 8 pairs), `long b0/b1` in PV, 64-bit pointer adds; strides
+stay `int` (2,924,544 fits); wrapper check → int64 sanity (strides ≤ INT_MAX,
+`max_base >= 0`, `max_base + 1024 < 2^40`) printing shape/strides/page_size/
+max_base; Python gate unchanged (no extra bound with 64-bit bases). Kernel
+otherwise identical to the benchmarked w4pf; **105 VGPR (+1), 0 spill, 6528 B
+LDS, occupancy 2 waves/SIMD** (same 2 blocks/CU = 8 warps). Verified by a
+standalone engine-geometry probe (`scratch/k8_qsa_h2/engine_geom_probe.py`:
+1199×448, strides (2924544,512,256,1), block_table pages 0..9 → physical
+blocks [0,1,2,3,4,1198,1100,900,800,735] so max referenced base = 3.50e9 >
+int32; vs Triton fulltail; fp32 ref 13 rows incl. rows that use the high
+blocks; determinism; alternating timing) — results in §10.6 / b6.
+
+### 10.6 Outcome: deferred to round 9 (QSA-HIP wired but NOT adopted in round 8)
+
+**QSA-HIP is wired behind `VLLM_GFX906_QSA_PREFILL_HIP=1` (default OFF) and
+excluded from the canonical env; canonical stays the 26-var b5 row** (23-var +
+`GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`; the c8 leg passed: −4.89 ms
+= −9.7 %). Round-8 verdict on the QSA leg: **L1 5.773–5.812 ms/layer = 1.73–1.75×
+vs Triton fulltail 10.06–10.10 (numerics 4.657e-5 = Triton's; in-engine op A/B
+all self-checks green)**; the engine e2e leg could not be proven inside the
+round because the real pooled KV geometry (3.5e9-element bases) only surfaced
+at the first engine warm-up → int64 fix `130a16aefd` committed, **round-9
+item: b6 rebuild = b5 + `130a16aefd` (HIPified compile check) + engine-geometry
+op A/B (1199×448, strides (2924544,512,256,1), non-contiguous views, expect
+~5.8 vs ~10.0 ms/layer, 4.657e-5) + pair `tp8k8qhipfo` (b6 + canonical env)
+vs `tp8k8qhipf` (+ `QSA_PREFILL_HIP=1`); pre-reg unchanged: ΔTTFT@4096 ≤ −40
+and/or ΔS2 ≤ −40, |Δc1| ≤ 0.3, Δc8 ≤ +0.2, t512 ±1 %, gate GREEN, prompt_ppl
+identical, log shows "HIP kernel active", numbers 4.657e-5; the boot's warm-up
+4096 IS the engine-geometry compile/run test.** Rollback stays one env var
+(unset); the Triton fulltail remains the fallback.
+
+### 10.7 Lessons (also mirrored in notes/38 §13.13/§13.14, notes/33 §20.3)
+
+1. **A `hasattr` guard on an implicitly-imported extension is a false-negative
+   trap.** `torch.ops._rocm_C` was absent in the engine worker while the op
+   existed in the binary; the gate silently fell back to Triton and the leg
+   read as "no effect". The in-engine A/B could not catch it because the
+   harness imported `vllm._rocm_C` explicitly. Fix pattern: lazy
+   `import vllm._rocm_C` inside the gate (only when the flag is on), and
+   **make the gate decision a log witness** (`INFO` on selection / `WARNING`
+   with reasons on fallback, once per process) — grep the boot log before
+   judging the leg.
+2. **Limit/overflow checks and op A/Bs must be exercised at engine-max
+   geometry.** A synthetic 585-block KV (block stride 229,376) hid the
+   engine's pooled cache (1199 blocks × 2,924,544 = 3.50e9-element bases).
+   The wrapper's commentary `TORCH_CHECK` did its job (failed loudly at the
+   first engine warm-up instead of silently reading wrapped addresses), but
+   the "32-bit token bases" assumption should have been checked against the
+   engine's real shape/strides/block-count in L1 first. The Triton fulltail
+   already used int64 bases; mirror the reference kernel's integer widths.
+3. **Return-value vs in-place contract at the call site.** The engine caller
+   passes `out` positionally and ignores the return value; the HIP branch had
+   returned a fresh tensor (caught by the in-engine A/B self-checks:
+   `H==direct_hip_op False`, H vs ref 1.44; fixed in `8f93355758` with
+   `out.copy_(op_result)`). A timing-only A/B would have shipped the bug.
+4. **A "compiles clean" claim is only valid against the build's exact hipified
+   command/source path** — an earlier sed missed the absolute source path and
+   compiled `skinny_gemms` (false positive); b5's first build then exposed the
+   cut-off `QSA_SCALE`/`dot2` helpers + 2 host-wrapper C++ errors
+   (`cc5d4abd27`).
+
+### 10.8 Commit stack / records
+
+`3771e5c6ab` (wiring: csrc + ops.h + bindings + CMake + gate) → `9af60d70f2`
+(hipify-proof launch check) → `cc5d4abd27` (helpers + wrapper C++ fixes, b5
+build anchor) → `8f93355758` (out-copy fix) → `64729cd7fa` (stride/contiguity
+gate + normalization) → `f46c5e5c94` (lazy `import vllm._rocm_C`) →
+`a93f11fa4c` (log witness) → **`130a16aefd` (int64 token bases, round-9 b6
+anchor)**. All path-limited, tree clean at each commit; `_rocm_C` binary
+built at `cc5d4abd27`; boots `tp8k8df`/`tp8k8dall` from `8f93355758`,
+`tp8k8hc6` from `a93f11fa4c`. Artifacts: `scratch/k8_qsa_h2/` (aliased
+`scratch/k8_qsa_hip/`): `result.md`, `wiring.md`, `h2*.cu`, `bench.py`,
+`rows_bench.py`, `inengine_ab.py`, `gate_proof.py`, `engine_geom_probe.py`,
+`h2_enggeom.cu`, `logs/{bench_*,rows_*,inengine_ab_b5.*,gate_proof.*,
+engine_geom_probe.*,isa/}`; boot dirs `logs/tp8k8{df,dall,hc6,w1f}/`;
+`scratch/k8_glue/inengine_qsa_hip_b5.json`.
+
+### 10.9 Projection (unchanged; to be confirmed by the round-9 pair)
+
+At 5.77–5.81 ms/layer (Δ −4.25…−4.31 ms/layer vs the Triton fulltail 10.06–10.10):
+−51 ms/12L → TTFT@4096 1812.1 → ~1760 ms and prefill 2260.3 → ~2327 t/s on the
+round-7 canonical row (on the round-8b canonical 26-var row: TTFT@4096
+1723.9 → ~1673 ms, prefill 2376 → ~2425–2445 t/s, S2 1726 → ~1677 ms); c1/c8/
+TTFT@512/pp512 unchanged (rows ≤ 512 → narrow path); prompt_ppl identical;
+no Triton JIT in the prefill path. Pair and numbers in round 9.
