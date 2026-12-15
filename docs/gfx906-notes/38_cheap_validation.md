@@ -141,10 +141,10 @@ rows keep their values with `gate=""`, the new row carries its gate verdict.)
 
 | field | reference | source |
 |---|---|---|
-| `step_c1_ms` | **17.957 ms** ±2.5 % | **`tp8gdn` reference row** (scoreboard 2026-12-14T23:22:52Z; 19-var env, `.so 66b8fb13`, sha `07f9ce3d1c`, env_sha `17f12669`; c1 noise ±0.05 ms). **Re-pinned 2026-12-15 07:45** at the round-5 close-out (retro rule §13.3-3); the `tp8final` row (17.867) is the round-2 reference and passes c1 ±2.5 % but fails prefill/TTFT. |
-| `step_c8_ms` | **band 50.8–53.0 ms** → `agg_c8_tok_s` 150.9–157.5 | **51.532 ms / 155.24 t/s on `tp8gdn`.** Round-4/5 rows 51.53–52.48 sit inside; history, all OUTSIDE the band by design: `iso-revert` two-flag control 56.64 ms, `kfusion-gdn` 55.58 ms (old build — void for c8, notes/29 §Q), `qsa-maxm` 54.6 ms, pre-MULTIVEC 60.0 ms. Reproduce with `--no-levers` / `--no-gdn` / `--no-multivec` and compare **without** `--check`; `env_sha`/`env_delta` say which env produced every row. **Timing at c8 is trusted only after the §11 gate is GREEN** |
-| `prefill_4096_tok_s` | **2160.07** ±2.5 % | `tp8gdn` reference row (prefill 2160.07; boot noise ±0.5 %). `tp8moe` 2137.9 and `tp8hc` 2118.7 still pass; `tp8repack` 2090.7 and `tp8final` 2004.7 fail by design. The `tp8final` value (2004.677) is the round-2 reference (prefill bundle: 1666 → 2004.7 t/s). |
-| `ttft_512_ms` | **438.26 ms** ±2.5 % | `tp8gdn` reference row (control 491.3). `tp8moe` 438.7 / `tp8hc` 445.6 / `tp8repack` 447.9 pass; `tp8final` 462.0 fails by design. |
+| `step_c1_ms` | **17.942 ms** ±2.5 % | **`tp8k6f` reference row** (scoreboard 2026-12-15T01:04:49Z; 21-var env, `.so 45e121a9` (epoch `b2`), sha `428a312ace`, env_sha `56563a5d`; c1 noise ±0.05 ms). **Re-pinned 2026-12-15 09:10** at the round-6 close (retro rule §13.3-3); control `tp8k6fo` 17.971 / `tp8gdn` 17.957 pass, c1 is not the discriminating cell. |
+| `step_c8_ms` | **band 50.8–53.0 ms** → `agg_c8_tok_s` 150.9–157.5 | **51.670 ms / 154.83 t/s on `tp8k6f`** (same-binary control 51.580; round-4/5 rows 51.53–52.48 sit inside; `tp8gdn` 51.532 passes). **`tp8k6` (b1 un-gated w2 loop) fails by design at 53.643 ms** — the M=8 decode regression this band exists to catch (§13.6). `iso-revert` 56.64 / `kfusion-gdn` 55.58 are out by design. |
+| `prefill_4096_tok_s` | **2260.634** ±2.5 % (2204.1–2317.1) | **`tp8k6f` reference row** (prefill 2260.63; boot noise ±0.5 %). **Re-pinned 2026-12-15 09:10** at the round-6 close. **Rows that now fail by design:** `tp8k6fo` 2158.77, `tp8gdn` 2160.07, `tp8moe` 2137.9, `tp8hc` 2118.7, `tp8repack` 2090.7, `tp8final` 2004.7 (prefill 2–7 % low); **`tp8k6` (warm 2267.8) passes prefill but fails the c8 band (53.64)** — good separation. The old `tp8gdn` window (2160.07 ±2.5 % = 2106–2214) would have failed `tp8k6f` at +4.66 %, which is why the pin moves. |
+| `ttft_512_ms` | **433.31 ms** ±2.5 % (422.5–444.1) | **`tp8k6f` reference row** (control 491.3; `tp8k6fo` 438.81 / `tp8gdn` 438.26 fail by design at +1.2–1.3 %). Re-pinned 2026-12-15 09:10. |
 | `kv_tokens` | ~584–587 k (config-dependent; record, don't assert) | notes/99 §15 / observed 586,829 |
 | `capture` | **`[1,2,3,4,5,6,7,8]`** (new default: E split grid, 8 graphs) · `[1,2,4,8]` (legacy rows) · `split:dec[…]/pre…` (split with explicit prefill) | The boot default is now the **split decode grid** `-cc.decode_cudagraph_capture_request_sizes=[1,2,3,4,5,6,7,8]` **instead of** the legacy `-cc.cudagraph_capture_sizes=[1,2,4,8]` (legacy also forces the *prefill* grid to [1,2,4,8] — the trap; changes graph count for b3/b5/b6/b7, c1/c8-reachable graphs are identical so `--check` and the reference bands are unchanged). Under `FULL_DECODE_ONLY` the effective capture set **is** the decode grid, so the column shows the plain grid; with an explicit prefill grid/max it shows `split:dec[…]/pre…`. **Never set both spellings** — the tree raises `ValueError` and the tool records `INVALID:mixed-legacy+split` (strict-provenance failure). `default` = parseable argv with no explicit grid |
 | `allreduce` | `[]` | must be empty (PyNccl off); anything else is the 10-tok/s foot-gun |
@@ -367,7 +367,7 @@ supplement / `notes/29` §Q — and the `--check` pin is now `tp8gdn`'s numbers,
 | prefill_4096 | **2004.677 t/s** | 1668.265 t/s |
 | TTFT@512 | **462.017 ms** | 491.314 ms |
 
-`--check` pins the **`tp8gdn`** windows (re-pinned 2026-12-15 07:45; c1 17.957 ±2.5 %, c8 **band
+`--check` pins the **`tp8k6f`** windows (re-pinned 2026-12-15 09:10 at the round-6 close; c1 17.942 ±2.5 %, c8 **band 50.8–53.0 ms** (agg 150.9–157.5), prefill_4096 2260.634 ±2.5 %, TTFT@512 433.31 ±2.5 %; point tolerance ±2.5 % = 5–8× the per-cell boot noise; the previous `tp8gdn` pin 07:45 → 09:10 is history). Use it for **no-op / rebuild-drift checks** — a row within the windows is the same performance class as `tp8k6f`; rows that intentionally sit at an older lever level fail by design (see the table).
 50.8–53.0 ms**, agg 150.9–157.5, prefill 2160.066 ±2.5 %, TTFT 438.257 ±2.5 %). The `tp8final`
 values in the table above are the round-2 reference and fail prefill/TTFT by design now. Reproduce older configs with
 `--no-levers` (two-flag control), `--no-gdn`, `--no-multivec` and compare **without**
@@ -438,6 +438,7 @@ batch-1 PPL are *not* a decode gate; `quick_probe` timing cannot see text corrup
 * B batch-1 decode PPL 1.05-1.30 (1.1679)
 * C **every batch-8 decode PPL 1.00-1.35** (healthy control 1.07-1.31; corrupt 2.5-93)
 * D **fail if any batch-8 first-divergence < 3** (corruption signature 1-3); > 64 is a recorded **warning** only (late tie-flip; healthy boots have shown 66 on round-5 `tp8gdn` and 69 on MTP vs the old 64 cap; healthy 4-61) — retuned 2026-12-15 07:3x (`scratch/numerics_gate.py`; notes/33 s17.2)
+* **`--check` pin = `tp8k6f` since the round-6 close (2026-12-15 09:10):** c1 17.942 ±2.5 %, c8 band 50.8–53.0 ms (agg 150.9–157.5), prefill_4096 2260.634 ±2.5 % (2204–2317), TTFT@512 433.31 ±2.5 %. `tp8gdn` / `tp8k6fo` / `tp8moe` / `tp8hc` / `tp8repack` / `tp8final` now fail prefill by design; `tp8k6` (warm 2267.8) passes prefill but fails the c8 band (53.64). Re-pinned in `bench/quick_probe.py` by lead at 09:10; the archived `docs/gfx906-notes/tools/quick_probe.py` copy + self-test are synced in the same docs close-out.
 * E coherence: 8 streams over 4 prompts - no char run >10, no 6-gram x20, no same word x6,
   unique-word ratio >=0.35, len >=60
 * F optional `bench/ppl.py`: b1 1.30-1.38; every b8 1.25-1.42; max(b8) <= b1 + 0.05
@@ -515,6 +516,16 @@ addendum). For the probe/gate defaults this means:
 * **c8 51.532 vs 51.633 = noise**, not a lever effect (the GDN overrides touch prefill only; c1 17.957 vs 17.915 flat); TTFT@512 flat (438.26 vs 438.73). L1 paired A/B: `rec32` −8.27 ms/36L + `o64` −3.66 = **−12.06 ms/36L** combined, bitwise identical, additive; e2e transfer ≈ 100–160 % of the op delta (uncertain; do not claim >100 % as fact). Acceptance honesty (retro-3 §13.5): prefill margin +10.1 t/s = 0.6–0.9× attach noise → **S2/P1 are the acceptance arms**; see `notes/29` §Q round-5 addendum.
 * **§13.4/§13.5** (retro-3 rules, verbatim) are appended below §13.3; `notes/40_retro_3` §5 is the source.
 
+### Round-6 update (2026-12-15 09:1x): canonical label is now `tp8k6f`; `.so` epoch `b2` 45e121a9; `--check` re-pinned
+
+* **FINAL env is now 21 vars** = the 19 above + `VLLM_GFX906_MOE_W2_LOOP=16` (T3 w2 expert-loop, csrc `moe.cuh`, commits `807ee3a83a` + M-gate `428a312ace`) + `VLLM_GFX906_QSA_PREFILL_FULLTAIL=1` (T2 QSA fulltail, Python-only, `f5582a8af1`). New binary epoch **`b2`**: `.so 45e121a97a8c4779…` (131,500,568 B, 08:47:51), `_rocm_C db821bb4…`, `_C_stable 8ac5b949…`, `_moe_C cc3d65da…`; tree `428a312ace`; env_sha `56563a5d`; boot HEAD `428a312ace`; KV 536,707 (2.05×). Control `tp8k6fo` (19-var, same `.so`) ≡ `tp8gdn` within ±0.1 % → **no rebuild drift**.
+* **Gate GREEN on `tp8k6f` (09:03:50) and all 4 round-6 boots** (`k6off` 08:24:08 / `k6` 08:35:00 / `k6fo` 08:53:27 / `k6f` 09:03:50; dirs `logs/quick_probe/gate-20261215T0{02409,03501,05328,10350}Z-*`): prompt 1.2318803027669676 **identical** control↔treatment, batch1 [1.1195, 1.1195] identical, batch8 PPL sets healthy (k6f [1.077, 1.188, 1.052, 1.11, 1.059, 1.064, 1.054, 1.181]), first-div healthy (k6f [4×10, 22×4, 29, 29]), coherence 8/8. Scoreboard **25 rows / 37 cols**, `tp8k6f` row 25.
+* **Same-binary e2e (control → treatment):** c1 17.971→17.942; c8 51.580→**51.670 (Δ+0.09 = noise, PASS)**; prefill_4096 2158.765→**2260.634 (+4.72 %)**; TTFT@512 438.809→433.310; TTFT@4096 1897.382→**1811.881**; **S2 1895.0→1813.25 ms (−81.75 ms, −4.31 %)**; **P1 66,035.5→63,230.2 ms (−2,805.3 ms, −4.25 %)** → **ACCEPTANCE PASS, both levers adopted**. Parity: **pp4096 2260.6/2190 = 1.032×** (58.4 ms faster than 1870.3 ms), S2 1.031×, P1 1.20×, pp512 1.38×.
+* **c8-M=8 trap (why the control pair exists):** the un-gated w2 loop (`tp8k6` on b1) took c8 53.643 (+2.08 ms; `_gguf_moe_mmq_min_tokens()`=5 → M=8 takes the MMQ path, grid collapses ~100 programs, +34.4 µs/layer) while prefill was fine (warm 2267.8) — **fixed by `428a312ace` (M≥128 gate) → c8 restored 51.67**; lesson now §13.6. **JIT caveat:** first >512-row prefill pays ~757 ms Triton compile; gate prompts 512/384 don't warm it; `tp8k6` first attach 1544.7 t/s / 2651.66 ms is JIT-polluted, not a regression; harness now `warmup_4096` before attach (keep it; tag first-attach rows `jit`).
+* **T2 L1 gate miss, adopted on the pre-registered S2 arm:** L1 −22.2 ms/12L vs ≥ −25 ms gate → miss; adopted because pre-registered `ΔS2 ≤ −55 ms` was met by **−81.75 ms = 30× cell noise**; recorded per retro-3 §13.5 as an L1 miss adopted on the S2 arm, not as an L1 pass.
+* **`--check` re-pin (this is the round-6 pin move):** **`tp8k6f`** — c1 17.942 ±2.5 %, c8 band **50.8–53.0** ms (agg 150.9–157.5), prefill_4096 **2260.634 ±2.5 % (2204.1–2317.1)**, TTFT@512 **433.31 ±2.5 %**. Re-pinned in `bench/quick_probe.py` by lead at 09:10; the archived `docs/gfx906-notes/tools/quick_probe.py` + self-test are synced in the same docs close-out (follow-up if the archived copy still shows the `tp8gdn` pin). **Rows that now fail by design:** `tp8gdn` 2160.07, `tp8k6fo` 2158.77, `tp8moe` 2137.9, `tp8hc` 2118.7, `tp8repack` 2090.7, `tp8final` 2004.7 (prefill 2–7 % low); `tp8k6` warm passes prefill but fails c8 (53.64). The old `tp8gdn` window (2106–2214) would have failed `tp8k6f` (+4.66 %) — the pin move is required, not cosmetic.
+* Ladder/churn not re-run on round-6 (decode unchanged within noise; c8 band checked). Detail: `notes/50` (round-6), `notes/49` §8.2, `notes/37` rev 5.25+; rows `logs/tp8k6f/*`, `logs/tp8k6fo/*`, `logs/tp8k6/*`, `logs/tp8k6off/*`, scoreboard rows `tp8k6off`/`tp8k6` (cold+warm)/`tp8k6fo`/`tp8k6f`.
+
 ---
 
 ## 13. retro-2 后新增的两条规则（2026-12-15 06:58，立即生效）
@@ -561,7 +572,7 @@ t/s"无法在统计上区分；HC gate（2110 / 1935）则恰好满足。MTP 的
 （retro-2 的审计修正了 13.1–13.2 的若干数字与措辞；以下为补充/收紧项。）
 1. **只改 prefill 的 lever**：预注册 "c1/c8 零假设 + 噪声带"（同 boot 重复：c1 ±0.05 ms、c8 ±0.2 ms、prefill_4096 ±0.3%、S2 ±3 ms、P1 ±80 ms）；带外才允许称变化。`tp8moe` 的 c8 51.63 vs 52.48 是 rebuild 噪声，不得写成 lever 效果。
 2. **waiver 必须在测量前写明条件**（"门基于 X；若 in-engine op A/B 显示 Y 则按 Z 改判"），不得结果出来后补；同 binary 的 in-engine op A/B 可以替代 L1 投影，但不能替代 flag-OFF e2e 对照（`notes/34` 补丁 3）。
-3. **`--check` pin 每轮随 canonical row 重钉，prefill 窗口收紧到 ±2–3%**：**已执行——round-5 收尾（07:45）重钉 `tp8gdn`（prefill 2160.07 ±2.5%、c1 17.957 ±2.5%、TTFT 438.26 ±2.5%、c8 带 50.8–53.0），`tp8repack`/`tp8final` 现在按设计 fail；`bench/quick_probe.py` self-test 120/120。**（原规则触发场景：pin 在 `tp8final` ±10% 时 repack+HC+MoE 合计 +6.6% 仍通过。）
+3. **`--check` pin 每轮随 canonical row 重钉，prefill 窗口收紧到 ±2–3%**：**已执行两次**——round-5 收尾（07:45）重钉 `tp8gdn`（prefill 2160.07 ±2.5 %、c1 17.957 ±2.5 %、TTFT 438.26 ±2.5 %、c8 带 50.8–53.0），`tp8repack`/`tp8final` 按设计 fail；**round-6 收尾（09:10）再重钉 `tp8k6f`**（prefill 2260.634 ±2.5 % = 2204–2317、c1 17.942 ±2.5 %、TTFT 433.31 ±2.5 %、c8 带 50.8–53.0）→ `tp8gdn`/`tp8k6fo`/`tp8moe`/`tp8hc`/`tp8repack`/`tp8final` 现在按设计 fail prefill，`tp8k6`（warm）过 prefill 但 c8 53.64 fail 带；`bench/quick_probe.py` 已更新，归档 `docs/gfx906-notes/tools/quick_probe.py` + self-test 随同一 docs close-out 同步。
 4. **gate-first 是字面的**：boot 内任何 timing cell（含 S2/P1）之前必须先跑 batch-8 gate；只在 attach 跑 gate 而 S2/P1 在 gate 之前（`tp8hc`：S2 06:06:08 → P1 06:06:29–06:08:44 → gate 06:08:55）**不算** gate-first，该 boot 的 S2/P1 只能标 `gate=GREEN(post)`。round-4 的 `tp8hc` 正是此情形（值本身与预期一致，保留但标注）；`tp8moe` 是干净顺序（gate 06:22:46 → attach 06:23:45 → S2/P1）。
 
 ### 13.4 L1 sweep 必须交替配对 A/B；单遍扫描的 delta 在 baseline 漂移 > 5% 时作废（2026-12-15 07:25，retro-3）
@@ -605,3 +616,13 @@ quick_probe 自动重跑 D=`[4,4,4,4,4,24,27,27,27,27,27,27,27,61,61,66]`，**ma
 4. 误 RED 必须留痕：首轮 RED 的 gate 目录与 quick_probe.log 原样保留（本轮 `gate-20261214T232107Z-tp8gdn` +
    `logs/tp8gdn/quick_probe.log`）；retry 必须重跑 gate（`--no-strict` 不放行 numerics）；row note 写
    "gate GREEN on re-run after spurious D-band RED (max D=66)"。
+
+### 13.6 M-dependent kernel 可能是 decode 层回归——必须同时 gate on M 和查 c8（2026-12-15 09:0x，round-6）
+
+**教训（T3 MoE w2 expert-loop，`tp8k6` 首轮；代价：一次 boot pair + 一次 rebuild + 一次 control re-boot）**：w2 loop 只对 prefill 有用（M=4096 时 −30.2 %），但 `_gguf_moe_mmq_min_tokens()` = 5 → **c8 decode（M=8）也走 MMQ `ggml_moe_a8` 路径**，un-gated loop 在 M=8 时 grid 从 ~1480 塌到 ~100 programs，变成 latency-bound，c8 **+2.08 ms（53.64，agg 149.1）**；同一 boot 的 prefill 反而很好（warm 2267.8 t/s）——只看 prefill 会把它当成 win 采纳。修复 `428a312ace`：`n_tokens >= 128`（等价 `ncols_y >= 1280`）才走 loop，M=8 保持旧 two-phase byte-for-byte（88.3 vs 88.0 µs，bitwise）→ c8 恢复 51.67。
+
+**规则**：
+1. 任何按 M/rows 分派的 kernel，**采纳前必须在同一 binary 内同时测 prefill M（≥4096）和 decode M（=8，以及 M=1/2）** 的 op-level A/B；只测 prefill 的 L1 不算数。
+2. 若 kernel 通过 `min_tokens`/`rows` 阈值进入 decode 路径，**c8/c1 是必须的验收 cell**：c8 带（§4）与 c1 零假设一起看；c8 回归 >0.2 ms 即 fail。
+3. e2e 必须用**同 binary 的 flag-OFF control**（round-6 的 `tp8k6fo`）分离 rebuild 漂移；round-6 的 control 证明 `.so b2` 无漂移，c8 +0.09 ms 是噪声，c8 回归已由 M-gate 消除。
+4. 首轮失败行（`tp8k6` 53.643）与 gate 目录原样保留，row note 写清归因（M=8 路径），不要删行。
