@@ -300,6 +300,9 @@ torch::Tensor qsa_prefill_hip(torch::Tensor q, torch::Tensor k_cache,
       static_cast<int>(block_table.stride(0)),
       static_cast<int>(out.stride(0)), static_cast<int>(out.stride(1)),
       num_rows, page_size, topk, num_requests);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  // hipify-proof launch check (no C10_CUDA_* macro: hipify may remap those).
+  const hipError_t launch_err = hipGetLastError();
+  TORCH_CHECK(launch_err == hipSuccess,
+              "qsa_prefill_hip launch failed: ", hipGetErrorString(launch_err));
   return out;
 }
