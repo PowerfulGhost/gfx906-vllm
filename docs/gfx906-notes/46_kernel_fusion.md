@@ -687,3 +687,75 @@ canonical/current env; treatment `tp8k8cmvf` = control + `VLLM_GFX906_GDN_DEC_V2
 read c2/c4 ladder if attached. A is bitwise vs current c8; C and B are tiny-order non-bitwise →
 gate GREEN is the arbiter (A can stand alone if C/B are rejected). e2e numbers to be appended as §11.5
 after the pair.
+
+### 11.5 b5 build, in-engine op A/B, and the b5 pair (`tp8k8df` vs `tp8k8dall`)
+
+**Build.** b5 = b4 + C `064d73d5fa` + A+B `38336d9511` + QSA-HIP `3771e5c6ab` (+ hc-opt `ad93e09ac2`
+HC_FAST kernels, default-OFF, + docs). r1 (`9af60d70f2`) failed only in prefill-attn's
+`csrc/rocm/qsa_prefill_hip.hip` (19 errors: helpers cut off + wrapper); my two TUs compiled clean in
+r1. r2 at clean **`cc5d4abd27`** (fix `cc5d4abd27` + hc-opt) → **BUILD_EXIT=0** 12:35:21,
+`logs/k8_build_b5_r2.log`, 0 error lines, `csrc newer than _C`=0, tree clean. Boot tree later
+`8f93355758` (Python-only: `qsa.py` copies the HIP result into caller `out`; binary unchanged).
+New artifacts: `_C.abi3.so` `b87f2ebbde25…` 131,919,296 B 12:35:18; `_rocm_C.abi3.so`
+`08a1f5cf5b5c…` 41,550,768 B 12:33:08; `_C_stable` `c2db22e5…`; `_moe_C` `b3c5c9d7…`; version
+`vllm-0.1.dev12702+gcc5d4abd2.rocm714`; backups b4 `ca83e707`/`3d4374b5` + new
+`_C.abi3.so.b87f2ebb.bak`/`_rocm_C.abi3.so.08a1f5cf.bak`; records `scratch/k8_glue/b5_post_build.txt`.
+Provenance: `nm -C _rocm_C` → `qwen4exp_hc_{up_gate,down}_fast_kernel<8>`; `qsa_prefill_hip` strings 28.
+
+**In-engine op A/B on the built `_C`** (`scratch/k8_glue/op_ab_b5.py`, `opab_{control,treat}_b5.log`,
+summary `b5_opab_summary.md`; lease `glue8b` dev 1,2, released, rocm 0%):
+
+| lever | control (flag off) | treatment (`=1`) | Δ/step c8 |
+|---|---|---|---:|
+| **C** GDN decode T=1 / T=2 / T=4 / T=8 (36-chain, fp32 state) | 8.01 / 71.95 / 72.77 / **89.74 µs/layer** | 8.00 / **8.09** / **8.49** / **11.57 µs/layer** | 0 / **−2.30** / **−2.31** / **−2.81 ms** |
+| **A** GDN in-proj 4→1 rows=8 | separate 4×multivec 57.77 µs/layer (generic grouped 67.11) | grouped 37.03 µs/layer; matrix-major split vs separate **bitwise 4/4** | **−0.745 ms** (GEMV part) + 3 quantizes → ≈−0.8…−1.0 |
+| **B** QSA qkv 3-shard 2048 rows=8 | sharded 3-shard 66.70 µs/call (generic grouped; bitwise vs single-matrix generic grouped True, vs multivec False) | **36.67 µs/call**; **bitwise vs multivec True** | **−0.360 ms** |
+
+C numerics in-engine T=8 vs control: out relL2 4.25e-7 / maxabs 4.77e-7; state relL2 2.07e-8 /
+maxabs 1.19e-7. Op-level c8 total ≈ **−3.9…−4.2 ms/step** (C −2.81 + A −0.75…−0.99 + B −0.36),
+matching lead's −3.5…−4.2 pre-reg band.
+
+**Pair (same binary `b87f2ebbde25`, tree `8f93355758`; control `tp8k8df` = 23-var canonical
+`tp8k8w1f` env, treatment `tp8k8dall` = control + `VLLM_GFX906_GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;
+QSA_QKV_MV=1;QSA_PREFILL_HIP=1`; `logs/tp8k8dall/compare.out`):**
+
+| metric | control `tp8k8df` | treatment `tp8k8dall` | Δ (same-binary) | vs ref canonical `tp8k8w1f` |
+|---|---:|---:|---:|---|
+| c1 (ms) | 17.900 | 17.910 | +0.010 (+0.06%) ✓ | 17.910 vs 17.980 = −0.39% |
+| **c8 (ms)** | **50.610** | **45.720** | **−4.890 (−9.66%) ✓ decode leg** | 45.720 vs 50.040 = **−4.32 (−8.63%)** |
+| agg c8 (tok/s) | 158.1 | 175.0 | +16.9 (+10.7%) | — |
+| prefill@4096 (tok/s) | 2373 | 2376 | +0.13% flat ✓ | 2376 vs 2376 = 0.00% |
+| TTFT@4096 (ms) | 1726.09 | 1723.91 | −2.18 | — |
+| S2 (ms) | 1729.3 | 1726.2 | −3.10 | 1726.2 vs 1728.5 = −0.13% |
+| P1 (ms) | 60444.1 | 60490.6 | +46.5 (+0.08%) | +0.00% |
+| TTFT@512 (ms) | 432.1 | 430.8 | −1.30 (−0.30%) ✓ | −0.60% |
+| batch-8 gate | E-coherence red on first attach (stream 5, ` `×12 / 6-gram×28) → same-boot retry **GREEN** (notes/38 §13.12 probabilistic E; C/D/anchors healthy) | **GREEN** (all checks, first attach; D first-div 4..66, batch8 ppl 1.109–1.299) | — | — |
+
+Control vs ref canonical: prefill/s2/p1/t512/c1 all within ±0.6%, **c8 +1.14% drift** (50.610 vs
+50.040) — control-only drift; the treatment's c8 gain is robust vs both baselines (−4.89 vs control,
+−4.32 vs ref canonical). **Decode leg PASS** (pre-reg ≤ −3.0); c1/TTFT@512 guards PASS; gates GREEN.
+
+**Prefill leg MISS — and its root cause (not a regression, an engagement bug).** ΔTTFT@4096 −2.2 ms,
+ΔS2 −3.1 ms vs pre-reg ≤ −40 ms, prefill ±0.13%. The treatment env did contain
+`VLLM_GFX906_QSA_PREFILL_HIP=1` (meta `env_delta`, `measure.out` env witness, unknown-env warning),
+but `logs/ab/server-tp8k8dall-8100.log` has **no "QSA prefill" line at all** (neither INFO "HIP
+kernel active" nor the WARNING fallback that any inner dtype/stride rejection would print): the HIP
+branch was never entered because `_gfx906_qsa_hip_op()` returned `None` — `vllm._rocm_C` is not
+imported in the engine worker process, and the original gate tested `torch.ops._rocm_C.qsa_prefill_hip`
+without importing it (in-engine A/B imported `vllm._rocm_C` explicitly, so it passed there; the
+outer `gfx906_prefill_shape` gate was true all along — fulltail itself was active). Fixed
+Python-only in `f46c5e5c94` (lazy import of `vllm._rocm_C` + one-time gate diagnostic) and
+`a93f11fa4c` (log gate decision: INFO active / WARNING fallback with reasons); **no rebuild, binary
+unchanged**. A re-boot of the treatment arm (or QSA-only `tp8k8qhipf`) is needed to measure the
+prefill leg with HIP actually engaged; expected from the op A/B: 10.06→5.81 ms/layer at 4096 rows
+(≈ −50 ms across 12 QSA layers → TTFT@4096/S2 ≤ −40 ms pre-reg).
+
+**Ladder:** c2/c4 were not attached in this pair (only c1/c8 measured); C's L1 ladder projection is
+c2 −2.29, c4 −2.25, c8 −2.83 ms/step. hc-opt's `tp8k8hc6` row is incomplete (`bin=None`, gate not
+green — hc-opt/QM lane), not part of T4.
+
+**Status:** C+A+B decode gain **−4.89 ms c8 vs control / −4.32 ms vs canonical**, bitwise-or-1e-7
+numerics, c1/prefill guards clean — independently adoptable (`tp8k8cmvf` = control + the 3 flags
+reproduces c8 45.72 with prefill flat). QSA-HIP prefill leg held pending the Python-only import fix
+and a re-boot; when measured, b5 (binary `b87f2ebbde25`) becomes the new canonical with the 4-flag
+env. Scoreboard row after the re-boot / QM decision.
