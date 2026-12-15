@@ -981,3 +981,23 @@ from the canonical env and its diagnosis/reversal record is in notes/33 §20 + n
 hung at engine startup (normal load 165.2 s, lazy-init line once, `shm_broadcast` stalls, never
 served; killed) → no AR row; the HC-only `tp8k7hc` row is the canonical row (notes/45
 §11.7/§11.8). Round-7 canonical = **22 vars**, binary `bf98202199a5`, tree `5e73433462` + docs.
+
+### 13.5 Round-7 close
+
+**Canonical row `tp8k7hc`** (22 vars = 21-var FINAL_ENV + `VLLM_QWEN4EXP_HC_MIX_OUT=1`; env_sha
+`836f9f04`; `.so b3 bf98202199a5`; tree `b34dc56dd8` (docs-only §13 on `5e73433462`); KV 537,151;
+gate GREEN 10:48:49): **c1 17.892 / c8 49.889 / agg 160.356 / prefill_4096 2260.342 /
+TTFT@512 432.708 / TTFT@4096 1812.115; S2 1811.6/1812.2 → 1811.9 ms; P1 63,154.6/63,215.3 →
+63,184.95 ms.** vs control `tp8k7fo` (21-var, same b3: c1 17.908 / c8 51.662 / agg 154.853 /
+prefill 2257.435 / TTFT@4096 1814.449; S2 1811.95; P1 63,149.25): **Δc8 = −1.773 ms (−3.43 %),
+agg +5.503 (+3.55 %) → PASS**; c1 −0.016 flat; prefill +0.13 %; S2 −0.05 ms; P1 +35.7 ms noise;
+KV +444 tokens within boot spread. Bitwise: `prompt_ppl 1.2318803027669676` and batch-1
+`[1.119467, 1.119467]` identical to the last digit between control and `tp8k7hc`.
+
+The HC c8 gain across the two same-binary arms is **−1.42…−1.77 ms** (`tp8k7f` w1+HC −1.415 vs
+`tp8k7hc` HC-only −1.773; boot-to-boot c8 spread ±0.35 ms) — stronger than the L1-predicted
+−1.25 ms on the attach cell (attach-order caveat: the L1 counted only the 1.27 ms of cat kernels,
+while the out-param path also removes the block=None hidden-slice cat and per-chunk allocation
+overhead). `--check` c8 band re-pinned to **49.2–50.9 ms** (was 51.0–53.5) on the canonical row.
+w1 (`MOE_W1_LOOP`) is withheld (e2e negative vs same-binary control: prefill/S2/P1 +25–31 ms /
++837 ms); `tp8k7ar` failed at capture → AR not measured; round-7 canonical = **22 vars**.
