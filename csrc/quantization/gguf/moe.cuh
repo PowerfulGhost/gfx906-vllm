@@ -611,6 +611,157 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q8_0, 2)
 
 
 // ---------------------------------------------------------------------------
+// gfx906 MoE Q8_0 w1 128+64 TWO-PHASE split (round-8 fix; VLLM_GFX906_MOE_W1_LOOP>=100).
+//
+// Round-8 trace (notes/33 §20.2): the round-7 w1 expert loop is 18 % faster in
+// isolation (5.82 vs 7.11 ms/layer) but 12 % SLOWER in the forward (7.65 vs
+// 6.85 ms/layer; the rest of the prefill is flat, zero AR overlap) -- the
+// loop's per-expert-run un-pipelined 26.1 KB tile loads lose the two-phase
+// register-prefetch latency hiding in the forward context.  A 192-row single
+// two-phase tile (24-int prefetch array) spilled/regressed 4.5x in the scratch
+// A/B (31.1 ms/layer, bitwise) and was rejected.  This is the low-risk split:
+//   - rows 0..127: the EXISTING production kernel moe_q8_0_twophase<false> with
+//     grid (1, block_num_y) (row_x_0 = 0; need_check=false -> no clamp; rows
+//     0..127; nrows_x=192 is only the output bound);
+//   - rows 128..191: this 64-row tile (8 rows/thread, 1 scale/thread, prefetch
+//     8 ints + 1 float, sum[2][1], LDS 10.5 KB -> 2 blocks/CU), same two-phase
+//     register-prefetch K-loop and accumulation order as moe_q8_0_twophase.
+// Total = 128+64 = 192 rows = 0.75x dot work and 0.75x weight bytes (1.94 +
+// 0.97 = 2.91 GB vs 3.71 GB) with the proven in-forward latency hiding ->
+// BITWISE IDENTICAL.  Scratch b3 A/B (free dev, median of 8): M=4096 uniform
+// 6884 -> 4894 us/layer (-28.9 %, -95.5 ms/48L); skew64 6662 -> 4765 (-28.5 %);
+// M=2048 3634 -> 2602 (-28.4 %); M=512 1218 -> 1304 (+7 %, gated out: the
+// M>=2048 gate keeps M=512/c1/c8 on the plain two-phase path byte-for-byte).
+// ---------------------------------------------------------------------------
+template <typename scalar_t>
+static __global__ void
+#if defined(USE_ROCM)
+__launch_bounds__(WARP_SIZE_GGUF * NWARPS_Q8_0, 2)
+#endif
+    moe_q8_0_w1_tp64(const void *__restrict__ vx, const void *__restrict__ vy,
+                     scalar_t *__restrict__ dst,
+                     const int *__restrict__ sorted_token_ids,
+                     const int *__restrict__ expert_ids,
+                     const int *__restrict__ num_tokens_post_padded,
+                     const int exp_stride, const int ncols_x, const int ncols_y,
+                     const int nrows_y, const int nrows_dst, const int top_k) {
+    constexpr int mmq_x = MOE_X_Q8_0;    // 8 tokens
+    constexpr int mmq_y = 64;            // rows 128..191
+    constexpr int row_base = 128;
+    constexpr int nwarps = NWARPS_Q8_0;  // 8
+    constexpr int rows_per_thread = mmq_y / nwarps;              // 8
+    constexpr int scales_per_thread = mmq_y / (nwarps * QI8_0);  // 1
+    const int tx = threadIdx.x, ty = threadIdx.y;
+
+    const int blocks_per_row_x = ncols_x / QK8_0;    // 80
+    const int blocks_per_col_y = nrows_y / QK8_1;    // 80
+    const int blocks_per_warp = WARP_SIZE_GGUF / QI8_0;  // 4
+    const int ncols_dst = ncols_y * top_k;
+
+    const auto col_dst_0 = blockIdx.y * mmq_x;
+    if (col_dst_0 >= num_tokens_post_padded[0]) return;
+    const int exp_idx = expert_ids[blockIdx.y];
+    if (exp_idx < 0) return;
+
+    const int token = sorted_token_ids[col_dst_0 + ty];
+
+    const block_q8_0 *x = (const block_q8_0 *)((const char *)vx + exp_idx * exp_stride) +
+                          row_base * blocks_per_row_x;
+    const block_q8_1 *y = (const block_q8_1 *)(vy);
+
+    __shared__ int tile_x_ql[mmq_y * (WARP_SIZE_GGUF + 1)];                 // 8.4 KB
+    __shared__ half2 tile_x_dm[mmq_y * (WARP_SIZE_GGUF / QI8_0) + mmq_y / QI8_0];  // 1.06 KB
+    __shared__ int tile_y_qs[mmq_x * WARP_SIZE_GGUF];                       // 1 KB
+    __shared__ half2 tile_y_ds[mmq_x * WARP_SIZE_GGUF / QI8_1];             // 128 B
+    float *x_dmf = (float *)tile_x_dm;
+    float *y_dsf = (float *)tile_y_ds;
+
+    float sum[mmq_y / WARP_SIZE_GGUF][1] = {{0.0f}};  // [2][1]
+
+    int r_ql[rows_per_thread];
+    float r_d[scales_per_thread];
+    int r_y = 0;
+    float r_yds = 0.0f;
+
+    const int kbx = tx / QI8_0;
+    const int kqsx = tx % QI8_0;
+    const int blocks_per_tile_x_row = WARP_SIZE_GGUF / QI8_0;
+    const int kbxd = tx % blocks_per_tile_x_row;
+    const int col_y_eff = token / top_k;
+
+    auto load_chunk = [&](int ib0) {
+        const block_q8_0 *bx0 = x + ib0;
+#pragma unroll
+        for (int r = 0; r < rows_per_thread; ++r) {
+            const int i = r * nwarps + ty;
+            r_ql[r] = get_int_from_int8((bx0 + i * blocks_per_row_x + kbx)->qs, kqsx);
+        }
+#pragma unroll
+        for (int s = 0; s < scales_per_thread; ++s) {
+            const int i = s * (nwarps * QI8_0) + ty * QI8_0 + tx / blocks_per_tile_x_row;
+            r_d[s] = __half2float((bx0 + i * blocks_per_row_x + kbxd)->d);
+        }
+        {
+            const int kb_ = tx / QI8_1;
+            const int block_x = ib0 * (QK8_0 / QK8_1) + kb_;
+            if (col_y_eff < ncols_y && block_x < blocks_per_col_y) {
+                const block_q8_1 *by0 = &y[col_y_eff * blocks_per_col_y + block_x];
+                r_y = get_int_from_int8_aligned(by0->qs, tx % QI8_1);
+                if (tx % QI8_1 == 0) r_yds = __low2float(by0->ds);
+            } else {
+                r_y = 0;
+                r_yds = 0.0f;
+            }
+        }
+    };
+
+    auto store_chunk = [&](int ib0) {
+        (void)ib0;
+#pragma unroll
+        for (int r = 0; r < rows_per_thread; ++r) {
+            const int i = r * nwarps + ty;
+            tile_x_ql[i * (WARP_SIZE_GGUF + 1) + tx] = r_ql[r];
+        }
+#pragma unroll
+        for (int s = 0; s < scales_per_thread; ++s) {
+            const int i = s * (nwarps * QI8_0) + ty * QI8_0 + tx / blocks_per_tile_x_row;
+            x_dmf[i * (WARP_SIZE_GGUF / QI8_0) + i / QI8_0 + kbxd] = r_d[s];
+        }
+        tile_y_qs[ty * WARP_SIZE_GGUF + tx] = r_y;
+        if (tx % QI8_1 == 0) {
+            y_dsf[ty * (WARP_SIZE_GGUF / QI8_1) + tx / QI8_1] = r_yds;
+        }
+    };
+
+    load_chunk(0);
+    for (int ib0 = 0; ib0 < blocks_per_row_x; ib0 += blocks_per_warp) {
+        store_chunk(ib0);
+        __syncthreads();
+        if (ib0 + blocks_per_warp < blocks_per_row_x) {
+            load_chunk(ib0 + blocks_per_warp);
+        }
+#pragma unroll
+        for (int k = 0; k < WARP_SIZE_GGUF; k += VDR_Q8_0_Q8_1_MMQ) {
+#pragma unroll
+            for (int i = 0; i < mmq_y; i += WARP_SIZE_GGUF) {
+                sum[i / WARP_SIZE_GGUF][0] +=
+                    vec_dot_q8_0_q8_1_mul_mat(tile_x_ql, tile_x_dm, nullptr, nullptr,
+                                              tile_y_qs, tile_y_ds, tx + i, ty, k);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (token >= ncols_dst) return;
+#pragma unroll
+    for (int i = 0; i < mmq_y; i += WARP_SIZE_GGUF) {
+        const auto row_dst = row_base + tx + i;
+        if (row_dst >= nrows_dst) continue;
+        dst[token * nrows_dst + row_dst] = sum[i / WARP_SIZE_GGUF][0];
+    }
+}
+
+// ---------------------------------------------------------------------------
 // gfx906 MoE Q8_0 w1 expert loop (VLLM_GFX906_MOE_W1_LOOP=CHUNK, default OFF).
 //
 // w1 is the gate+up projection: per rank [N=192, K=2560] Q8_0 (80 blocks/row =
@@ -808,17 +959,34 @@ static void ggml_moe_q8_0_q8_1_cuda(
 #undef MOE_W2_LOOP_LAUNCH
     return;
   }
-  // w1 expert loop: 192-row tile (gate+up per rank), K-chunked, token-block
-  // batching.  Only for the TP8 w1 shape (N=192, K % 128 == 0) and prefill-sized
-  // batches; the w1 call has ncols_y == M, so ncols_y >= 2048 is M >= 2048
-  // (M=512 uniform regresses +22 %; the M=8 decode tier keeps the two-phase
-  // kernel byte-for-byte).  Unset or 0 keeps today's w1 path byte-for-byte.
+  // w1 path (192-row gate+up tile; gate: TP8 w1 shape N=192, K % 128 == 0,
+  // prefill-sized batches -- ncols_y == M, so ncols_y >= 2048 is M >= 2048;
+  // M=8/512/1024 keep the plain two-phase kernel byte-for-byte; unset or 0
+  // keeps today's w1 path byte-for-byte):
+  //   >= 100 : round-8 fix: 128+64 two-phase split (no row padding; twophase
+  //            kernel for rows 0..127 + moe_q8_0_w1_tp64 for 128..191) --
+  //            RECOMMENDED =192;
+  //   1..99  : round-7 expert loop (8/12/16 token-block chunks); 18 % faster
+  //            in isolation but 12 % slower in-forward (notes/33 §20.2), kept
+  //            for A/B only.
   static const int w1_loop = []() {
     const char* e = std::getenv("VLLM_GFX906_MOE_W1_LOOP");
     return e == nullptr ? 0 : std::max(0, std::atoi(e));
   }();
   if (w1_loop > 0 && nrows_x == MOE_W1_Y && ncols_x >= 256 &&
       (ncols_x % 128) == 0 && ncols_y >= 2048) {
+    if (w1_loop >= 100) {
+      // round-8 fix: 128+64 two-phase split (no row padding; reuses the proven
+      // twophase kernel for rows 0..127 + a 64-row two-phase tile for 128..191).
+      const dim3 w1tp_nums(1, block_num_y, 1);
+      moe_q8_0_twophase<scalar_t, false><<<w1tp_nums, block_dims, 0, stream>>>(
+          w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
+          exp_stride, ncols_x, nrows_x, ncols_y, nrows_y, nrows_dst, top_k);
+      moe_q8_0_w1_tp64<scalar_t><<<w1tp_nums, block_dims, 0, stream>>>(
+          w, inp, dst, sorted_token_ids, expert_ids, num_tokens_post_padded,
+          exp_stride, ncols_x, ncols_y, nrows_y, nrows_dst, top_k);
+      return;
+    }
     const int w1_chunk = w1_loop >= 16 ? 16 : (w1_loop >= 12 ? 12 : 8);
     const dim3 w1_nums(1, (block_num_y + w1_chunk - 1) / w1_chunk, 1);
 #define MOE_W1_LOOP_LAUNCH(CH)                                                \
