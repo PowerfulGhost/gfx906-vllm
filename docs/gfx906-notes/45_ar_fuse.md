@@ -40,9 +40,13 @@ host-load slowdown from CPU-only evidence and lands a Python-only lazy push init
 178–185 s eager; all 8 loads 164.8–165.3 s cold; init after the loads) but hung after
 the deferred init (§11.7). Round 8 (`9979984559`: lockstep `force_ready()` after
 `load_model()`, `broadcast_object_list` IPC exchange, per-rank markers) **fixed the
-init** (8/8 lockstep lines, 48/48 markers, §11.9) but the engine **still hangs after
-init, before capture** — AR leg NOT MEASURED, not adopted; push-8 stays default-OFF;
-§11.9 has the result + round-8b diagnostics (`--enforce-eager`, first-AR markers).**
+init** (8/8 lockstep lines, 48/48 markers, §11.9) but the engine still hung after init.
+Round 8b (`31fc68e03c`: push only ≤128 KiB + first-AR markers) showed the **push kernel
+never ran** (all 21 MB profile ARs → RCCL; 0 `CUSTOM`), the init completed on all 8
+ranks, the first four RCCL ARs completed, then the profile forward hung after AR #4
+(§11.10) — the **CA IPC setup itself** is implicated, not the kernel. **AR parked for
+round 8: NOT MEASURED, not adopted; push-8 stays built/default-OFF; no faster/slower
+claim; round-9 bisect plan in §11.10.**
 
 ---
 
@@ -1110,7 +1114,7 @@ and outside capture.
   by an AR the dummy forward runs before logits.
 * Not pinned: no per-rank first-AR markers, no GPU-utilisation sample, no worker stacks.
 
-**Round-8b diagnostics (next, only if AR gets another slot; AR is the lowest lever):**
+**Round-8b diagnostics (executed — see §11.10 for the result):**
 1. **`--enforce-eager` boot** with the same 25-var env (+ debug): eager serves ⇒
    capture-specific; eager hangs ⇒ eager kernel/barrier in-engine.
 2. **First-AR markers** behind `..._PUSH_DEBUG=1`: log in `CustomAllreduce._all_reduce_chunk`
@@ -1128,7 +1132,67 @@ and outside capture.
    transfer-vs-skew split (§4) and the trace baseline (5.93/7.23/11.22 ms) are the
    lasting results.
 
-### 11.10 Plain verdict for the time box
+### 11.10 RESULT: round-8b `tp8k8ar2` — small-message gate + first-AR markers: push kernel never ran; hang is after AR #4 in the profile forward; INIT itself implicated
+
+**Verdict: AR parked for round 8 — NOT MEASURED (3 attempts), not adopted; push-8
+stays built/default-OFF; no faster/slower claim; canonical stays without AR flags.**
+Boot: `tp8k8ar2` (tree `3771e5c6ab` = b4 tree + C/A+B/QSA-HIP; `.so b4 ca83e707`
+includes `31fc68e03c` Python gate+markers; 25-var = 22-var `tp8k7hc` + push + lazy +
+debug; FINAL_FLAGS; boot 12:13:15 local; killed at ready-timeout 300 at ~12:19; log
+`logs/ab/server-tp8k8ar2-8100.log`, read in `scratch/k8_ar/boot_read_k8ar2.txt`).
+
+**What changed in 8b:** (1) small-message gate — `should_custom_ar` push branch also
+requires `inp_size <= 128 KiB` (ship design: c1 5 KiB / c8 40 KiB decode; 21 MB
+profile/prefill → RCCL); (2) first-AR markers — per rank the first 4 all-reduce calls
+log bytes/shape, `-> CUSTOM push launch` vs `-> RCCL fallback`, `returned`, and a
+one-shot `torch.cuda.synchronize()` after call 0.
+
+**Marker record (the decisive data):**
+| witness | fact |
+|---|---|
+| load | PLE `deferring` 04:14:37 = **+31 s**; TP7 76.4 s first, other 7 `Model loading took` **158.7–159.1 s** @04:16:45 |
+| init | **8/8** lockstep lines @04:16:46; **48/48** `[push-ar-debug]`; rank-0 init line @04:16:47; KV-config lines @04:16:47 |
+| AR n=0 | 04:16:49 `enter bytes=20971520 shape=(4096, 2560)` → `-> RCCL fallback`; **`RCCL returned` 04:17:03–05** (first RCCL call **14–16 s**); `sync_done` 04:17:18–19 (~14 s more) |
+| AR n=1,2,3 | `(4096,2560)` ×2 and `(4096,16,160)` (16×160 = 2560, PLE-ngram-shaped) — **all 20,971,520 B**; all `-> RCCL fallback` → `RCCL returned` (04:17:22–24, fast) |
+| push | **0 `CUSTOM push launch`, 0 `CUSTOM returned`** — the push kernel never executed in any round-7/8/8b attempt |
+| hang | after `n=3 RCCL returned` (04:17:23–24): no post-load `Free device memory`, no `JIT kernel warmup`, no `Capturing CUDA graphs`, no KV size, no ready; `shm_broadcast` 04:17:48 and 04:18:48; killed 12:19 |
+
+**Read (with the marker-cap caveat):** with `VLLM_GFX906_AR_DEBUG_CALLS=4` (default),
+calls n≥4 are **not logged**, so the last line (`n=3 RCCL returned`) does not prove
+the hang is "between AR #4 and #5": the hang is **somewhere after AR #4 in the 4096-token
+profile dummy forward** — compute after AR #4 (next: PLE host-staged/ngram section),
+a later RCCL AR, or a later small AR that would take push (never observed). What is
+certain: the host never reached the post-profile `Free device memory`, and the engine
+ring filled 60 s after the KV-config broadcast (workers stuck inside the forward).
+The first RCCL call is already abnormal (14–16 s + ~14 s sync vs ~9–10 s for the whole
+normal profile run), so RCCL/IPC is disturbed before the hang.
+
+**Conclusion (three attempts, one common factor):** the CA IPC setup
+(`hipExtMallocWithFlags(hipDeviceMallocUncached)` buffers + 8× `cudaIpcOpenMemHandle`
+peer mappings + `cudaMemsetAsync`/sync + `init_custom_ar` + `register_buffer`) is the
+only new side effect; the push kernel never runs. Placements → sites: round 7 (eager
+at engine start) = 6× host-load slowdown, never reached a forward; round 8 (lockstep
+post-load) = init completes, hang before first capture; round 8b (same + gate +
+markers) = init completes, first four 21 MB RCCL ARs complete, hang later in the
+profile forward. **The init itself destabilizes the following forward** (peer-mapping /
+uncached-alloc interaction with RCCL or host-memory paths; first RCCL call already
+4× slow). Not the push kernel, not a rank-asymmetric AR, not inference-mode gloo.
+
+**Round-9 bisect plan (only if AR gets a slot; no more round-8 AR boots):**
+1. `VLLM_GFX906_AR_DEBUG_CALLS=120` (env only) + op/segment markers
+   (`determine_available_memory` before/after, PLE prefetch, layer boundaries) and
+   `rocm-smi --showuse` during the hang → exact AR/op that never completes.
+2. Bisect init steps via an env switch (Python-only): alloc-only / alloc+IPC-open /
+   +`init_custom_ar` / +`register_buffer`. (`--enforce-eager` does not help the
+   profile-run hang — it is already eager — it only matters if capture is the culprit.)
+3. Controls: `--disable-custom-all-reduce` + push env (no CA IPC; expect serves);
+   `RCCL_P2P_DISABLE=1` (or `NCCL_P2P_DISABLE=1`) + push env (host transport; tests the
+   peer-mapping-conflict hypothesis); TP2 control if a slot exists.
+4. If the peer IPC opens / uncached allocs are the trigger: fix = move the IPC build
+   after the profile run (hook at end of `determine_available_memory`, before capture)
+   or drop peer mappings from the push path (kernel-side, round 9+).
+
+### 11.11 Plain verdict for the time box
 
 * **Load-slowdown half: solved for the load, mechanism still not proven.** The eager
   uncached-IPC setup is the only flag side effect; the lazy init restored the normal
@@ -1144,8 +1208,12 @@ and outside capture.
   `--enforce-eager` / stacks.
 * **AR verdict: NOT MEASURED, not adopted; push-8 stays built/default-OFF; no claim
   that it is faster or slower in-engine.** Canonical row remains `tp8k7hc` (HC only).
-* **Round 8b** (§11.9): `--enforce-eager` + first-AR markers + rocm-smi/stacks; the
-  AR lever is the lowest priority and can be closed as built-not-measured.
+* **Round 8b** (§11.10): small-message gate + first-AR markers → the push kernel was
+  **never executed** (all 21 MB profile ARs → RCCL; 0 `CUSTOM push launch`), the init
+  completed on all 8 ranks, the first four RCCL ARs completed, then the forward hung
+  after AR #4 (marker cap 4/rank; hang somewhere after AR #4, before `Free device
+  memory`). Common factor across 3 attempts = the CA IPC setup itself, not the kernel.
+  AR parked; round-9 bisect plan in §11.10.
 * Artifacts: round-7 evidence + lazy commit `e6369740d8`, round-8 fix `9979984559`,
-  logs `logs/ab/server-tp8k7ar-8100.log*` and `logs/ab/server-tp8k8ar-8100.log*`,
-  `scratch/k7_ar/` and `scratch/k8_ar/` (fix patch, boot reader, hang analyses).
+  round-8b gate+markers `31fc68e03c`; logs `logs/ab/server-tp8k{7ar,8ar,8ar2}-8100.log*`;
+  `scratch/k7_ar/` and `scratch/k8_ar/` (patches, boot readers, hang analyses).
