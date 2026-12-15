@@ -188,29 +188,31 @@ CELL_TIMEOUT_S = {"dec_c1": 120, "prefill_4k": 180, "dec_c8": 300}
 # Reference numbers a NO-OP change must reproduce (used only with --check).
 # Sources: notes/99_FINAL_REPORT.md section 15.1/15.2 (post-cliff-fix mission targets).
 REF = {
-    # Reference = scoreboard row `tp8gdn` (2026-12-14T23:22:52Z / 2026-12-15 07:22 +08,
-    # the round-5 canonical config: 19-var env, .so 66b8fb13, sha 07f9ce3d1c,
-    # env_sha 17f12669, KV 539,812).  Re-pinned at the round-5 close-out (2026-12-15
-    # 07:45, retro rule notes/38 §13.3-3) with a point tolerance of +-2.5 % for the
-    # point keys (c1 noise +-0.05 ms = 0.3 %, prefill boot noise +-0.5 %, TTFT +-0.3 %;
-    # 2.5 % is 5-8x those) and a c8 band 50.8-53.0 ms (round-4/5 rows 51.53-52.48).
+    # Reference = scoreboard row `tp8k6f` (2026-12-15T01:04:49Z / 09:04 +08, the round-6
+    # canonical config: 21-var env = 19-var tp8gdn env + VLLM_GFX906_MOE_W2_LOOP=16 +
+    # VLLM_GFX906_QSA_PREFILL_FULLTAIL=1, .so b2 45e121a9, sha 428a312ace,
+    # env_sha 56563a5d, KV 536,707).  Re-pinned at the round-6 close-out (2026-12-15
+    # 09:10, retro rule notes/38 §13.3-3) with +-2.5 % point tolerances (c1 noise
+    # +-0.05 ms = 0.3 %, prefill boot noise +-0.5 %, TTFT +-0.3 %; 2.5 % is 5-8x those)
+    # and the c8 band 50.8-53.0 ms.
     # The old kfusion-gdn / two-flag / pre-MULTIVEC rows are different configs:
     # reproduce them with --no-levers / --no-gdn / --no-multivec and compare
     # WITHOUT --check (they fail these windows by design, e.g. 21.43 / 55.58).
-    # `tp8moe` (2137.908) and `tp8hc` (2118.711) still pass prefill +-2.5 %; the
-    # round-3 `tp8repack` (2090.69) and `tp8final` (2004.677) now fail by design.
+    # Rows that now FAIL by design: `tp8k6fo` (2158.77), `tp8gdn` (2160.07), `tp8moe`
+    # (2137.9), `tp8hc`, `tp8repack`, `tp8final` (prefill 2-7 % low); `tp8k6` (b1
+    # un-gated loop) passes prefill (2267.8 warm) but fails the c8 band (53.643).
     # c8 is a band: timing is trusted only after the batch-8 decode numerics gate
     # is GREEN (notes/38 §11).
-    "step_c1_ms": dict(ref=17.957, tol=0.025,
-                       source="tp8gdn reference row (scoreboard 2026-12-14T23:22:52Z; c1 noise +-0.05 ms)"),
+    "step_c1_ms": dict(ref=17.942, tol=0.025,
+                       source="tp8k6f reference row (scoreboard 2026-12-15T01:04:49Z; c1 noise +-0.05 ms)"),
     "step_c8_ms": dict(lo=50.8, hi=53.0,
-                       source="tp8gdn reference (c8 51.532 ms; round-4/5 rows 51.53-52.48; rebuild noise +-0.3 ms)"),
+                       source="tp8k6f reference (c8 51.670 ms; round-4/5/6 rows 51.53-52.48; control 51.58; rebuild noise +-0.3 ms)"),
     "agg_c8_tok_s": dict(lo=8000.0 / 53.0, hi=8000.0 / 50.8,
-                         source="derived from the step_c8 band: 150.9-157.5 tok/s (155.24 at 51.532)"),
-    "prefill_4096_tok_s": dict(ref=2160.066, tol=0.025,
-                               source="tp8gdn reference row (prefill 2160.07; boot noise +-0.5 %; tp8moe 2137.9 still passes, tp8repack 2090.7 fails)"),
-    "ttft_512_ms": dict(ref=438.257, tol=0.025,
-                        source="tp8gdn reference row (438.26 ms; tp8moe 438.7 passes, tp8final 462.0 fails)"),
+                         source="derived from the step_c8 band: 150.9-157.5 tok/s (154.8 at 51.670)"),
+    "prefill_4096_tok_s": dict(ref=2260.634, tol=0.025,
+                               source="tp8k6f reference row (prefill 2260.63; boot noise +-0.5 %; tp8k6fo 2158.8 / tp8gdn 2160.07 fail by design)"),
+    "ttft_512_ms": dict(ref=433.31, tol=0.025,
+                        source="tp8k6f reference row (433.31 ms; tp8k6fo 438.8 / tp8gdn 438.26 fail by design)"),
 }
 
 CSV_COLS = [
@@ -1746,11 +1748,11 @@ def self_test() -> int:
         ck("no meta -> unknown", parse_capture({}) == "unknown")
 
         # (6) --check reference detector (in-process, no extra measurement)
-        # reference = tp8gdn row: 17.957 / 51.532 / 155.24 / 2160.066 / 438.257
-        ref_fields = {"step_c1_ms": 17.957, "step_c8_ms": 51.532,
-                      "agg_c8_tok_s": 8000.0 / 51.532,
-                      "prefill_4096_tok_s": 2160.066, "ttft_512_ms": 438.257}
-        ck("--check passes on the tp8gdn reference row",
+        # reference = tp8k6f row: 17.942 / 51.670 / 154.8 / 2260.634 / 433.31
+        ref_fields = {"step_c1_ms": 17.942, "step_c8_ms": 51.670,
+                      "agg_c8_tok_s": 8000.0 / 51.670,
+                      "prefill_4096_tok_s": 2260.634, "ttft_512_ms": 433.31}
+        ck("--check passes on the tp8k6f reference row",
            check_reference(dict(ref_fields), 0.10) == 0)
         env_def = matrix_env()
         ck("default boot env has MULTIVEC=1",
@@ -1788,7 +1790,7 @@ def self_test() -> int:
         ck("label_from_env: bare base -> probe",
            label_from_env(MATRIX_ENV) == "probe")
         for name, band_val in (("band lo 50.8ms", 50.8),
-                               ("tp8gdn 51.532ms", 51.532),
+                               ("tp8k6f 51.670ms", 51.670),
                                ("band hi 53.0ms", 53.0),
                                ("tp8hc 52.476ms", 52.476)):
             ff = dict(ref_fields)
