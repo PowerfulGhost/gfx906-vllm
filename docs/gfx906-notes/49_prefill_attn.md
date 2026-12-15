@@ -1145,32 +1145,74 @@ extra `rows` arg, shifting page_size/topk → garbage + 1.59 ms); fixed & re-ran
 13:27; JSON/log hold the valid run. b6 rebuild + pair remain the round-9
 first item.
 
-### 10.6 Outcome: deferred to round 9 (QSA-HIP wired but NOT adopted in round 8)
+**b6 build (`_C = ba42c70e`, `_rocm_C = 32862d76`, 13:43–13:45; anchor
+`c2d3f60a7e`; int64 kernel) and the QSA pair — PASS, ADOPTED.** b6 = b5 +
+`130a16aefd` + docs; `_rocm_C` changed only from b5's `08a1f5cf`, `_C` rebuilt
+(`ba42c70e`). Built-binary verification before the boots: `inengine_ab.py` on
+b6 `_rocm_C` (synthetic geometry): self-checks all green, H vs T 2.441e-04 /
+4.543e-08, vs fp32 ref 4.658e-05 both, **T 10.069 ms (CV 0.13 %) | H 5.890 ms
+(CV 0.37 %) = 1.709×, Δ −4.179 ms/layer**; `engine_geom_b6.py` (built op at
+real engine KV geometry, 1199×448, base 3,503,832,576 > int32): **H vs T
+1.221e-04, vs ref T 7.044e-05 = H 7.044e-05, T 10.048 | H 5.859 ms/layer =
+1.715×, Δ −4.189 ms/layer**; `gate_proof.py` (worker-like public entry,
+canonicalized strides + non-contiguous q/out): log witness `QSA prefill: HIP
+kernel active (...)`, `_rocm_C imported lazily by gate = True`.
 
-**Round-8 closing state (13:30): `130a16aefd` (int64 fix) verified by HIPified
-TU compile + engine-geometry probe (above); b6 = b5 + `130a16aefd` + pair
-`tp8k8qhipfo`/`tp8k8qhipf` queued as the round-9 first item. The in-engine
-op A/B at synthetic geometry is already PASS (T 10.061 / H 5.812 ms/layer =
-1.731×; H vs T 2.44e-4; vs ref 4.657e-5 both; self-checks all green); the
-engine e2e prefill leg is the only unproven part.**
+| cell (b6 `ba42c70e`, same 24-var canonical env; treatment = + `QSA_PREFILL_HIP=1`) | control `tp8k8qhipfo` | treatment `tp8k8qhipf` | Δ |
+|---|---:|---:|---:|
+| c1 step / agg | 17.92 ms / 55.8 t/s | 17.95 ms / 55.7 t/s | +0.03 ms / −0.1 ✓ |
+| TTFT@512 (c1) | 429.71 ms | 430.47 ms | +0.76 ms (+0.18 %) ✓ |
+| **prefill_4k TTFT@4096** | **1723.56 ms** | **1680.90 ms** | **−42.66 ms** ✓ |
+| **prefill_4k t/s** | **2376.48** | **2436.79** | **+60.31 (+2.54 %)** |
+| c8 step / agg | 45.01 ms / 177.7 t/s | 44.91 ms / 178.1 t/s | −0.10 ms / +0.4 ✓ |
+| c8 TTFT@512 | 1906.83 ms | 1898.56 ms | −8.27 ms |
+| **S2 (4096/256)** | 1728.4 / 1726.1 → **1727.25 ms** | 1679.8 / 1686.5 → **1683.15 ms** | **−44.10 ms** ✓ |
+| **P1 (131072/1)** | 60480.8 / 60539.4 → **60510.1 ms** | 58717.8 / 58806.9 → **58762.35 ms** | **−1747.75 ms (−2.89 %)** |
+| gate | GREEN first attempt | GREEN first attempt | ✓ |
+| prompt_ppl | 1.2318803027669676 | 1.2318803027669676 | identical ✓ |
+| batch1 PPL | [1.119467, 1.119467] | [1.119467, 1.119467] | identical ✓ |
+| batch8 PPL | healthy (med 1.1156) | healthy (med 1.1416) | stochastic set; rows>512 → HIP active in treatment; ✓ |
+| warm-up 4096 (engine-geometry run) | 1745.43 ms | **1707.15 ms** | −38.3 ms; no crash ✓ |
+| witness | (fulltail) | `QSA prefill: HIP kernel active (gfx906 qsa_prefill_hip; rows=4096 k_strides=(2924544, 512, 256, 1) v_strides=(..., 512, 256, 1) v_minus_k=512)` on the TP workers | ✓ |
+| env / binary | 24-var / `ba42c70e` | 25-var (+`QSA_PREFILL_HIP=1`) / `ba42c70e` | same binary ✓ |
 
+**Pre-reg met:** ΔTTFT@4096 = **−42.7 ms** (≤ −40 ✓), ΔS2 = **−44.1 ms**
+(≤ −40 ✓), ΔP1 = **−1.75 s**; |Δc1| = 0.03 ms ✓; Δc8 = −0.10 ms ✓ (≤ +0.2);
+TTFT@512 +0.76 ms (+0.18 %) ✓; gate GREEN; prompt_ppl identical; batch8
+healthy; log witness present; warm-up 4096 (the engine-geometry test) OK on
+all ranks. P1's −1.75 s scales with 32 × 4096-row prefill calls (−4.2 ms/layer
+× 32 chunks × 12 layers ≈ −1.61 s expected, plus the c8/prefill noise) and
+independently confirms the per-layer saving; TTFT@4096's −42.7 ms vs the
+−50.1 ms in-engine expectation means the QSA attention accounted for ~85 % of
+the expected prefill saving in the full forward (the rest is masked by other
+prefill work / measurement spread).
 
-**QSA-HIP is wired behind `VLLM_GFX906_QSA_PREFILL_HIP=1` (default OFF) and
-excluded from the canonical env; canonical stays the 26-var b5 row** (23-var +
-`GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`; the c8 leg passed: −4.89 ms
-= −9.7 %). Round-8 verdict on the QSA leg: **L1 5.773–5.812 ms/layer = 1.73–1.75×
-vs Triton fulltail 10.06–10.10 (numerics 4.657e-5 = Triton's; in-engine op A/B
-all self-checks green)**; the engine e2e leg could not be proven inside the
-round because the real pooled KV geometry (3.5e9-element bases) only surfaced
-at the first engine warm-up → int64 fix `130a16aefd` committed, **round-9
-item: b6 rebuild = b5 + `130a16aefd` (HIPified compile check) + engine-geometry
-op A/B (1199×448, strides (2924544,512,256,1), non-contiguous views, expect
-~5.8 vs ~10.0 ms/layer, 4.657e-5) + pair `tp8k8qhipfo` (b6 + canonical env)
-vs `tp8k8qhipf` (+ `QSA_PREFILL_HIP=1`); pre-reg unchanged: ΔTTFT@4096 ≤ −40
-and/or ΔS2 ≤ −40, |Δc1| ≤ 0.3, Δc8 ≤ +0.2, t512 ±1 %, gate GREEN, prompt_ppl
-identical, log shows "HIP kernel active", numbers 4.657e-5; the boot's warm-up
-4096 IS the engine-geometry compile/run test.** Rollback stays one env var
-(unset); the Triton fulltail remains the fallback.
+### 10.6 Outcome: ADOPTED — canonical = 25-var `tp8k8qhipf` (b6)
+
+**QSA-HIP is adopted in round 8: the b6 pair passed every pre-reg criterion
+(above) → canonical env = 24-var `tp8k8fast2` env + `VLLM_GFX906_QSA_PREFILL_HIP=1`
+= 25-var `tp8k8qhipf` on b6 (`_C ba42c70e`, `_rocm_C 32862d76`).** The earlier
+"deferred to round 9" plan was superseded when lead moved b6 + the QSA pair
+ahead of MTP; the int64 fix (`130a16aefd`) is in b6 and verified at engine
+geometry both standalone and in the built `.so`.
+**Round-8 canonical history (corrected per the round audit):** the 26-var boot
+`tp8k8cmvf` (24-var + `GDN_DEC_V2_T8=1;GDN_GROUPED_MV=1;QSA_QKV_MV=1`) **faulted
+and was never adopted — C/A/B are withheld**. The 24-var row `tp8k8fast2` (b5 +
+`MOE_W1_LOOP=192` + `HC_MIX_FAST=1`; HC adopted after the fault) was the
+canonical before the QSA pair; the b6 control `tp8k8qhipfo` is the same 24-var
+env on the rebuilt b6 binary: c1 17.92 / c8 45.01 / agg 177.7 / prefill
+2376.48 / TTFT@4096 1723.56 / TTFT@512 429.71 / S2 1727.25 / P1 60510.1, gate
+GREEN. (`VLLM_GFX906_QSA_PREFILL_HIP` stays default-OFF in code; it enters the
+canonical env only as a canonical-env flag. Rollback = unset it → the Triton
+fulltail path, exactly the `tp8k8qhipfo` row.)
+**Not proven but covered by reasoning:** the numeric gate (`prompt_ppl` /
+batch1) runs on 512-row prompts → rows ≤ 512 → narrow path, so it does not
+exercise HIP; QSA numerics evidence = the built-op engine-geometry probe
+(H vs ref 7.044e-5 = Triton; H vs T 1.221e-4) + in-engine A/B (4.658e-5 = T;
+H vs T 2.441e-4) + coherent S2/prefill/P1 outputs. batch-8 PPL in the
+treatment arm runs its 4096-row prefill through HIP → the batch-8 set differs
+slightly from Triton's (stochastic; both healthy bands, med 1.1156 control vs
+1.1416 treatment; batch1/prompt_ppl identical, which pin the narrow path).
 
 ### 10.7 Lessons (also mirrored in notes/38 §13.13/§13.14, notes/33 §20.3)
 
@@ -1208,8 +1250,9 @@ identical, log shows "HIP kernel active", numbers 4.657e-5; the boot's warm-up
 (hipify-proof launch check) → `cc5d4abd27` (helpers + wrapper C++ fixes, b5
 build anchor) → `8f93355758` (out-copy fix) → `64729cd7fa` (stride/contiguity
 gate + normalization) → `f46c5e5c94` (lazy `import vllm._rocm_C`) →
-`a93f11fa4c` (log witness) → **`130a16aefd` (int64 token bases, round-9 b6
-anchor)**. All path-limited, tree clean at each commit; `_rocm_C` binary
+`a93f11fa4c` (log witness) → **`130a16aefd` (int64 token bases, b6 anchor)**;
+b6 build anchor `c2d3f60a7e` (+ docs; HEAD at the pair boots `27e3adfb2c`/
+`92875c16ce`), `_C ba42c70e`, `_rocm_C 32862d76`; this addendum is the next docs commit. All path-limited, tree clean at each commit; `_rocm_C` binary
 built at `cc5d4abd27`; boots `tp8k8df`/`tp8k8dall` from `8f93355758`,
 `tp8k8hc6` from `a93f11fa4c`. Artifacts: `scratch/k8_qsa_h2/` (aliased
 `scratch/k8_qsa_hip/`): `result.md`, `wiring.md`, `h2*.cu`, `bench.py`,
@@ -1218,11 +1261,17 @@ built at `cc5d4abd27`; boots `tp8k8df`/`tp8k8dall` from `8f93355758`,
 engine_geom_probe.*,isa/}`; boot dirs `logs/tp8k8{df,dall,hc6,w1f}/`;
 `scratch/k8_glue/inengine_qsa_hip_b5.json`.
 
-### 10.9 Projection (unchanged; to be confirmed by the round-9 pair)
+### 10.9 Round-8 results (measured; replaces the projection)
 
-At 5.77–5.81 ms/layer (Δ −4.25…−4.31 ms/layer vs the Triton fulltail 10.06–10.10):
-−51 ms/12L → TTFT@4096 1812.1 → ~1760 ms and prefill 2260.3 → ~2327 t/s on the
-round-7 canonical row (on the round-8b canonical 26-var row: TTFT@4096
-1723.9 → ~1673 ms, prefill 2376 → ~2425–2445 t/s, S2 1726 → ~1677 ms); c1/c8/
-TTFT@512/pp512 unchanged (rows ≤ 512 → narrow path); prompt_ppl identical;
-no Triton JIT in the prefill path. Pair and numbers in round 9.
+On b6 (`_C ba42c70e`), control `tp8k8qhipfo` → treatment `tp8k8qhipf`:
+**TTFT@4096 1723.56 → 1680.90 ms (−42.66 ms), prefill 2376.48 → 2436.79 t/s
+(+2.54 %), S2 1727.25 → 1683.15 ms (−44.10 ms), P1 60510.1 → 58762.35 ms
+(−1.75 s); c1 17.92→17.95 ms, TTFT@512 429.71→430.47 ms, c8 45.01→44.91 ms,
+agg 177.7→178.1 t/s, c8 TTFT 1906.83→1898.56 ms; gate GREEN; prompt_ppl and
+batch1 identical.** Compare the round-7 canonical `tp8k7hc` (prefill 2260.3,
+TTFT@4096 1812.1): the round-8 stack (w1 + HC fast + QSA-HIP) lands at
+~2437 t/s / ~1681 ms. vs llama 1902 ms at 4096 → 1.13× of llama-class.
+Artifacts: `logs/tp8k8qhipfo/`, `logs/tp8k8qhipf/`,
+`scratch/k8_qsa_h2/logs/{gate_proof_b6.log,engine_geom_b6.json}`,
+`scratch/k8_glue/inengine_qsa_hip_b6.json`; pair rows in the round-8 matrix
+(`results/2026-12-15/l3/`).
