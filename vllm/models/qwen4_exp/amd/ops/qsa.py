@@ -2043,23 +2043,24 @@ def qsa_sparse_paged_attention(
     # 5.77 ms/layer vs 10.08 ms for the Triton fulltail kernel (1.75x,
     # -51.7 ms/12L); numerics vs fp32 ref max abs 4.66e-5 (same as Triton).
     # Default OFF; unset falls back to the Triton fulltail / narrow path.
-    # Same shape gate as fulltail plus the contiguous layouts and dtypes the
-    # _rocm_C op checks; the op itself validates all shapes/pointers.
+    # Same shape gate as fulltail plus the essential dtype/layout conditions:
+    # the op takes q/K/V/output strides and only needs the KV head dim
+    # contiguous with v_cache = k_cache + HEAD_DIM on the same block/token
+    # strides.  The engine canonicalizes singleton-dim strides
+    # (k_cache.stride(2) = 256 != stride(1) = 512 for the 585x448x1x256 view)
+    # and may hand q/output/metadata as views, so the call below normalizes
+    # them (as_strided for the unused singleton stride, .contiguous() only
+    # when needed; q/output strides are passed to the kernel).
     gfx906_prefill_hip = (
         gfx906_prefill_shape
         and os.getenv("VLLM_GFX906_QSA_PREFILL_HIP", "0") == "1"
-        and q.is_contiguous()
-        and out.is_contiguous()
-        and indices.is_contiguous()
-        and block_table.is_contiguous()
-        and token_to_req.is_contiguous()
-        and query_positions.is_contiguous()
         and indices.dtype == torch.int32
         and block_table.dtype == torch.int32
         and token_to_req.dtype == torch.int32
         and query_positions.dtype == torch.int64
-        and k_cache.stride(2) == k_cache.stride(1)
         and k_cache.stride(3) == 1
+        and v_cache.stride(0) == k_cache.stride(0)
+        and v_cache.stride(1) == k_cache.stride(1)
         and hasattr(getattr(torch.ops, "_rocm_C", None), "qsa_prefill_hip")
     )
     fuse_inverse_rht = (
@@ -2089,11 +2090,34 @@ def qsa_sparse_paged_attention(
     if gfx906_prefill_hip:
         # The public caller passes `out` positionally and ignores the return
         # value (vllm/models/qwen4_exp/amd/qsa.py), so the op's fresh tensor is
-        # copied into it (6 MB D2D, ~10 us vs the ~5.8 ms kernel).
+        # copied into it (6 MB D2D, ~10 us vs the ~5.8 ms kernel).  Normalize
+        # the metadata to the layouts the _rocm_C op checks (all zero-copy
+        # unless q/indices/... are non-contiguous views): the singleton KV
+        # head-dim stride is unused by the kernel, the kernel handles q/out
+        # strides itself (q is made contiguous only if it is a view).
+        kv_strides = (k_cache.stride(0), k_cache.stride(1), k_cache.stride(1), 1)
+        k_arg = (
+            k_cache
+            if (k_cache.stride(2) == k_cache.stride(1) and k_cache.stride(3) == 1)
+            else k_cache.as_strided(k_cache.shape, kv_strides)
+        )
+        v_arg = (
+            v_cache
+            if (v_cache.stride(2) == k_cache.stride(1) and v_cache.stride(3) == 1)
+            else v_cache.as_strided(v_cache.shape, kv_strides)
+        )
+        q_arg = q if q.is_contiguous() else q.contiguous()
+        idx_arg = indices if indices.is_contiguous() else indices.contiguous()
+        bt_arg = block_table if block_table.is_contiguous() else block_table.contiguous()
+        t2r_arg = token_to_req if token_to_req.is_contiguous() else token_to_req.contiguous()
+        qp_arg = (
+            query_positions
+            if query_positions.is_contiguous()
+            else query_positions.contiguous()
+        )
         out.copy_(
             torch.ops._rocm_C.qsa_prefill_hip(
-                q, k_cache, v_cache, indices, block_table, token_to_req,
-                query_positions,
+                q_arg, k_arg, v_arg, idx_arg, bt_arg, t2r_arg, qp_arg,
             )
         )
         return out
